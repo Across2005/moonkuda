@@ -1,0 +1,4 @@
+// MoonKUDA C stub: atomic ABI adapter to nvcuda.dll.
+options(
+  "native-stub": ["moonkuda_stub.c"],
+)

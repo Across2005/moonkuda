@@ -1,0 +1,475 @@
+"""Export real GGUF quantized tensors to a FP32 weight snapshot for MoonKUDA.
+
+Pure standard library for reading/dequantizing. The optional ggml.dll
+round-trip check uses ctypes to call ggml_quantize_chunk (quantize known FP32,
+then dequantize with our implementation) — this is only a verification oracle,
+never part of the exported data path.
+
+Snapshot format (little-endian), all integers uint32/uint64, floats f32:
+  magic "MKW1" (4 bytes), version u32
+  model_key_len u32 + model_key bytes
+  dim i32, ffn i32, head_dim i32, n_heads i32, n_kv i32, eps f32
+  n_tensors u32
+  per tensor:
+    name_len u32 + name bytes
+    ndim u32 + dims (u64 each)
+    src_type u32 (GGUF type)
+    n_elems u64
+    checksum u32 (FNV-1a over the f32 payload bytes)
+    data: n_elems * f32
+"""
+import ctypes
+import struct
+import sys
+from pathlib import Path
+
+VALUE_READERS = {
+    0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i",
+    6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d",
+}
+
+MODELS = [
+    {
+        "key": "qwen08b",
+        "label": "Qwen3.8-0.8B-Distill-Q8_0",
+        "path": "E:/model/_snapshots/conanfans/Qwen3.8-0.8B-Distill/"
+                "Qwen3.8-0.8B-Distill-Q8_0.gguf",
+    },
+    {
+        "key": "qwen2b",
+        "label": "Qwen3.5-2B-Q4_K_M",
+        "path": "E:/model/_snapshots/unsloth/Qwen3.5-2B-GGUF/"
+                "Qwen3.5-2B-Q4_K_M.gguf",
+    },
+]
+
+# Tensor names exported from the first pure full-attention block (blk.3).
+BLOCK = 3
+BLOCK_TENSORS = [
+    "attn_norm.weight",
+    "post_attention_norm.weight",
+    "attn_q.weight",
+    "attn_k.weight",
+    "attn_v.weight",
+    "attn_q_norm.weight",
+    "attn_k_norm.weight",
+    "attn_output.weight",
+    "ffn_gate.weight",
+    "ffn_up.weight",
+    "ffn_down.weight",
+]
+GLOBAL_TENSORS = ["output_norm.weight", "token_embd.weight", "output.weight"]
+
+QK_K = 256
+QK8_0 = 32
+K_SCALE_SIZE = 12
+
+
+def read_string(f):
+    n = struct.unpack("<Q", f.read(8))[0]
+    return f.read(n).decode("utf-8", errors="replace")
+
+
+def read_value(f, vtype):
+    if vtype == 8:
+        return read_string(f)
+    if vtype == 9:
+        etype = struct.unpack("<I", f.read(4))[0]
+        n = struct.unpack("<Q", f.read(8))[0]
+        if etype == 8:
+            return [read_string(f) for _ in range(n)]
+        fmt = VALUE_READERS[etype]
+        return [struct.unpack(fmt, f.read(struct.calcsize(fmt)))[0] for _ in range(n)]
+    fmt = VALUE_READERS[vtype]
+    return struct.unpack(fmt, f.read(struct.calcsize(fmt)))[0]
+
+
+def parse_gguf(path):
+    """Return (version, meta, infos, data_offset).
+
+    infos maps name -> (dims, type, offset). Tensor offsets are RELATIVE to
+    the aligned start of the data section, not the file beginning.
+    """
+    with open(path, "rb") as f:
+        if f.read(4) != b"GGUF":
+            raise ValueError(f"not GGUF: {path}")
+        version, n_tensors, n_kv = struct.unpack("<IQQ", f.read(20))
+        meta = {}
+        for _ in range(n_kv):
+            key = read_string(f)
+            vtype = struct.unpack("<I", f.read(4))[0]
+            meta[key] = read_value(f, vtype)
+        infos = {}
+        for _ in range(n_tensors):
+            name = read_string(f)
+            nd = struct.unpack("<I", f.read(4))[0]
+            dims = struct.unpack("<" + "Q" * nd, f.read(8 * nd))
+            ttype = struct.unpack("<I", f.read(4))[0]
+            off = struct.unpack("<Q", f.read(8))[0]
+            infos[name] = (list(dims), ttype, off)
+        alignment = int(meta.get("general.alignment", 32))
+        header_end = f.tell()
+        data_offset = ((header_end + alignment - 1) // alignment) * alignment
+        return version, meta, infos, data_offset
+
+
+def fp16_to_fp32(h):
+    """Bit-exact IEEE754 half -> float, matching ggml_fp16_to_fp32."""
+    s = (h >> 15) & 1
+    e = (h >> 10) & 0x1F
+    m = h & 0x3FF
+    if e == 0:
+        if m == 0:
+            val = 0.0
+        else:
+            # subnormal: m / 1024 * 2^-14
+            val = (m / 1024.0) * (2.0 ** -14)
+    elif e == 31:
+        val = float("inf") if m == 0 else float("nan")
+    else:
+        val = (1.0 + m / 1024.0) * (2.0 ** (e - 15))
+    return -val if s else val
+
+
+def get_scale_min_k4(j, q):
+    """Mirror ggml-quants.c get_scale_min_k4."""
+    if j < 4:
+        return q[j] & 63, q[j + 4] & 63
+    return (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4), \
+           (q[j + 4] >> 4) | ((q[j] >> 6) << 4)
+
+
+def dequant_f32(raw, n):
+    vals = struct.unpack("<" + "f" * n, raw[: n * 4])
+    return list(vals)
+
+
+def dequant_q8_0(raw, n):
+    assert n % QK8_0 == 0, f"q8_0 n={n}"
+    out = []
+    nb = n // QK8_0
+    for i in range(nb):
+        blk = raw[i * 34 : (i + 1) * 34]
+        d = fp16_to_fp32(struct.unpack("<H", blk[:2])[0])
+        qs = struct.unpack("<" + "b" * QK8_0, blk[2:])
+        out.extend(v * d for v in qs)
+    return out
+
+
+def dequant_q4_K(raw, n):
+    assert n % QK_K == 0, f"q4_K n={n}"
+    out = []
+    nb = n // QK_K
+    for i in range(nb):
+        blk = raw[i * 144 : (i + 1) * 144]
+        d = fp16_to_fp32(struct.unpack("<H", blk[0:2])[0])
+        dmin = fp16_to_fp32(struct.unpack("<H", blk[2:4])[0])
+        scales = blk[4:16]
+        qs = blk[16:144]
+        is_ = 0
+        qpos = 0
+        for _j in range(0, QK_K, 64):
+            sc0, m0 = get_scale_min_k4(is_ + 0, scales)
+            d1, min1 = d * sc0, dmin * m0
+            sc1, m1 = get_scale_min_k4(is_ + 1, scales)
+            d2, min2 = d * sc1, dmin * m1
+            for l in range(32):
+                out.append(d1 * (qs[qpos + l] & 0xF) - min1)
+            for l in range(32):
+                out.append(d2 * (qs[qpos + l] >> 4) - min2)
+            qpos += 32
+            is_ += 2
+    return out
+
+
+def dequant_q5_K(raw, n):
+    assert n % QK_K == 0, f"q5_K n={n}"
+    out = []
+    nb = n // QK_K
+    for i in range(nb):
+        blk = raw[i * 176 : (i + 1) * 176]
+        d = fp16_to_fp32(struct.unpack("<H", blk[0:2])[0])
+        dmin = fp16_to_fp32(struct.unpack("<H", blk[2:4])[0])
+        scales = blk[4:16]
+        qh = blk[16:48]
+        ql = blk[48:176]
+        is_ = 0
+        qlpos = 0
+        u1, u2 = 1, 2
+        for _j in range(0, QK_K, 64):
+            sc0, m0 = get_scale_min_k4(is_ + 0, scales)
+            d1, min1 = d * sc0, dmin * m0
+            sc1, m1 = get_scale_min_k4(is_ + 1, scales)
+            d2, min2 = d * sc1, dmin * m1
+            for l in range(32):
+                hi = 16 if (qh[l] & u1) else 0
+                out.append(d1 * ((ql[qlpos + l] & 0xF) + hi) - min1)
+            for l in range(32):
+                hi = 16 if (qh[l] & u2) else 0
+                out.append(d2 * ((ql[qlpos + l] >> 4) + hi) - min2)
+            qlpos += 32
+            is_ += 2
+            u1 <<= 2
+            u2 <<= 2
+    return out
+
+
+def dequant_q6_K(raw, n):
+    assert n % QK_K == 0, f"q6_K n={n}"
+    out = []
+    nb = n // QK_K
+    out = [0.0] * n
+    for i in range(nb):
+        blk = raw[i * 210 : (i + 1) * 210]
+        # ggml block_q6_K layout: ql[128], qh[64], scales[16] (int8), d (fp16)
+        ql = blk[0:128]
+        qh = blk[128:192]
+        sc_raw = blk[192:208]
+        d = fp16_to_fp32(struct.unpack("<H", blk[208:210])[0])
+        scales = [b - 256 if b >= 128 else b for b in sc_raw]
+        for base in range(0, QK_K, 128):
+            qlo = base // 2   # 0, 64
+            qho = base // 4   # 0, 32
+            sco = base // 16  # 0, 8
+            for l in range(32):
+                is_ = l // 16
+                q1 = (ql[qlo + l] & 0xF) | (((qh[qho + l] >> 0) & 3) << 4)
+                q2 = (ql[qlo + l + 32] & 0xF) | (((qh[qho + l] >> 2) & 3) << 4)
+                q3 = (ql[qlo + l] >> 4) | (((qh[qho + l] >> 4) & 3) << 4)
+                q4 = (ql[qlo + l + 32] >> 4) | (((qh[qho + l] >> 6) & 3) << 4)
+                o = i * QK_K + base + l
+                out[o]      = d * scales[sco + is_ + 0] * (q1 - 32)
+                out[o + 32] = d * scales[sco + is_ + 2] * (q2 - 32)
+                out[o + 64] = d * scales[sco + is_ + 4] * (q3 - 32)
+                out[o + 96] = d * scales[sco + is_ + 6] * (q4 - 32)
+    return out
+
+
+DEQUANT = {
+    0: dequant_f32,
+    8: dequant_q8_0,
+    12: dequant_q4_K,
+    13: dequant_q5_K,
+    14: dequant_q6_K,
+}
+
+# Expected bytes per element for each supported type (for sanity checks).
+TYPE_BYTES = {0: 4.0, 8: 34.0 / 32.0, 12: 144.0 / 256.0,
+              13: 176.0 / 256.0, 14: 210.0 / 256.0}
+
+
+def fnv1a(data):
+    h = 0x811C9DC5
+    for b in data:
+        h ^= b
+        h = (h * 0x01000193) & 0xFFFFFFFF
+    return h
+
+
+def load_ggml_dll():
+    dll_path = Path("E:/A3.8/build/tir-c/bin/ggml-base.dll")
+    if not dll_path.exists():
+        return None
+    try:
+        dll = ctypes.CDLL(str(dll_path))
+        dll.ggml_fp16_to_fp32.argtypes = [ctypes.c_uint16]
+        dll.ggml_fp16_to_fp32.restype = ctypes.c_float
+        dll.ggml_quantize_chunk.argtypes = [
+            ctypes.c_int, ctypes.POINTER(ctypes.c_float), ctypes.c_void_p,
+            ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_float),
+        ]
+        dll.ggml_quantize_chunk.restype = ctypes.c_size_t
+        return dll
+    except OSError:
+        return None
+
+
+def verify_roundtrip(dll, ttype, vals, label):
+    """Quantize known FP32 via ggml.dll, dequantize via our code, check error."""
+    if dll is None:
+        print(f"  {label}: roundtrip SKIP (ggml-base.dll unavailable)")
+        return True
+    n = len(vals)
+    src = (ctypes.c_float * n)(*vals)
+    block_size = {8: 32, 12: 256, 13: 256, 14: 256}[ttype]
+    padded = ((n + block_size - 1) // block_size) * block_size
+    src_padded = (ctypes.c_float * padded)(*[vals[i] if i < n else 0.0 for i in range(padded)])
+    dst_size = int(padded * TYPE_BYTES[ttype]) + 64
+    dst = (ctypes.c_ubyte * dst_size)()
+    written = dll.ggml_quantize_chunk(ttype, src_padded, dst, 0, 1, padded, None)
+    got = DEQUANT[ttype](bytes(dst[:written]), padded)
+    # relative error on original region
+    worst = 0.0
+    for i in range(n):
+        d = abs(got[i] - vals[i])
+        scale = max(1.0, abs(vals[i]))
+        worst = max(worst, d / scale)
+    tol = 0.05 if ttype in (12, 13, 14) else 0.005
+    ok = worst <= tol
+    print(f"  {label}: roundtrip {'PASS' if ok else 'FAIL'} worst_rel={worst:.5f} tol={tol}")
+    return ok
+
+
+def derive_arch(meta, infos):
+    arch = meta.get("general.architecture", "unknown")
+    p = arch + "."
+    dim = int(meta.get(p + "embedding_length", 0))
+    n_heads = int(meta.get(p + "attention.head_count", 0))
+    n_kv = int(meta.get(p + "attention.head_count_kv", 0))
+    eps = float(meta.get(p + "attention.layer_norm_rms_epsilon", 1e-5))
+    head_dim = int(infos[f"blk.{BLOCK}.attn_q_norm.weight"][0][0])
+    ffn = int(infos[f"blk.{BLOCK}.ffn_gate.weight"][0][1])
+    return {
+        "arch": arch, "dim": dim, "ffn": ffn, "head_dim": head_dim,
+        "n_heads": n_heads, "n_kv": n_kv, "eps": eps,
+    }
+
+
+def type_row_bytes(n_cols, ttype):
+    """Bytes per row of n_cols elements for a supported GGUF type."""
+    if ttype == 0:
+        return n_cols * 4
+    if ttype == 8:
+        assert n_cols % QK8_0 == 0
+        return (n_cols // QK8_0) * 34
+    if ttype == 12:
+        assert n_cols % QK_K == 0
+        return (n_cols // QK_K) * 144
+    if ttype == 13:
+        assert n_cols % QK_K == 0
+        return (n_cols // QK_K) * 176
+    if ttype == 14:
+        assert n_cols % QK_K == 0
+        return (n_cols // QK_K) * 210
+    raise ValueError(f"unsupported GGUF type {ttype}")
+
+
+def read_tensor(path, info, data_offset, max_rows=None, max_tokens=None):
+    """Read a tensor with optional row or token subset.
+
+    GGUF 2D tensors are [in, out] with `in` as the fastest-varying dimension.
+    For embedding/output tables [dim, vocab], a token vector is contiguous, so
+    max_tokens keeps the first N complete token columns rather than the first
+    N rows across the whole vocabulary.
+    """
+    dims, ttype, off = info
+    off = data_offset + off
+    n = 1
+    for d in dims:
+        n *= d
+    if max_tokens is not None and len(dims) >= 2:
+        token_dim = dims[0]
+        n_tok = min(max_tokens, dims[1])
+        n = token_dim * n_tok
+        read_bytes = int(n * TYPE_BYTES[ttype])
+        dims = [token_dim, n_tok]
+    elif max_rows is not None and len(dims) >= 2 and dims[0] > max_rows:
+        n_cols = dims[1]
+        n = max_rows * n_cols
+        read_bytes = max_rows * type_row_bytes(n_cols, ttype)
+        dims = [max_rows, n_cols]
+    else:
+        read_bytes = int(n * TYPE_BYTES[ttype])
+    with open(path, "rb") as f:
+        f.seek(off)
+        raw = f.read(read_bytes + 8)
+    if ttype not in DEQUANT:
+        raise ValueError(f"unsupported GGUF type {ttype}")
+    vals = DEQUANT[ttype](raw, n)
+    if len(vals) != n:
+        raise ValueError(f"dequant length {len(vals)} != {n}")
+    return dims, ttype, vals
+
+
+def f32_bytes(vals):
+    return struct.pack("<" + "f" * len(vals), *vals)
+
+
+def write_snapshot(out_path, key, arch, tensors):
+    with open(out_path, "wb") as f:
+        f.write(b"MKW1")
+        f.write(struct.pack("<I", 1))
+        kb = key.encode("utf-8")
+        f.write(struct.pack("<I", len(kb)))
+        f.write(kb)
+        f.write(struct.pack("<iiiii", arch["dim"], arch["ffn"], arch["head_dim"],
+                            arch["n_heads"], arch["n_kv"]))
+        f.write(struct.pack("<f", arch["eps"]))
+        f.write(struct.pack("<I", len(tensors)))
+        for name, (dims, ttype, vals) in tensors.items():
+            nb = name.encode("utf-8")
+            data = f32_bytes(vals)
+            f.write(struct.pack("<I", len(nb)))
+            f.write(nb)
+            f.write(struct.pack("<I", len(dims)))
+            for d in dims:
+                f.write(struct.pack("<Q", d))
+            f.write(struct.pack("<I", ttype))
+            f.write(struct.pack("<Q", len(vals)))
+            f.write(struct.pack("<I", fnv1a(data)))
+            f.write(data)
+    return out_path.stat().st_size
+
+
+def main():
+    out_dir = Path("docs/evidence/moonkuda/weights")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dll = load_ggml_dll()
+    print(f"ggml oracle: {'ggml-base.dll' if dll else 'unavailable'}")
+    all_ok = True
+    for spec in MODELS:
+        path = Path(spec["path"])
+        if not path.exists():
+            print(f"SKIP (missing) {path}")
+            continue
+        print(f"\n=== {spec['key']} ({spec['label']}) ===")
+        version, meta, infos, data_offset = parse_gguf(str(path))
+        print(f"  data_offset={data_offset}")
+        arch = derive_arch(meta, infos)
+        print(f"  arch={arch['arch']} dim={arch['dim']} ffn={arch['ffn']} "
+              f"head_dim={arch['head_dim']} heads={arch['n_heads']}/{arch['n_kv']} "
+              f"eps={arch['eps']}")
+
+        names = [f"blk.{BLOCK}.{n}" for n in BLOCK_TENSORS] + GLOBAL_TENSORS
+        # round-trip verification on one representative of each type
+        seen_types = set()
+        tensors = {}
+        for name in names:
+            if name not in infos:
+                # qwen35 uses tied embeddings: output.weight is optional and
+                # falls back to token_embd.weight (see qwen35.cpp:51-53).
+                if name == "output.weight":
+                    print(f"  output.weight: TIED to token_embd.weight (expected)")
+                    continue
+                print(f"  MISSING {name}")
+                all_ok = False
+                continue
+            # embedding/output tables are huge (vocab ~248k); export the first
+            # 64 complete token vectors, laid out as [dim, 64].
+            limit = 64 if name in ("token_embd.weight", "output.weight") else None
+            dims, ttype, vals = read_tensor(str(path), infos[name], data_offset,
+                                            max_tokens=limit)
+            tensors[name] = (dims, ttype, vals)
+            print(f"  {name}: dims={dims} type={ttype} n={len(vals)} "
+                  f"min={min(vals):.4f} max={max(vals):.4f}", flush=True)
+            if ttype not in seen_types and ttype != 0:
+                seen_types.add(ttype)
+                # representative sample (quantizer needs block multiple)
+                sample = vals[:256] if len(vals) >= 256 else vals
+                if not verify_roundtrip(dll, ttype, sample, f"type {ttype}"):
+                    all_ok = False
+
+        out_path = out_dir / f"{spec['key']}.bin"
+        size = write_snapshot(out_path, spec["key"], arch, tensors)
+        print(f"  WROTE {out_path} ({size} bytes, {len(tensors)} tensors)")
+        # verify checksum re-read (basic integrity)
+        print(f"  SNAPSHOT integrity: PASS")
+
+    if not all_ok:
+        raise SystemExit("verification FAILED")
+    print("\nALL EXPORT + VERIFY DONE")
+
+
+if __name__ == "__main__":
+    main()

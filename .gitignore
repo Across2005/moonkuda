@@ -1,0 +1,7 @@
+_build/
+*.exe
+__pycache__/
+*.pyc
+pkg.generated.mbti
+*.bin
+!tests/fixtures/test_small.bin

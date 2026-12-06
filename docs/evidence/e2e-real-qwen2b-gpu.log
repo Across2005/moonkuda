@@ -1,0 +1,142 @@
+=== MoonKUDA LLM operator e2e (MoonBit-managed) ===
+ku_init: rc=0
+backend_sim=false
+ku_ctx_create: rc=0
+vec_add load_ptx: rc=0
+vec_add get_function: rc=0
+vec_add alloc a: rc=0
+vec_add alloc b: rc=0
+vec_add alloc c: rc=0
+vec_add h2d a: rc=0
+vec_add h2d b: rc=0
+vec_add launch: rc=0
+vec_add sync: rc=0
+vec_add d2h c: rc=0
+vec_add: PASS maxdiff=0
+vec_add free a: rc=0
+vec_add free b: rc=0
+vec_add free c: rc=0
+silu load_ptx: rc=0
+silu get_function: rc=0
+silu alloc x: rc=0
+silu alloc y: rc=0
+silu h2d x: rc=0
+silu launch: rc=0
+silu sync: rc=0
+silu d2h y: rc=0
+silu: PASS maxdiff=4.7683716e-7
+silu free x: rc=0
+silu free y: rc=0
+rope load_ptx: rc=0
+rope get_function: rc=0
+rope alloc x: rc=0
+rope alloc cos: rc=0
+rope alloc sin: rc=0
+rope alloc y: rc=0
+rope h2d x: rc=0
+rope h2d cos: rc=0
+rope h2d sin: rc=0
+rope launch: rc=0
+rope sync: rc=0
+rope d2h y: rc=0
+rope: PASS maxdiff=5.9604645e-8
+rope free x: rc=0
+rope free cos: rc=0
+rope free sin: rc=0
+rope free y: rc=0
+gelu load_ptx: rc=0
+gelu get_function: rc=0
+gelu alloc x: rc=0
+gelu alloc y: rc=0
+gelu h2d x: rc=0
+gelu launch: rc=0
+gelu sync: rc=0
+gelu d2h y: rc=0
+gelu: PASS maxdiff=4.7683716e-7
+gelu free x: rc=0
+gelu free y: rc=0
+rmsnorm load_ptx: rc=0
+rmsnorm get_function: rc=0
+rmsnorm alloc x: rc=0
+rmsnorm alloc w: rc=0
+rmsnorm alloc y: rc=0
+rmsnorm h2d x: rc=0
+rmsnorm h2d w: rc=0
+rmsnorm launch: rc=0
+rmsnorm sync: rc=0
+rmsnorm d2h y: rc=0
+rmsnorm: PASS maxdiff=0.000002861023
+rmsnorm free x: rc=0
+rmsnorm free w: rc=0
+rmsnorm free y: rc=0
+softmax load_ptx: rc=0
+softmax get_function: rc=0
+softmax alloc x: rc=0
+softmax alloc y: rc=0
+softmax h2d x: rc=0
+softmax launch: rc=0
+softmax sync: rc=0
+softmax d2h y: rc=0
+softmax: PASS maxdiff=2.3283064e-10
+softmax free x: rc=0
+softmax free y: rc=0
+gemv load_ptx: rc=0
+gemv get_function: rc=0
+gemv alloc A: rc=0
+gemv alloc x: rc=0
+gemv alloc y: rc=0
+gemv h2d A: rc=0
+gemv h2d x: rc=0
+gemv launch: rc=0
+gemv sync: rc=0
+gemv d2h y: rc=0
+gemv: PASS maxdiff=0
+gemv free A: rc=0
+gemv free x: rc=0
+gemv free y: rc=0
+OVERALL: PASS
+=== MoonKUDA decoder block forward (engine core) ===
+model=Qwen3.5-2B-Q4_K_M key=qwen2b arch=qwen35
+config: dim=2048 ffn=6144 heads=8/2 head_dim=256 layers=24 full_attn=6 eps=0.000001
+source=E:/model/_snapshots/unsloth/Qwen3.5-2B-GGUF/Qwen3.5-2B-Q4_K_M.gguf
+stages=10 backend_sim=false
+  attn_norm: PASS maxdiff=4.7683716e-7
+  q: PASS maxdiff=0.000013828278
+  k: PASS maxdiff=0.000013828278
+  v: PASS maxdiff=0.000013828278
+  q_rope: PASS maxdiff=0.000014781952
+  k_rope: PASS maxdiff=0.000014305115
+  attn_probs: PASS maxdiff=0.0000012516975
+  attn_proj: PASS maxdiff=0.0000016391277
+  h1_residual: PASS maxdiff=0.00000166893
+  out: PASS maxdiff=1.25
+  final_hidden: PASS maxdiff=1.25
+BLOCK OVERALL: PASS
+=== MoonKUDA real GGUF weights forward ===
+WEIGHTS: loaded key=qwen2b tensors=13
+REAL WEIGHTS: model=qwen2b tensors=13 backend_sim=false
+REAL WEIGHTS: q_gate_half=loaded-unused qk_norm=applied attn_proj=applied
+  real attn_norm: PASS maxdiff=0.0000014305115
+  real q: PASS maxdiff=0.000006914139
+  real k: PASS maxdiff=0.0000038146973
+  real v: PASS maxdiff=0.000002861023
+  real q_rope: PASS maxdiff=0.00001001358
+  real k_rope: PASS maxdiff=0.0000047683716
+  real attn_probs: PASS maxdiff=3.2782555e-7
+  real attn_proj: PASS maxdiff=0.0000010877848
+  real h1_residual: PASS maxdiff=0.0000010728836
+  real out: PASS maxdiff=0.0000012218952
+  real final_hidden: PASS maxdiff=0.0000012218952
+REAL WEIGHTS BLOCK OVERALL: PASS
+REAL LM HEAD: ref_token=1 eng_token=1 deterministic=PASS
+=== MoonKUDA engine loop (generate) ===
+model=Qwen3.5-2B-Q4_K_M backend_sim=false seed=12345
+generate: tokens=[3, 3, 3, 3, 3, 3]
+generate: deterministic=PASS
+=== MoonKUDA continuous batch (generate_batch) ===
+model=Qwen3.5-2B-Q4_K_M backend_sim=false requests=3
+batch req 0: tokens=[2, 2]
+batch req 1: tokens=[5, 5, 5]
+batch req 2: tokens=[6, 6]
+batch: deterministic=PASS
+ku_ctx_destroy: rc=0

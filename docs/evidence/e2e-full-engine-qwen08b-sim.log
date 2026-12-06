@@ -1,0 +1,113 @@
+=== MoonKUDA LLM operator e2e (MoonBit-managed) ===
+ku_init: rc=-1
+backend_sim=true
+ku_ctx_create: rc=0
+vec_add load_ptx: rc=0
+vec_add get_function: rc=0
+vec_add alloc a: rc=0
+vec_add alloc b: rc=0
+vec_add alloc c: rc=0
+vec_add h2d a: rc=0
+vec_add h2d b: rc=0
+vec_add: CPU sim twin
+vec_add: PASS maxdiff=0
+vec_add free a: rc=0
+vec_add free b: rc=0
+vec_add free c: rc=0
+silu load_ptx: rc=0
+silu get_function: rc=0
+silu alloc x: rc=0
+silu alloc y: rc=0
+silu h2d x: rc=0
+silu: CPU sim twin
+silu: PASS maxdiff=0
+silu free x: rc=0
+silu free y: rc=0
+rope load_ptx: rc=0
+rope get_function: rc=0
+rope alloc x: rc=0
+rope alloc cos: rc=0
+rope alloc sin: rc=0
+rope alloc y: rc=0
+rope h2d x: rc=0
+rope h2d cos: rc=0
+rope h2d sin: rc=0
+rope: CPU sim twin
+rope: PASS maxdiff=0
+rope free x: rc=0
+rope free cos: rc=0
+rope free sin: rc=0
+rope free y: rc=0
+gelu load_ptx: rc=0
+gelu get_function: rc=0
+gelu alloc x: rc=0
+gelu alloc y: rc=0
+gelu h2d x: rc=0
+gelu: CPU sim twin
+gelu: PASS maxdiff=0
+gelu free x: rc=0
+gelu free y: rc=0
+rmsnorm load_ptx: rc=0
+rmsnorm get_function: rc=0
+rmsnorm alloc x: rc=0
+rmsnorm alloc w: rc=0
+rmsnorm alloc y: rc=0
+rmsnorm h2d x: rc=0
+rmsnorm h2d w: rc=0
+rmsnorm: CPU sim twin
+rmsnorm: PASS maxdiff=0
+rmsnorm free x: rc=0
+rmsnorm free w: rc=0
+rmsnorm free y: rc=0
+softmax load_ptx: rc=0
+softmax get_function: rc=0
+softmax alloc x: rc=0
+softmax alloc y: rc=0
+softmax h2d x: rc=0
+softmax: CPU sim twin
+softmax: PASS maxdiff=0
+softmax free x: rc=0
+softmax free y: rc=0
+gemv load_ptx: rc=0
+gemv get_function: rc=0
+gemv alloc A: rc=0
+gemv alloc x: rc=0
+gemv alloc y: rc=0
+gemv h2d A: rc=0
+gemv h2d x: rc=0
+gemv: CPU sim twin
+gemv: PASS maxdiff=0
+gemv free A: rc=0
+gemv free x: rc=0
+gemv free y: rc=0
+OVERALL: PASS
+=== MoonKUDA decoder block forward (engine core) ===
+model=Qwen3.8-0.8B-Distill-Q8_0 key=qwen08b arch=qwen35
+config: dim=1024 ffn=3584 heads=8/2 head_dim=256 layers=25 full_attn=6 eps=0.000001
+source=E:/model/_snapshots/conanfans/Qwen3.8-0.8B-Distill/Qwen3.8-0.8B-Distill-Q8_0.gguf
+stages=10 backend_sim=true
+  attn_norm: PASS maxdiff=0
+  q: PASS maxdiff=0
+  k: PASS maxdiff=0
+  v: PASS maxdiff=0
+  q_rope: PASS maxdiff=0
+  k_rope: PASS maxdiff=0
+  attn_probs: PASS maxdiff=0
+  attn_proj: PASS maxdiff=0
+  h1_residual: PASS maxdiff=0
+  out: PASS maxdiff=0
+  final_hidden: PASS maxdiff=0
+BLOCK OVERALL: PASS
+=== MoonKUDA real GGUF weights forward ===
+REAL WEIGHTS: SKIP (MOONKUDA_WEIGHTS unset)
+=== MoonKUDA engine loop (generate) ===
+model=Qwen3.8-0.8B-Distill-Q8_0 backend_sim=true seed=12345
+generate: tokens=[3, 3, 3, 3, 3, 3]
+generate: deterministic=PASS
+=== MoonKUDA continuous batch (generate_batch) ===
+model=Qwen3.8-0.8B-Distill-Q8_0 backend_sim=true requests=3
+batch req 0: tokens=[3, 3]
+batch req 1: tokens=[9, 3, 3]
+batch req 2: tokens=[10, 8]
+batch: deterministic=PASS
+ku_ctx_destroy: rc=0

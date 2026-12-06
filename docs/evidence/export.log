@@ -1,0 +1,46 @@
+ggml oracle: ggml-base.dll
+
+=== qwen08b (Qwen3.8-0.8B-Distill-Q8_0) ===
+  data_offset=10959840
+  arch=qwen35 dim=1024 ffn=3584 head_dim=256 heads=8/2 eps=9.999999974752427e-07
+  blk.3.attn_norm.weight: dims=[1024] type=0 n=1024 min=0.9648 max=1.8398
+  blk.3.post_attention_norm.weight: dims=[1024] type=0 n=1024 min=0.7959 max=1.4629
+  blk.3.attn_q.weight: dims=[1024, 4096] type=8 n=4194304 min=-0.2373 max=0.2500
+  type 8: roundtrip PASS worst_rel=0.00000 tol=0.005
+  blk.3.attn_k.weight: dims=[1024, 512] type=8 n=524288 min=-0.1074 max=0.1138
+  blk.3.attn_v.weight: dims=[1024, 512] type=8 n=524288 min=-0.1348 max=0.1308
+  blk.3.attn_q_norm.weight: dims=[256] type=0 n=256 min=0.7891 max=2.2266
+  blk.3.attn_k_norm.weight: dims=[256] type=0 n=256 min=0.1016 max=2.6328
+  blk.3.attn_output.weight: dims=[2048, 1024] type=8 n=2097152 min=-0.1624 max=0.3263
+  blk.3.ffn_gate.weight: dims=[1024, 3584] type=8 n=3670016 min=-0.1338 max=0.1495
+  blk.3.ffn_up.weight: dims=[1024, 3584] type=8 n=3670016 min=-0.0644 max=0.0942
+  blk.3.ffn_down.weight: dims=[3584, 1024] type=8 n=3670016 min=-0.2256 max=0.1699
+  output_norm.weight: dims=[1024] type=0 n=1024 min=0.2227 max=6.3125
+  token_embd.weight: dims=[1024, 64] type=8 n=65536 min=-0.1079 max=0.1289
+  output.weight: TIED to token_embd.weight (expected)
+  WROTE docs\evidence\moonkuda\weights\qwen08b.bin (73677606 bytes, 13 tensors)
+  SNAPSHOT integrity: PASS
+
+=== qwen2b (Qwen3.5-2B-Q4_K_M) ===
+  data_offset=10961920
+  arch=qwen35 dim=2048 ffn=6144 head_dim=256 heads=8/2 eps=9.999999974752427e-07
+  blk.3.attn_norm.weight: dims=[2048] type=0 n=2048 min=0.7266 max=1.7109
+  blk.3.post_attention_norm.weight: dims=[2048] type=0 n=2048 min=0.4883 max=1.3516
+  blk.3.attn_q.weight: dims=[2048, 4096] type=12 n=8388608 min=-0.2454 max=0.3200
+  type 12: roundtrip PASS worst_rel=0.00000 tol=0.05
+  blk.3.attn_k.weight: dims=[2048, 512] type=12 n=1048576 min=-0.1389 max=0.1424
+  blk.3.attn_v.weight: dims=[2048, 512] type=14 n=1048576 min=-0.1277 max=0.1394
+  type 14: roundtrip PASS worst_rel=0.00052 tol=0.05
+  blk.3.attn_q_norm.weight: dims=[256] type=0 n=256 min=0.5840 max=2.1797
+  blk.3.attn_k_norm.weight: dims=[256] type=0 n=256 min=0.1250 max=2.5938
+  blk.3.attn_output.weight: dims=[2048, 2048] type=12 n=4194304 min=-0.2550 max=0.3789
+  blk.3.ffn_gate.weight: dims=[2048, 6144] type=12 n=12582912 min=-0.1388 max=0.1582
+  blk.3.ffn_up.weight: dims=[2048, 6144] type=12 n=12582912 min=-0.0759 max=0.1186
+  blk.3.ffn_down.weight: dims=[6144, 2048] type=12 n=12582912 min=-0.3225 max=0.2038
+  output_norm.weight: dims=[2048] type=0 n=2048 min=0.2188 max=6.3750
+  token_embd.weight: dims=[2048, 64] type=14 n=131072 min=-0.1149 max=0.1298
+  output.weight: TIED to token_embd.weight (expected)
+  WROTE docs\evidence\moonkuda\weights\qwen2b.bin (210266917 bytes, 13 tensors)
+  SNAPSHOT integrity: PASS
+
+ALL EXPORT + VERIFY DONE

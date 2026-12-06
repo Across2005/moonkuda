@@ -1,0 +1,23 @@
+=== MoonKUDA end-to-end (MoonBit-managed) ===
+ku_init: rc=0
+backend_sim=false
+ku_ctx_create: rc=0
+ku_module_load_ptx: rc=0
+module_id=2
+ku_module_get_function: rc=0
+func_id=3
+ku_mem_alloc a: rc=0
+ku_mem_alloc b: rc=0
+ku_mem_alloc c: rc=0
+ku_memcpy_h2d a: rc=0
+ku_memcpy_h2d b: rc=0
+validate_launch: rc=0
+ku_launch: rc=0
+ku_ctx_sync: rc=0
+ku_memcpy_d2h c: rc=0
+RESULT: PASS
+c[0]=0 c[1023]=3069
+ku_mem_free a: rc=0
+ku_mem_free b: rc=0
+ku_mem_free c: rc=0
+ku_ctx_destroy: rc=0

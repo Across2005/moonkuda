@@ -1,0 +1,239 @@
+///| Real GGUF weight snapshot loader (MKW1 format from tools/export_gguf_weights.py).
+///| Pure MoonBit decoding + FNV-1a integrity check. The C stub performs only
+///| one file-size query and one atomic fread(); all parsing/validation policy
+///| lives here.
+
+///| One decoded tensor from a snapshot.
+pub struct WeightTensor {
+  name : String
+  dims : Array[Int]
+  src_type : Int
+  data : FixedArray[Float]
+}
+
+///| Loaded snapshot: architecture + tensor dictionary.
+pub struct WeightSnapshot {
+  model_key : String
+  dim : Int
+  ffn : Int
+  head_dim : Int
+  n_heads : Int
+  n_kv : Int
+  eps : Float
+  tensors : Array[WeightTensor]
+}
+
+///| Convert an ASCII path to UTF-8 bytes (paths in this project are ASCII).
+fn path_bytes(path : String) -> FixedArray[Byte] {
+  let b = FixedArray::make(path.length() + 1, b'\x00')
+  for i in 0..<path.length() {
+    let c = path[i]
+    b[i] = (c.to_uint() & 0xFF).to_byte()
+  }
+  b
+}
+
+struct SnapshotBytes {
+  buf : FixedArray[Byte]
+  len : Int
+}
+
+///| Read the snapshot into an exact-size buffer. `cap` is a hard guard against
+///| accidental multi-GB reads; no trimming copy is made.
+fn read_snapshot_bytes(path : String, cap : Int) -> SnapshotBytes? {
+  let p = path_bytes(path)
+  let sz64 = @ffi.moonku_file_size(p, path.length())
+  if sz64 <= 0 || sz64 > cap.to_int64() { return None }
+  let sz = sz64.to_int()
+  let out = FixedArray::make(sz, b'\x00')
+  let n = @ffi.moonku_read_file(p, path.length(), out, sz)
+  if n != sz { return None }
+  Some({ buf: out, len: n })
+}
+
+// ---- little-endian byte readers over FixedArray[Byte] ----
+
+fn rd_u8(b : FixedArray[Byte], pos : Int) -> Int { b[pos].to_int() }
+
+fn rd_u32(b : FixedArray[Byte], pos : Int) -> Int {
+  let b0 = rd_u8(b, pos)
+  let b1 = rd_u8(b, pos + 1)
+  let b2 = rd_u8(b, pos + 2)
+  let b3 = rd_u8(b, pos + 3)
+  b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+fn rd_f32(b : FixedArray[Byte], pos : Int) -> Float {
+  let bits = rd_u32(b, pos)
+  Float::reinterpret_from_uint(bits.to_uint())
+}
+
+fn ascii_string(b : FixedArray[Byte], pos : Int, n : Int) -> String {
+  let mut s = ""
+  for i in 0..<n {
+    let c = Char::from_int(rd_u8(b, pos + i))
+    s = s + c.to_string()
+  }
+  s
+}
+
+fn fnv1a(b : FixedArray[Byte], pos : Int, len : Int) -> Int {
+  let mut h = 0x811C9DC5
+  for i in 0..<len {
+    h = h ^ rd_u8(b, pos + i)
+    h = (h * 0x01000193) & 0xFFFFFFFF
+  }
+  h
+}
+
+///| Parse a full MKW1 snapshot. Returns None on magic/version/checksum failure.
+pub fn load_snapshot(path : String, cap : Int) -> WeightSnapshot? {
+  let sb = match read_snapshot_bytes(path, cap) {
+    Some(v) => v
+    None => return None
+  }
+  let bytes = sb.buf
+  let len = sb.len
+  if len < 8 { return None }
+  let magic = ascii_string(bytes, 0, 4)
+  if magic != "MKW1" { return None }
+  if rd_u32(bytes, 4) != 1 { return None }
+
+  let mut pos = 8
+  let klen = rd_u32(bytes, pos)
+  pos = pos + 4
+  if klen <= 0 || klen > 1024 || pos + klen > len { return None }
+  let model_key = ascii_string(bytes, pos, klen)
+  pos = pos + klen
+
+  if pos + 24 > len { return None }
+  let dim = rd_u32(bytes, pos)
+  let ffn = rd_u32(bytes, pos + 4)
+  let head_dim = rd_u32(bytes, pos + 8)
+  let n_heads = rd_u32(bytes, pos + 12)
+  let n_kv = rd_u32(bytes, pos + 16)
+  let eps = rd_f32(bytes, pos + 20)
+  pos = pos + 24
+
+  if pos + 4 > len { return None }
+  let n_tensors = rd_u32(bytes, pos)
+  pos = pos + 4
+  let tensors : Array[WeightTensor] = []
+  for _ in 0..<n_tensors {
+    if pos + 4 > len { return None }
+    let nlen = rd_u32(bytes, pos)
+    pos = pos + 4
+    if nlen <= 0 || nlen > 1024 || pos + nlen > len { return None }
+    let name = ascii_string(bytes, pos, nlen)
+    pos = pos + nlen
+
+    if pos + 4 > len { return None }
+    let nd = rd_u32(bytes, pos)
+    pos = pos + 4
+    if nd <= 0 || nd > 4 || pos + nd * 8 > len { return None }
+    let dims : Array[Int] = []
+    for _ in 0..<nd {
+      dims.push(rd_u32(bytes, pos)) // low 32 bits; sizes are < 2^31
+      pos = pos + 8
+    }
+
+    if pos + 16 > len { return None }
+    let src_type = rd_u32(bytes, pos)
+    // n_elems is u64 on disk; project tensors are well below 2^31 elements.
+    let n_elems = rd_u32(bytes, pos + 4)
+    let checksum = rd_u32(bytes, pos + 12)
+    pos = pos + 16
+
+    let data_bytes = n_elems * 4
+    if data_bytes < 0 || pos + data_bytes > len { return None }
+    if fnv1a(bytes, pos, data_bytes) != checksum { return None }
+
+    let data : FixedArray[Float] = FixedArray::make(n_elems, 0.0)
+    for i in 0..<n_elems {
+      data[i] = rd_f32(bytes, pos + i * 4)
+    }
+    pos = pos + data_bytes
+    tensors.push({ name: name, dims: dims, src_type: src_type, data: data })
+  }
+
+  Some({
+    model_key: model_key,
+    dim: dim,
+    ffn: ffn,
+    head_dim: head_dim,
+    n_heads: n_heads,
+    n_kv: n_kv,
+    eps: eps,
+    tensors: tensors,
+  })
+}
+
+///| Look up a tensor by its snapshot name (e.g. "blk.3.attn_q.weight").
+pub fn find_tensor(snap : WeightSnapshot, name : String) -> FixedArray[Float]? {
+  for t in snap.tensors {
+    if t.name == name { return Some(t.data) }
+  }
+  None
+}
+
+///| Look up tensor dimensions; used to validate matrix mapping before GEMV.
+pub fn find_dims(snap : WeightSnapshot, name : String) -> Array[Int]? {
+  for t in snap.tensors {
+    if t.name == name { return Some(t.dims) }
+  }
+  None
+}
+
+///| Count tensors in a snapshot (for tests / diagnostics).
+pub fn tensor_count(snap : WeightSnapshot) -> Int { snap.tensors.length() }
+
+// ---- active snapshot cache -------------------------------------------------
+
+struct ActiveWeights {
+  mut tried : Bool
+  mut snap : WeightSnapshot?
+}
+
+let active_weights : ActiveWeights = { tried: false, snap: None }
+
+///| Return the snapshot named by MOONKUDA_WEIGHTS, loading it at most once.
+///| Without the env var the engine keeps its synthetic deterministic path.
+pub fn active_snapshot() -> WeightSnapshot? {
+  if active_weights.tried { return active_weights.snap }
+  active_weights.tried = true
+  match @env.get_env_var("MOONKUDA_WEIGHTS") {
+    Some(path) => {
+      let snap = load_snapshot(path, 400000000)
+      match snap {
+        Some(s) => { println("WEIGHTS: loaded key=\{s.model_key} tensors=\{s.tensors.length()}") }
+        None => { println("WEIGHTS: load FAILED path=\{path}") }
+      }
+      active_weights.snap = snap
+      snap
+    }
+    None => None
+  }
+}
+
+test "MKW1 snapshot loads and validates tensor payloads" {
+  match load_snapshot("tests/fixtures/test_small.bin", 100000) {
+    Some(s) => {
+      assert_eq(s.model_key, "unit")
+      assert_eq(s.dim, 4)
+      assert_eq(s.head_dim, 2)
+      assert_eq(tensor_count(s), 2)
+      match find_tensor(s, "a.weight") {
+        Some(v) => {
+          assert_eq(v.length(), 4)
+          assert_eq(v[2], Float::from_int(3))
+        }
+        None => assert_eq(1, 0)
+      }
+      match find_dims(s, "b.weight") {
+        Some(d) => assert_eq(d.length(), 2)
+        None => assert_eq(1, 0)
+      }
+    }
+    None => assert_eq(1, 0)
+  }
+}

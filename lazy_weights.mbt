@@ -1,0 +1,294 @@
+///| Lazy MKW1 v2 snapshot loader: reads a small .idx sidecar and fetches
+///| tensor f32 payloads on demand with 64-bit file offsets. Avoids loading
+///| multi-GB snapshots into memory (MoonBit native Int is 32-bit).
+
+pub struct LazyTensor {
+  name : String
+  dims : Array[Int]
+  data_off : Int64
+  n_elems : Int
+  gg_type : Int  // GGUF tensor type; 0 for MKW1 snapshots (already f32)
+}
+
+pub struct LazySnapshot {
+  path : String
+  model_key : String
+  dim : Int
+  ffn : Int
+  head_dim : Int
+  n_heads : Int
+  n_kv : Int
+  eps : Float
+  layers : Int
+  ssm_state : Int
+  ssm_group : Int
+  ssm_dt_rank : Int
+  ssm_inner : Int
+  ssm_conv : Int
+  expert_count : Int
+  expert_used : Int
+  ffn_exp : Int
+  is_moe : Bool
+  version : Int
+  tensors : Array[LazyTensor]
+  is_direct : Bool  // true = read+dequant directly from GGUF, false = MKW1 f32 snapshot
+  vocab : Int       // token_embd vocab size (0 for snapshots)
+  arch : String     // GGUF architecture name ("" for old snapshots)
+  moe_ext : Array[Int]  // [ffn_shexp, weights_norm, gating, scale_bits] (v2 GIDX)
+}
+
+fn lw_path_bytes(path : String) -> FixedArray[Byte] {
+  let b = FixedArray::make(path.length() + 1, b'\x00')
+  for i in 0..<path.length() { b[i] = (path[i].to_uint() & 0xFF).to_byte() }
+  b
+}
+
+fn lw_rd_u32(b : FixedArray[Byte], p : Int) -> Int {
+  b[p].to_int() | (b[p + 1].to_int() << 8) |
+  (b[p + 2].to_int() << 16) | (b[p + 3].to_int() << 24)
+}
+
+fn lw_rd_u64(b : FixedArray[Byte], p : Int) -> Int64 {
+  let mut v : Int64 = 0L
+  for i in 0..<8 {
+    v = v | (b[p + i].to_int().to_int64() << (i * 8))
+  }
+  v
+}
+
+fn lw_ascii(b : FixedArray[Byte], p : Int, n : Int) -> String {
+  let mut s = ""
+  for i in 0..<n { s = s + Char::from_int(b[p + i].to_int()).to_string() }
+  s
+}
+
+///| Read an entire small file into memory.
+fn lw_read_all(path : String, cap : Int) -> (FixedArray[Byte], Int)? {
+  let p = lw_path_bytes(path)
+  let sz = @ffi.moonku_file_size(p, path.length())
+  if sz <= 0 || sz > cap.to_int64() { return None }
+  let buf = FixedArray::make(sz.to_int(), b'\x00')
+  if @ffi.moonku_read_file(p, path.length(), buf, sz.to_int()) != sz.to_int() { return None }
+  Some((buf, sz.to_int()))
+}
+
+///| Load lazy snapshot: parse main header + .idx sidecar (small), no payload.
+pub fn load_lazy(snap_path : String) -> LazySnapshot? {
+  let main_opt = lw_read_all_header(snap_path)
+  guard main_opt is Some((mb, mlen)) else { return None }
+  let idx_path = snap_path + ".idx"
+  let idx_opt = lw_read_all(idx_path, 8 * 1024 * 1024)
+  guard idx_opt is Some((ib, ilen)) else { return None }
+
+  // main header: magic(4) ver(4) klen(4) key dims(20) eps(4) ssm(24)
+  //   v3 adds moe(16), then nt(4)
+  let version = lw_rd_u32(mb, 4)
+  let klen = lw_rd_u32(mb, 8)
+  let key = lw_ascii(mb, 12, klen)
+  let hp = 12 + klen
+  let dim = lw_rd_u32(mb, hp)
+  let ffn = lw_rd_u32(mb, hp + 4)
+  let head_dim = lw_rd_u32(mb, hp + 8)
+  let n_heads = lw_rd_u32(mb, hp + 12)
+  let n_kv = lw_rd_u32(mb, hp + 16)
+  let eps = Float::reinterpret_from_uint(lw_rd_u32(mb, hp + 20).to_uint())
+  let sp = hp + 24
+  let layers = lw_rd_u32(mb, sp)
+  let ssm_state = lw_rd_u32(mb, sp + 4)
+  let ssm_group = lw_rd_u32(mb, sp + 8)
+  let ssm_dt_rank = lw_rd_u32(mb, sp + 12)
+  let ssm_inner = lw_rd_u32(mb, sp + 16)
+  let ssm_conv = lw_rd_u32(mb, sp + 20)
+  let mp = sp + 24
+  let mut expert_count = 0
+  let mut expert_used = 0
+  let mut ffn_exp = 0
+  let mut is_moe = false
+  if version >= 3 {
+    expert_count = lw_rd_u32(mb, mp)
+    expert_used = lw_rd_u32(mb, mp + 4)
+    ffn_exp = lw_rd_u32(mb, mp + 8)
+    is_moe = lw_rd_u32(mb, mp + 12) != 0
+  }
+
+  // idx: per tensor name, dims, data_off(u64), n(u64)
+  let mut pos = 0
+  let tensors : Array[LazyTensor] = []
+  while pos < ilen {
+    let nl = lw_rd_u32(ib, pos)
+    pos = pos + 4
+    if nl <= 0 || nl > 1024 || pos + nl > ilen { return None }
+    let name = lw_ascii(ib, pos, nl)
+    pos = pos + nl
+    let nd = lw_rd_u32(ib, pos)
+    pos = pos + 4
+    let dims : Array[Int] = []
+    for _ in 0..<nd {
+      dims.push(lw_rd_u64(ib, pos).to_int())
+      pos = pos + 8
+    }
+    let off = lw_rd_u64(ib, pos)
+    pos = pos + 8
+    let n = lw_rd_u64(ib, pos).to_int()
+    pos = pos + 8
+    tensors.push({ name, dims, data_off: off, n_elems: n, gg_type: 0 })
+  }
+  Some({
+    path: snap_path, model_key: key, dim, ffn, head_dim, n_heads, n_kv, eps,
+    layers, ssm_state, ssm_group, ssm_dt_rank, ssm_inner, ssm_conv,
+    expert_count, expert_used, ffn_exp, is_moe, version,
+    tensors, is_direct: false, vocab: 0, arch: "", moe_ext: [],
+  })
+}
+
+///| Read just the main header prefix (first 4KB) of a v2 snapshot.
+fn lw_read_all_header(path : String) -> (FixedArray[Byte], Int)? {
+  let p = lw_path_bytes(path)
+  let buf = FixedArray::make(4096, b'\x00')
+  let got = @ffi.moonku_read_file(p, path.length(), buf, 4096)
+  if got < 64 { return None }
+  Some((buf, got))
+}
+
+///| Fetch one tensor's f32 payload on demand.
+pub fn lazy_tensor(snap : LazySnapshot, name : String) -> FixedArray[Float]? {
+  for t in snap.tensors {
+    if t.name == name {
+      let buf = FixedArray::make(t.n_elems, (0.0 : Float))
+      let p = lw_path_bytes(snap.path)
+      let got = if snap.is_direct {
+        @ffi.moonku_gguf_dequant(p, snap.path.length(), t.data_off, t.gg_type, buf, t.n_elems)
+      } else {
+        @ffi.moonku_read_f32_at(p, snap.path.length(), t.data_off, buf, t.n_elems)
+      }
+      if got != t.n_elems { return None }
+      return Some(buf)
+    }
+  }
+  None
+}
+
+///| Get dimensions of a tensor by name (metadata only, no payload read).
+pub fn lazy_dims(snap : LazySnapshot, name : String) -> Array[Int]? {
+  for t in snap.tensors {
+    if t.name == name { return Some(t.dims) }
+  }
+  None
+}
+
+///| Get the file data offset of a tensor by name.
+pub fn lazy_data_off(snap : LazySnapshot, name : String) -> Int64? {
+  for t in snap.tensors {
+    if t.name == name { return Some(t.data_off) }
+  }
+  None
+}
+
+///| Load a GIDX direct index: points at a GGUF file and dequantizes tensors on
+///| demand. Format mirrors MKW1 v3 header but stores absolute GGUF byte
+///| offsets and ggml tensor types instead of f32 payloads.
+pub fn load_gguf_direct(gidx_path : String) -> LazySnapshot? {
+  let pp = lw_path_bytes(gidx_path)
+  let hdr = FixedArray::make(64, b'\x00')
+  let hn = @ffi.moonku_read_file(pp, gidx_path.length(), hdr, 64)
+  if hn < 64 { return None }
+  // magic GIDX at 0, version at 4, path_len at 8
+  if hdr[0] != b'G' || hdr[1] != b'I' || hdr[2] != b'D' || hdr[3] != b'X' { return None }
+  let version = lw_rd_u32(hdr, 4)
+  if version != 1 && version != 2 { return None }
+  let plen = lw_rd_u32(hdr, 8)
+  if plen <= 0 || plen > 4096 { return None }
+  let pb = FixedArray::make(plen + 256, b'\x00')
+  if @ffi.moonku_read_file(pp, gidx_path.length(), pb, plen + 256) < plen + 256 { return None }
+  // GGUF path starts at offset 12
+  let mut gguf = ""
+  for i in 0..<plen { gguf = gguf + Char::from_int(pb[12 + i].to_int()).to_string() }
+  let hp = 12 + plen
+  let dim = lw_rd_u32(pb, hp)
+  let ffn = lw_rd_u32(pb, hp + 4)
+  let head_dim = lw_rd_u32(pb, hp + 8)
+  let n_heads = lw_rd_u32(pb, hp + 12)
+  let n_kv = lw_rd_u32(pb, hp + 16)
+  let eps = Float::reinterpret_from_uint(lw_rd_u32(pb, hp + 20).to_uint())
+  let layers = lw_rd_u32(pb, hp + 24)
+  let expert_count = lw_rd_u32(pb, hp + 28)
+  let expert_used = lw_rd_u32(pb, hp + 32)
+  let ffn_exp = lw_rd_u32(pb, hp + 36)
+  let vocab = lw_rd_u32(pb, hp + 40)
+  let is_moe = lw_rd_u32(pb, hp + 44) != 0
+  let mut arch = ""
+  let moe_ext : Array[Int] = []
+  let mut nt = 0
+  let mut body_off = 0
+  if version >= 2 {
+    // v2 extension: arch_len(u32)@hp+48, arch bytes@hp+52,
+    // then 4 u32 (shexp/norm/gating/scale_bits) + nt(u32)
+    let alen = lw_rd_u32(pb, hp + 48)
+    if alen > 0 && alen <= 64 {
+      let mut a = ""
+      for i in 0..<alen { a = a + Char::from_int(pb[hp + 52 + i].to_int()).to_string() }
+      arch = a
+    }
+    let ep = hp + 52 + alen
+    moe_ext.push(lw_rd_u32(pb, ep))
+    moe_ext.push(lw_rd_u32(pb, ep + 4))
+    moe_ext.push(lw_rd_u32(pb, ep + 8))
+    moe_ext.push(lw_rd_u32(pb, ep + 12))
+    nt = lw_rd_u32(pb, ep + 16)
+    body_off = ep + 20
+  } else {
+    nt = lw_rd_u32(pb, hp + 48)
+    body_off = hp + 52
+  }
+
+  // Read the entire index body onward (bounded: ~4MB).
+  let ilen = 4 * 1024 * 1024
+  let ib = FixedArray::make(ilen, b'\x00')
+  let got = @ffi.moonku_read_file(pp, gidx_path.length(), ib, ilen)
+  if got < 64 { return None }
+  // skip first body_off bytes already covered by pb? Re-read from body_off via
+  // a second buffer read at offset is not exposed; instead index into pb+ib:
+  // we re-read the whole file into ib and parse from body_off.
+  if @ffi.moonku_read_file(pp, gidx_path.length(), ib, ilen) < body_off { return None }
+  // ib[body_off..] holds tensor records
+  let tensors : Array[LazyTensor] = []
+  let mut pos = body_off
+  for _ in 0..<nt {
+    if pos + 4 > ilen { return None }
+    let nl = lw_rd_u32(ib, pos)
+    pos = pos + 4
+    if nl <= 0 || nl > 1024 || pos + nl > ilen { return None }
+    let name = lw_ascii(ib, pos, nl)
+    pos = pos + nl
+    let nd = lw_rd_u32(ib, pos)
+    pos = pos + 4
+    let dims : Array[Int] = []
+    for _ in 0..<nd {
+      if pos + 8 > ilen { return None }
+      dims.push(lw_rd_u64(ib, pos).to_int())
+      pos = pos + 8
+    }
+    if pos + 20 > ilen { return None }
+    let off = lw_rd_u64(ib, pos)
+    pos = pos + 8
+    let n = lw_rd_u64(ib, pos).to_int()
+    pos = pos + 8
+    let gt = lw_rd_u32(ib, pos)
+    pos = pos + 4
+    tensors.push({ name, dims, data_off: off, n_elems: n, gg_type: gt })
+  }
+  Some({
+    path: gguf, model_key: if arch == "" { "gemma4moe-direct" } else { arch }, dim, ffn, head_dim, n_heads, n_kv, eps,
+    layers, ssm_state: 0, ssm_group: 0, ssm_dt_rank: 0, ssm_inner: 0, ssm_conv: 0,
+    expert_count, expert_used, ffn_exp, is_moe, version,
+    tensors, is_direct: true, vocab, arch, moe_ext,
+  })
+}
+
+///| Get tensor metadata (including ggml type + absolute offset) without payload.
+pub fn lazy_tensor_meta(snap : LazySnapshot, name : String) -> LazyTensor? {
+  for t in snap.tensors {
+    if t.name == name { return Some(t) }
+  }
+  None
+}

@@ -55,3 +55,14 @@ pub fn select(key : String) -> ModelConfig {
     _ => qwen08b
   }
 }
+
+///| Construct a ModelConfig from catalog fields for the HTTP service.
+pub fn make_config(key : String, label : String, arch : String,
+                   dim : Int, ffn : Int, n_heads : Int, n_kv_heads : Int,
+                   head_dim : Int, layers : Int, full_attn : Int,
+                   eps : Float) -> ModelConfig {
+  {
+    key, label, path: "", arch, dim, ffn, n_heads, n_kv_heads,
+    head_dim, layers, full_attn, eps,
+  }
+}

@@ -1,0 +1,42 @@
+ggml oracle: ggml-base.dll
+
+=== qwen2b (Qwen3.5-2B-Q4_K_M) ===
+  data_offset=10961920
+  arch=qwen35 dim=2048 ffn=6144 head_dim=256 heads=8/2 eps=9.999999974752427e-07
+  FULL MODE: 320 tensors
+  streamed 10/320: blk.0.ssm_a
+  streamed 20/320: blk.1.ffn_down.weight
+  streamed 30/320: blk.1.ssm_out.weight
+  streamed 40/320: blk.2.ssm_beta.weight
+  streamed 50/320: blk.3.attn_q_norm.weight
+  streamed 60/320: blk.4.ffn_gate.weight
+  streamed 70/320: blk.5.attn_gate.weight
+  streamed 80/320: blk.5.ssm_conv1d.weight
+  streamed 90/320: blk.6.post_attention_norm.weight
+  streamed 100/320: blk.7.attn_norm.weight
+  streamed 110/320: blk.8.attn_norm.weight
+  streamed 120/320: blk.8.ssm_dt.bias
+  streamed 130/320: blk.9.ssm_a
+  streamed 140/320: blk.10.ffn_down.weight
+  streamed 150/320: blk.10.ssm_out.weight
+  streamed 160/320: blk.11.ffn_up.weight
+  streamed 170/320: blk.12.ssm_alpha.weight
+  streamed 180/320: blk.13.ffn_gate.weight
+  streamed 190/320: blk.14.attn_gate.weight
+  streamed 200/320: blk.14.ssm_conv1d.weight
+  streamed 210/320: blk.15.attn_v.weight
+  streamed 220/320: blk.16.ffn_up.weight
+  streamed 230/320: blk.17.attn_norm.weight
+  streamed 240/320: blk.17.ssm_dt.bias
+  streamed 250/320: blk.18.ssm_a
+  streamed 260/320: blk.19.attn_output.weight
+  streamed 270/320: blk.20.attn_qkv.weight
+  streamed 280/320: blk.20.ssm_norm.weight
+  streamed 290/320: blk.21.ssm_alpha.weight
+  streamed 300/320: blk.22.ffn_gate.weight
+  streamed 310/320: blk.23.attn_k.weight
+  streamed 320/320: blk.23.post_attention_norm.weight
+  WROTE docs\evidence\moonkuda\weights\qwen2b-full.bin (7527319259 bytes, 320 tensors)
+
+ALL EXPORT + VERIFY DONE
+EXIT=0

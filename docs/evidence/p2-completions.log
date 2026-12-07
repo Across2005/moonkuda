@@ -1,0 +1,16 @@
+=== P2 completions + SSE Mon Dec  7 13:16:19     2026 ===
+CMD: moonkuda.exe serve --port 8645
+--- POST /v1/completions (non-stream) ---
+{"id":"cmpl-moonkuda","object":"text_completion","created":0,"model":"qwen08b","choices":[{"index":0,"text":[10,2,2,2,2,2],"finish_reason":"stop"}],"usage":{"prompt_tokens":0,"completion_tokens":6},"engine_scope":"single-full-attention-layer","stream":false}
+--- POST /v1/completions (SSE) ---
+data: {"id":"cmpl-moonkuda","object":"text_completion","created":0,"model":"qwen08b","choices":[{"index":0,"delta":{"token":10},"finish_reason":null}]}
+
+data: {"id":"cmpl-moonkuda","object":"text_completion","created":0,"model":"qwen08b","choices":[{"index":0,"delta":{"token":2},"finish_reason":null}]}
+
+data: {"id":"cmpl-moonkuda","object":"text_completion","created":0,"model":"qwen08b","choices":[{"index":0,"delta":{"token":2},"finish_reason":null}]}
+
+data: {"id":"cmpl-moonkuda","object":"text_completion","created":0,"model":"qwen08b","choices":[{"index":0,"delta":{"token":2},"finish_reason":null}]}
+
+data: {"id":"cmpl-moonkuda","object":"text_completion","created":0,"model":"qwen08b","choic
+--- health after requests ---
+{"status":"ok","models":4,"ready":2,"backend":"gpu"}

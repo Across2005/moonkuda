@@ -1,0 +1,13 @@
+=== P3 tokenizer + chat Mon Dec  7 13:17:54     2026 ===
+TOKENIZER EXPORT:
+MKT1: tokens=248320 merges=247587 bos=0 eos=248046 bytes=7956132
+--- POST /v1/chat/completions ---
+{"id":"chatcmpl-moonkuda","object":"chat.completion","created":0,"model":"qwen08b","choices":[{"index":0,"message":{"role":"assistant","content":"(\"*&'0"},"finish_reason":"stop"}],"usage":{"prompt_tokens":0,"completion_tokens":6},"engine_scope":"single-full-attention-layer"}
+--- SSE chat ---
+data: {"id":"chatcmpl-moonkuda","object":"chat.completion.chunk","created":0,"model":"qwen08b","choices":[{"index":0,"delta":{"content":"+"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-moonkuda","object":"chat.completion.chunk","created":0,"model":"qwen08b","choices":[{"index":0,"delta":{"content":"#"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-moonkuda","object":"chat.completion.chunk","created":0,"model":"qwen08b","choices":[{"index":0,"delta":{"content":"#"},"finish_reason":null}]}
+
+da

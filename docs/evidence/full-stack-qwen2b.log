@@ -1,0 +1,11 @@
+=== Full layer stack 2B Mon Dec  7 14:15:38     2026 ===
+SNAPSHOT: qwen2b-full.bin 7527319259 bytes 320 tensors
+--- token-id ---
+=== MoonKUDA full layer stack (real weights) ===
+SNAPSHOT: key=qwen2b tensors=320 layers=24 ssm=128/16/16
+FULL FORWARD: tokens=[22868, 15363]
+--- text ---
+=== MoonKUDA full layer stack (text prompt) ===
+TOKENIZER: tokens=248320 merges=247587 ok=true
+PROMPT: text=Hello tokens=[9419]
+FULL TEXT: tokens=[141163, 167436, 22827, 29533] text=Ã§ÅÄ¤Ã¦Ä¾ÂºÄ Ã Â¦Ä·Ã Â¦Â¿Ã Â¦Â¨Ä listeners-\

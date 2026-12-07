@@ -1,0 +1,11 @@
+=== Full layer stack 0.8B Mon Dec  7 14:05:20     2026 ===
+SNAPSHOT: qwen08b-full.bin 3009588950 bytes 284 tensors
+--- token-id prompt ---
+=== MoonKUDA full layer stack (real weights) ===
+SNAPSHOT: key=qwen08b tensors=284 layers=25 ssm=128/16/16
+FULL FORWARD: tokens=[83912, 20009]
+--- text prompt ---
+=== MoonKUDA full layer stack (text prompt) ===
+TOKENIZER: tokens=248320 merges=247587 ok=true
+PROMPT: text=Hello tokens=[9419]
+FULL TEXT: tokens=[225429, 85991, 25916, 10720] text=ujuk.Choshopsitz

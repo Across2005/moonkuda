@@ -1,0 +1,12 @@
+=== P1 HTTP service Mon Dec  7 13:11:15     2026 ===
+CMD: moonkuda.exe serve --port 8642
+--- GET /health ---
+{"status":"ok","models":4,"ready":2,"backend":"gpu"}
+--- GET /v1/models ---
+object list models 4 ready 2
+-8-0-8b-distill-f16-gguf F16 qwen35 1024 False
+still-q8-0-ollama40-gguf Q8_0 qwen35 1024 False
+8-0-8b-distill-q8-0-gguf Q8_0 qwen35 1024 True
+b-qwen3-5-2b-q4-k-m-gguf Q4_K_M qwen35 2048 True
+--- GET /nope ---
+{"error":{"message":"unknown path","type":"invalid_request"}}

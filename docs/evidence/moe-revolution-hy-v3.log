@@ -1,0 +1,71 @@
+=== MoonKUDA MoE revolution: hy_v3 + new quant formats ===
+date: 2026-12-07
+
+--- hardware profile ---
+RAM 15.73 GB (free 8.51 GB); CPU i7-14650HX 16 cores; GPU RTX 5060 Laptop 6 GB;
+disk free 694 GB. GPU VRAM too small for full MoE; GIDX on-demand dequant is the path.
+
+--- download manifest (ModelScope, in progress) ---
+hy-mt3-30b-a3b-q4km.gguf      18.16 GB  (Q4_K_M, single file)
+qwen4-35b-a3b-iq1s-00001/2    9.08+10.73 GB (UD-IQ1_S, qwen4_moe)
+total 37.97 GB; tools/download_modelscope.py with resume; log download-moe.log
+
+--- C dequant extension (ffi/moonkuda_stub.c) ---
+Added Q8_0(type 8), Q4_K(type 12), BF16(type 30); unified ku_block_geom/ku_dequant_block.
+Verified by dvec harness against Python ggml-reference vectors:
+DEQUANT VECTORS: q4_k=256 q8_0=32 bf16=4 match=true
+  q4_k[0..4]=[2.5, 37.5, -7.5, 27.5]
+  q8_0[0..4]=[-15.625, -15.5, -15.375, -15.25]
+DVEC: PASS
+
+--- GIDX v2 (arch + MoE extension) ---
+Writer: tools/export_gguf_weights.py emits GIDX v2 with arch string + moe_ext
+[ffn_shexp, weights_norm, gating, scale_bits]. Loader: lazy_weights.mbt supports
+v1 (legacy) and v2. Verified ginfo on both:
+GIDX: arch=hy_v3 model=hy_v3 layers=48 dim=2048 experts=128/8 ffn_exp=768 vocab=120832 tensors=766 version=2 moe_ext=[768, 1, 2, 1077206319]
+GINFO: PASS
+GIDX: arch= model=gemma4moe-direct layers=30 dim=2816 experts=128/8 ffn_exp=704 vocab=262144 tensors=658 version=1 moe_ext=[]
+GINFO: PASS
+
+--- hy_v3 architecture (from real GGUF metadata) ---
+arch=hy_v3 layers=48 dim=2048 ffn=6912 head_dim=128 heads=32/4
+experts=128/top-8 ffn_exp=768 ffn_shexp=768 gating=2(sigmoid)
+expert_weights_norm=1 scale=2.826; exp_probs_b bias tensor present.
+Layout: layer0 dense (ffn_gate/up/down), layers 1-47 MoE (split gate/up_exps,
+not fused); attn q_norm/k_norm per-head; q/k RMSNorm + RoPE.
+Tensor types: BF16(30) ffn/experts, Q4_K(12) gate/up, Q6_K(14) attn/down,
+Q8_0(8) K/V, F32(0) norms/router.
+
+--- regression ---
+moon check: 0 errors; moon test: 50/50; dvec PASS; ginfo v1+v2 PASS.
+
+--- boundary ---
+Hy-MT3 full forward not yet run (weights still downloading). IQ1_S (type 19,
+Qwen4) dequant not implemented yet; needs 2048-entry iq1s_grid.
+
+--- dequant extension UPDATE (all 4 verified) ---
+Added Q8_0(8), Q4_K(12), BF16(30), IQ1_S(19) to C stub. IQ1_S uses expanded
+2048-entry iq1s_grid table from ggml-common.h (16KB). All verified against
+Python ggml-reference vectors via dvec harness:
+DEQUANT VECTORS: q4_k=256 q8_0=32 bf16=4 iq1_s=256 match=true
+  q4_k[0..4]=[2.5, 37.5, -7.5, 27.5]
+  q8_0[0..4]=[-15.625, -15.5, -15.375, -15.25]
+  iq1_s[0,40,96,152,200,255]=[-0.4375, 1.3125, -0.4375, -3.9375, 7.3125, -0.5625]
+DVEC: PASS
+
+--- hy_v3 router harness (partial weights, real GGUF) ---
+=== Hy-V3 MoE harness ===
+MODEL: arch=hy_v3 layers=48 dim=2048 experts=128/8 ffn_exp=768 moe_ext=[768, 1, 2, 1077206319]
+ROUTER A: experts=[29, 93, 8, 40, 18, 109, 89, 55] weights=[0.38677165, 0.37726235, 0.35497785, 0.3484488, 0.3459416, 0.34236762, 0.33614296, 0.33408695]
+ROUTER B: experts=[69, 114, 31, 76, 68, 107, 108, 111] weights=[0.38667, 0.3674878, 0.36387414, 0.3516332, 0.34763518, 0.34144333, 0.3356208, 0.33163562]
+HYV3 HARNESS: norm_sum=0.99999994 finite=true distinct=true
+HYV3 HARNESS: PASS
+HYV3: PASS
+
+--- final regression ---
+moon check: 0 errors; moon test: 50/50; dvec PASS (4 formats); ginfo v1+v2 PASS.
+
+--- remaining (background) ---
+Download in progress: hy-mt3 Q4_K_M 12%, qwen4 IQ1_S pending.
+Full 48-layer forward not run yet (needs complete weights).
+hy_v3 attention step not implemented (only FFN/router harness so far).

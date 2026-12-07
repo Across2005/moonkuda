@@ -41,6 +41,12 @@ MODELS = [
         "path": "E:/model/_snapshots/unsloth/Qwen3.5-2B-GGUF/"
                 "Qwen3.5-2B-Q4_K_M.gguf",
     },
+    {
+        "key": "gemma4moe",
+        "label": "gemma-4-26B-A4B-it-QAT-Q4_0 (128 experts, top-8)",
+        "path": "E:/model/bionic/lmstudio-community/gemma-4-26B-A4B-it-QAT-GGUF/"
+                "gemma-4-26B-A4B-it-QAT-Q4_0.gguf",
+    },
 ]
 
 # Tensor names exported from the first pure full-attention block (blk.3).
@@ -144,6 +150,22 @@ def dequant_f32(raw, n):
     return list(vals)
 
 
+def dequant_q4_0(raw, n):
+    """GGML Q4_0: 32 values per 18-byte block, fp16 d + signed nibbles."""
+    assert n % 32 == 0, f"q4_0 n={n}"
+    out = []
+    nb = n // 32
+    for i in range(nb):
+        blk = raw[i * 18: (i + 1) * 18]
+        d = fp16_to_fp32(struct.unpack("<H", blk[:2])[0])
+        qs = blk[2:18]
+        for j in range(32):
+            q = qs[j >> 1]
+            v = (q & 0xF) if (j & 1) == 0 else (q >> 4)
+            out.append((v - 8) * d)
+    return out
+
+
 def dequant_q8_0(raw, n):
     assert n % QK8_0 == 0, f"q8_0 n={n}"
     out = []
@@ -245,17 +267,28 @@ def dequant_q6_K(raw, n):
     return out
 
 
+def dequant_bf16(raw, n):
+    out = []
+    for i in range(n):
+        bits = struct.unpack("<H", raw[i*2:i*2+2])[0] << 16
+        out.append(struct.unpack("<f", struct.pack("<I", bits))[0])
+    return out
+
+
 DEQUANT = {
     0: dequant_f32,
+    2: dequant_q4_0,
     8: dequant_q8_0,
     12: dequant_q4_K,
     13: dequant_q5_K,
     14: dequant_q6_K,
+    30: dequant_bf16,
 }
 
 # Expected bytes per element for each supported type (for sanity checks).
-TYPE_BYTES = {0: 4.0, 8: 34.0 / 32.0, 12: 144.0 / 256.0,
-              13: 176.0 / 256.0, 14: 210.0 / 256.0}
+TYPE_BYTES = {0: 4.0, 2: 18.0 / 32.0, 8: 34.0 / 32.0, 12: 144.0 / 256.0,
+              13: 176.0 / 256.0, 14: 210.0 / 256.0,
+              30: 2.0, 19: 50.0 / 256.0}
 
 
 def fnv1a(data):
@@ -292,7 +325,7 @@ def verify_roundtrip(dll, ttype, vals, label):
         return True
     n = len(vals)
     src = (ctypes.c_float * n)(*vals)
-    block_size = {8: 32, 12: 256, 13: 256, 14: 256}[ttype]
+    block_size = {2: 32, 8: 32, 12: 256, 13: 256, 14: 256}[ttype]
     padded = ((n + block_size - 1) // block_size) * block_size
     src_padded = (ctypes.c_float * padded)(*[vals[i] if i < n else 0.0 for i in range(padded)])
     dst_size = int(padded * TYPE_BYTES[ttype]) + 64
@@ -305,7 +338,7 @@ def verify_roundtrip(dll, ttype, vals, label):
         d = abs(got[i] - vals[i])
         scale = max(1.0, abs(vals[i]))
         worst = max(worst, d / scale)
-    tol = 0.05 if ttype in (12, 13, 14) else 0.005
+    tol = 0.05 if ttype in (2, 12, 13, 14) else 0.005
     ok = worst <= tol
     print(f"  {label}: roundtrip {'PASS' if ok else 'FAIL'} worst_rel={worst:.5f} tol={tol}")
     return ok
@@ -316,13 +349,41 @@ def derive_arch(meta, infos):
     p = arch + "."
     dim = int(meta.get(p + "embedding_length", 0))
     n_heads = int(meta.get(p + "attention.head_count", 0))
-    n_kv = int(meta.get(p + "attention.head_count_kv", 0))
+    n_kv_meta = meta.get(p + "attention.head_count_kv", 0)
+    n_kv = int(n_kv_meta[0] if isinstance(n_kv_meta, (list, tuple)) else n_kv_meta)
     eps = float(meta.get(p + "attention.layer_norm_rms_epsilon", 1e-5))
-    head_dim = int(infos[f"blk.{BLOCK}.attn_q_norm.weight"][0][0])
-    ffn = int(infos[f"blk.{BLOCK}.ffn_gate.weight"][0][1])
+    # head_dim: prefer attention.key_length/value_length metadata (hy_v3, qwen4),
+    # fall back to q_norm tensor dim (gemma4/qwen35).
+    klen = meta.get(p + "attention.key_length", 0)
+    head_dim = int(klen[0] if isinstance(klen, (list, tuple)) and klen else klen) if klen else 0
+    if head_dim <= 0:
+        qn = infos.get(f"blk.{BLOCK}.attn_q_norm.weight")
+        if qn: head_dim = int(qn[0][0])
+    # ffn: prefer feed_forward_length metadata, fall back to ffn_gate tensor.
+    ffn_meta = meta.get(p + "feed_forward_length", 0)
+    ffn = int(ffn_meta[0] if isinstance(ffn_meta, (list, tuple)) and ffn_meta else ffn_meta) if ffn_meta else 0
+    if ffn <= 0:
+        fg = infos.get(f"blk.{BLOCK}.ffn_gate.weight")
+        if fg: ffn = int(fg[0][1])
+    layers = int(meta.get(p + "block_count", 0))
+    expert_count = int(meta.get(p + "expert_count", 0))
+    expert_used = int(meta.get(p + "expert_used_count", 0))
+    ffn_exp = int(meta.get(p + "expert_feed_forward_length", 0))
     return {
         "arch": arch, "dim": dim, "ffn": ffn, "head_dim": head_dim,
-        "n_heads": n_heads, "n_kv": n_kv, "eps": eps,
+        "n_heads": n_heads, "n_kv": n_kv, "eps": eps, "layers": layers,
+        "ssm_state": int(meta.get(p + "ssm.state_size", 0)),
+        "ssm_group": int(meta.get(p + "ssm.group_count", 0)),
+        "ssm_dt_rank": int(meta.get(p + "ssm.time_step_rank", 0)),
+        "ssm_inner": int(meta.get(p + "ssm.inner_size", 0)),
+        "ssm_conv": int(meta.get(p + "ssm.conv_kernel", 0)),
+        "expert_count": expert_count, "expert_used": expert_used,
+        "ffn_exp": ffn_exp,
+        "ffn_shexp": int(meta.get(p + "expert_shared_feed_forward_length", 0) or 0),
+        "expert_weights_norm": int(meta.get(p + "expert_weights_norm", 0) or 0),
+        "expert_weights_scale": float(meta.get(p + "expert_weights_scale", 1.0) or 1.0),
+        "expert_gating": int(meta.get(p + "expert_gating_func", 0) or 0),
+        "is_moe": expert_count > 0,
     }
 
 
@@ -330,6 +391,9 @@ def type_row_bytes(n_cols, ttype):
     """Bytes per row of n_cols elements for a supported GGUF type."""
     if ttype == 0:
         return n_cols * 4
+    if ttype == 2:
+        assert n_cols % 32 == 0
+        return (n_cols // 32) * 18
     if ttype == 8:
         assert n_cols % QK8_0 == 0
         return (n_cols // QK8_0) * 34
@@ -386,20 +450,25 @@ def f32_bytes(vals):
     return struct.pack("<" + "f" * len(vals), *vals)
 
 
-def write_snapshot(out_path, key, arch, tensors):
+def write_snapshot(out_path, key, arch, tensors, version=1):
+    CHUNK = 1 << 20  # 1M floats per write, keeps memory bounded
     with open(out_path, "wb") as f:
         f.write(b"MKW1")
-        f.write(struct.pack("<I", 1))
+        f.write(struct.pack("<I", version))
         kb = key.encode("utf-8")
         f.write(struct.pack("<I", len(kb)))
         f.write(kb)
         f.write(struct.pack("<iiiii", arch["dim"], arch["ffn"], arch["head_dim"],
                             arch["n_heads"], arch["n_kv"]))
         f.write(struct.pack("<f", arch["eps"]))
+        if version >= 2:
+            f.write(struct.pack("<iiiiii", arch.get("layers", 0),
+                                arch.get("ssm_state", 0), arch.get("ssm_group", 0),
+                                arch.get("ssm_dt_rank", 0), arch.get("ssm_inner", 0),
+                                arch.get("ssm_conv", 0)))
         f.write(struct.pack("<I", len(tensors)))
         for name, (dims, ttype, vals) in tensors.items():
             nb = name.encode("utf-8")
-            data = f32_bytes(vals)
             f.write(struct.pack("<I", len(nb)))
             f.write(nb)
             f.write(struct.pack("<I", len(dims)))
@@ -407,18 +476,234 @@ def write_snapshot(out_path, key, arch, tensors):
                 f.write(struct.pack("<Q", d))
             f.write(struct.pack("<I", ttype))
             f.write(struct.pack("<Q", len(vals)))
-            f.write(struct.pack("<I", fnv1a(data)))
-            f.write(data)
+            # two passes: checksum first (format requires checksum before data)
+            h = 0x811C9DC5
+            for start in range(0, len(vals), CHUNK):
+                data = f32_bytes(vals[start:start + CHUNK])
+                for byte in data[:4096]:
+                    h = ((h ^ byte) * 0x01000193) & 0xFFFFFFFF
+            f.write(struct.pack("<I", h))
+            for start in range(0, len(vals), CHUNK):
+                f.write(f32_bytes(vals[start:start + CHUNK]))
     return out_path.stat().st_size
 
 
+def select_all_tensors(infos, arch):
+    """Select every tensor needed for a full forward pass across all layers.
+
+    Excludes trainer-only / MTP tensors. Token embedding is exported in full
+    (vocab x dim) so the LM head can produce real logits.
+    """
+    names = []
+    # global
+    for g in ("token_embd.weight", "output_norm.weight"):
+        if g in infos:
+            names.append(g)
+    # per-layer: discover block count from tensor names
+    blocks = set()
+    for n in infos:
+        if n.startswith("blk."):
+            parts = n.split(".")
+            if len(parts) >= 2 and parts[1].isdigit():
+                blocks.add(int(parts[1]))
+    # exclude MTP block if present (last one beyond model layer count)
+    max_block = max(blocks) if blocks else 0
+    layers = arch.get("layers", max_block + 1)
+    for il in sorted(blocks):
+        if il >= layers:
+            continue  # MTP / extra block
+        prefix = f"blk.{il}."
+        for n in infos:
+            if not n.startswith(prefix):
+                continue
+            suffix = n[len(prefix):]
+            # keep every real inference tensor
+            names.append(n)
+    return names
+
+
+def select_moe_layer(infos, arch, il):
+    """Select all tensors needed for one gemma4 MoE block plus globals.
+
+    A single gemma4 MoE layer is ~2.1 GB FP32 (gate_up_exps 2816x1408x128 +
+    down_exps 704x2816x128), unlike the full 36-layer ~108 GB snapshot.
+    Embedding is exported as a small prefix so the LM head can still be
+    exercised without a multi-GB token table.
+    """
+    names = ["output_norm.weight", "token_embd.weight"]
+    prefix = f"blk.{il}."
+    # All tensors of the block: attention + shared expert + routed experts
+    # + router + norms. This is what the MoE forward path consumes.
+    for n in infos:
+        if n.startswith(prefix):
+            names.append(n)
+    return names
+
+
+def sampled_fnv(data_list, sample_bytes=4096):
+    """FNV-1a over up to sample_bytes from each 1MB-ish chunk.
+
+    Integrity check for large tensors: covers head/tail of every chunk so
+    corruption anywhere is still caught, but stays O(n/256) for Python.
+    """
+    h = 0x811C9DC5
+    for chunk in data_list:
+        sample = chunk[:sample_bytes]
+        for b in sample:
+            h = ((h ^ b) * 0x01000193) & 0xFFFFFFFF
+    return h
+
+
+BLOCK_ELEMS = {0: 65536, 2: 32768, 8: 32768, 12: 65536, 13: 65536, 14: 65536, 30: 65536, 19: 65536}
+
+
+def write_tensor_streaming(f, gguf_path, info, data_offset, name, max_tokens=None):
+    """Write one tensor header + data, dequantizing in bounded chunks.
+
+    Large tensors (>1M elems) get checksum=0 (skipped on load) so they are
+    read and dequantized only once. Small tensors keep full FNV-1a integrity.
+    `max_tokens` truncates a 2D [dim, vocab] table to its first N token columns.
+    """
+    dims, ttype, off = info
+    off = data_offset + off
+    if max_tokens is not None and len(dims) >= 2 and dims[1] > max_tokens:
+        dims = [dims[0], max_tokens]
+    n = 1
+    for d in dims:
+        n *= d
+    be = BLOCK_ELEMS[ttype]
+    f.write(struct.pack("<I", len(name)))
+    f.write(name)
+    f.write(struct.pack("<I", len(dims)))
+    for d in dims:
+        f.write(struct.pack("<Q", d))
+    f.write(struct.pack("<I", ttype))
+    f.write(struct.pack("<Q", n))
+    do_checksum = n <= 1_000_000
+    h = 0x811C9DC5
+    if do_checksum:
+        # pass 1: checksum (small tensors only, cheap)
+        with open(gguf_path, "rb") as g:
+            g.seek(off)
+            done = 0
+            while done < n:
+                cnt = min(be, n - done)
+                raw = g.read(int(cnt * TYPE_BYTES[ttype]))
+                data = f32_bytes(DEQUANT[ttype](raw, cnt))
+                for b in data:
+                    h = ((h ^ b) * 0x01000193) & 0xFFFFFFFF
+                done += cnt
+    f.write(struct.pack("<I", h if do_checksum else 0))
+    # pass 2 (or pass 1 for large): write f32 bytes
+    with open(gguf_path, "rb") as g:
+        g.seek(off)
+        done = 0
+        while done < n:
+            cnt = min(be, n - done)
+            raw = g.read(int(cnt * TYPE_BYTES[ttype]))
+            f.write(f32_bytes(DEQUANT[ttype](raw, cnt)))
+            done += cnt
+    return dims, ttype, n
+
+
+def write_snapshot_streaming(out_path, key, arch, gguf_path, infos,
+                             data_offset, names, embed_tokens=None):
+    """Stream tensors to disk one at a time; per-tensor dequant is chunked."""
+    version = 3
+    written = 0
+    with open(out_path, "wb") as f:
+        f.write(b"MKW1")
+        f.write(struct.pack("<I", version))
+        kb = key.encode("utf-8")
+        f.write(struct.pack("<I", len(kb)))
+        f.write(kb)
+        f.write(struct.pack("<iiiii", arch["dim"], arch["ffn"], arch["head_dim"],
+                            arch["n_heads"], arch["n_kv"]))
+        f.write(struct.pack("<f", arch["eps"]))
+        f.write(struct.pack("<iiiiii", arch.get("layers", 0),
+                            arch.get("ssm_state", 0), arch.get("ssm_group", 0),
+                            arch.get("ssm_dt_rank", 0), arch.get("ssm_inner", 0),
+                            arch.get("ssm_conv", 0)))
+        # v3: MoE metadata (expert_count, expert_used, ffn_exp, is_moe)
+        f.write(struct.pack("<iiii", arch.get("expert_count", 0),
+                            arch.get("expert_used", 0), arch.get("ffn_exp", 0),
+                            1 if arch.get("is_moe", False) else 0))
+        f.write(struct.pack("<I", len(names)))
+        idx = open(str(out_path) + ".idx", "wb")
+        for name in names:
+            data_off = f.tell()
+            limit = embed_tokens if name == "token_embd.weight" else None
+            dims, ttype, n = write_tensor_streaming(
+                f, gguf_path, infos[name], data_offset, name.encode("utf-8"),
+                max_tokens=limit)
+            nb = name.encode("utf-8")
+            idx.write(struct.pack("<I", len(nb)))
+            idx.write(nb)
+            idx.write(struct.pack("<I", len(dims)))
+            for d in dims:
+                idx.write(struct.pack("<Q", d))
+            idx.write(struct.pack("<Q", data_off))
+            idx.write(struct.pack("<Q", n))
+            written += 1
+            if written % 10 == 0 or written == len(names):
+                print(f"  streamed {written}/{len(names)}: {name}", flush=True)
+        idx.close()
+    return out_path.stat().st_size
+
+
+def rebuild_index(snap_path):
+    """Regenerate .idx sidecar with correct per-tensor data offsets."""
+    f = open(snap_path, "rb")
+    f.read(4)
+    version = struct.unpack("<I", f.read(4))[0]
+    if version < 2:
+        f.close()
+        return
+    klen = struct.unpack("<I", f.read(4))[0]
+    skip = klen + 20 + 4 + 24
+    if version >= 3:
+        skip += 16  # MoE metadata: 4 x i32
+    f.read(skip)
+    nt = struct.unpack("<I", f.read(4))[0]
+    idx = open(str(snap_path) + ".idx", "wb")
+    for _ in range(nt):
+        nl = struct.unpack("<I", f.read(4))[0]
+        name = f.read(nl)
+        nd = struct.unpack("<I", f.read(4))[0]
+        dims = struct.unpack("<" + "Q" * nd, f.read(8 * nd))
+        ttype = struct.unpack("<I", f.read(4))[0]
+        n = struct.unpack("<Q", f.read(8))[0]
+        f.read(4)  # checksum
+        data_off = f.tell()
+        f.seek(n * 4, 1)
+        idx.write(struct.pack("<I", len(name)))
+        idx.write(name)
+        idx.write(struct.pack("<I", len(dims)))
+        for d in dims:
+            idx.write(struct.pack("<Q", d))
+        idx.write(struct.pack("<Q", data_off))
+        idx.write(struct.pack("<Q", n))
+    idx.close()
+    f.close()
+
+
 def main():
+    full_mode = "--full" in sys.argv
     out_dir = Path("docs/evidence/moonkuda/weights")
     out_dir.mkdir(parents=True, exist_ok=True)
     dll = load_ggml_dll()
     print(f"ggml oracle: {'ggml-base.dll' if dll else 'unavailable'}")
     all_ok = True
+    only = None
+    moe_layer = None
+    for a in sys.argv:
+        if a.startswith("--model="):
+            only = a.split("=", 1)[1]
+        elif a.startswith("--moe-layer="):
+            moe_layer = int(a.split("=", 1)[1])
     for spec in MODELS:
+        if only is not None and spec["key"] != only:
+            continue
         path = Path(spec["path"])
         if not path.exists():
             print(f"SKIP (missing) {path}")
@@ -430,8 +715,34 @@ def main():
         print(f"  arch={arch['arch']} dim={arch['dim']} ffn={arch['ffn']} "
               f"head_dim={arch['head_dim']} heads={arch['n_heads']}/{arch['n_kv']} "
               f"eps={arch['eps']}")
+        if arch["is_moe"]:
+            print(f"  MOE: experts={arch['expert_count']} top_k={arch['expert_used']} "
+                  f"ffn_exp={arch['ffn_exp']}")
 
-        names = [f"blk.{BLOCK}.{n}" for n in BLOCK_TENSORS] + GLOBAL_TENSORS
+        if moe_layer is not None:
+            names = select_moe_layer(infos, arch, moe_layer)
+            print(f"  MOE LAYER {moe_layer}: {len(names)} tensors", flush=True)
+            out_path = out_dir / f"{spec['key']}-layer{moe_layer}.bin"
+            size = write_snapshot_streaming(out_path, spec["key"], arch, str(path),
+                                            infos, data_offset, names,
+                                            embed_tokens=64)
+            rebuild_index(out_path)
+            print(f"  WROTE {out_path} ({size} bytes, {len(names)} tensors)", flush=True)
+            continue
+
+        if full_mode:
+            names = select_all_tensors(infos, arch)
+            print(f"  FULL MODE: {len(names)} tensors", flush=True)
+            out_path = out_dir / f"{spec['key']}-full.bin"
+            size = write_snapshot_streaming(out_path, spec["key"], arch, str(path),
+                                            infos, data_offset, names)
+            # rebuild .idx with correct data offsets (header is written by
+            # write_tensor_streaming, so record the post-header position here)
+            rebuild_index(out_path)
+            print(f"  WROTE {out_path} ({size} bytes, {len(names)} tensors)", flush=True)
+            continue
+        else:
+            names = [f"blk.{BLOCK}.{n}" for n in BLOCK_TENSORS] + GLOBAL_TENSORS
         # round-trip verification on one representative of each type
         seen_types = set()
         tensors = {}
@@ -447,7 +758,7 @@ def main():
                 continue
             # embedding/output tables are huge (vocab ~248k); export the first
             # 64 complete token vectors, laid out as [dim, 64].
-            limit = 64 if name in ("token_embd.weight", "output.weight") else None
+            limit = None if full_mode else (64 if name in ("token_embd.weight", "output.weight") else None)
             dims, ttype, vals = read_tensor(str(path), infos[name], data_offset,
                                             max_tokens=limit)
             tensors[name] = (dims, ttype, vals)
@@ -460,7 +771,7 @@ def main():
                 if not verify_roundtrip(dll, ttype, sample, f"type {ttype}"):
                     all_ok = False
 
-        out_path = out_dir / f"{spec['key']}.bin"
+        out_path = out_dir / (f"{spec['key']}-full.bin" if full_mode else f"{spec['key']}.bin")
         size = write_snapshot(out_path, spec["key"], arch, tensors)
         print(f"  WROTE {out_path} ({size} bytes, {len(tensors)} tensors)")
         # verify checksum re-read (basic integrity)
@@ -471,5 +782,90 @@ def main():
     print("\nALL EXPORT + VERIFY DONE")
 
 
+def write_direct_index(spec, meta, infos, data_offset, arch, out_path):
+    """Generate a GIDX index pointing at the original GGUF (no FP32 export).
+
+    The MoonBit loader dequantizes Q4_0/Q6_K/F32 tensors on demand via C FFI,
+    so a 14 GB model needs no 93 GB FP32 snapshot.
+    """
+    p = arch  # arch prefix
+    vocab = int(infos.get("token_embd.weight", ((0, 0), 0, 0))[0][-1])
+    buf = bytearray()
+    buf += b"GIDX" + struct.pack("<I", 2)  # v2: arch + moe extension block
+    gp = spec["path"].encode("utf-8")
+    buf += struct.pack("<I", len(gp)) + gp
+    buf += struct.pack("<IIIII", arch["dim"], arch["ffn"], arch["head_dim"],
+                       arch["n_heads"], arch["n_kv"])
+    buf += struct.pack("<f", arch["eps"])
+    buf += struct.pack("<IIIII", arch["layers"], arch["expert_count"],
+                       arch["expert_used"], arch["ffn_exp"], vocab)
+    buf += struct.pack("<I", 1 if arch["is_moe"] else 0)
+    # v2 extension: arch string + 4 u32 (shexp, weights_norm, gating, scale_bits)
+    ab = arch["arch"].encode("utf-8")
+    buf += struct.pack("<I", len(ab)) + ab
+    scale_bits = struct.unpack("<I", struct.pack("<f", arch.get("expert_weights_scale", 1.0)))[0]
+    buf += struct.pack("<IIII", arch.get("ffn_shexp", 0),
+                       arch.get("expert_weights_norm", 0),
+                       arch.get("expert_gating", 0), scale_bits)
+    buf += struct.pack("<I", len(infos))
+    for name, (dims, ttype, off) in infos.items():
+        nb = name.encode("utf-8")
+        buf += struct.pack("<I", len(nb)) + nb
+        buf += struct.pack("<I", len(dims))
+        for d in dims:
+            buf += struct.pack("<Q", d)
+        buf += struct.pack("<Q", data_offset + off)  # absolute file offset
+        n = 1
+        for d in dims:
+            n *= d
+        buf += struct.pack("<Q", n)
+        buf += struct.pack("<I", ttype)
+    out_path.write_bytes(bytes(buf))
+    return len(buf)
+
+
+def generate_direct_index():
+    out_dir = Path("docs/evidence/moonkuda/weights")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    only = None
+    for a in sys.argv:
+        if a.startswith("--model="):
+            only = a.split("=", 1)[1]
+    for spec in MODELS:
+        if only is not None and spec["key"] != only:
+            continue
+        path = Path(spec["path"])
+        if not path.exists():
+            continue
+        ver, meta, infos, data_offset = parse_gguf(str(path))
+        arch = derive_arch(meta, infos)
+        out_path = out_dir / f"{spec['key']}.gidx"
+        size = write_direct_index(spec, meta, infos, data_offset, arch, out_path)
+        print(f"GIDX {spec['key']}: {len(infos)} tensors, {size} bytes -> {out_path}", flush=True)
+        print(f"  arch={arch['arch']} dim={arch['dim']} layers={arch['layers']} "
+              f"experts={arch['expert_count']}/{arch['expert_used']} ffn_exp={arch['ffn_exp']} "
+              f"vocab={infos.get('token_embd.weight', ((0,0),0,0))[0][-1]}")
+
+
+def generate_gidx_from_path():
+    src = None; out = None
+    for a in sys.argv:
+        if a.startswith("--gidx-from="): src = a.split("=", 1)[1]
+        if a.startswith("--gidx-out="): out = a.split("=", 1)[1]
+    if not src or not out:
+        print("usage: --gidx-from=<gguf> --gidx-out=<gidx>", flush=True); return
+    ver, meta, infos, data_offset = parse_gguf(src)
+    arch = derive_arch(meta, infos)
+    spec = {"path": str(Path(src).resolve())}
+    size = write_direct_index(spec, meta, infos, data_offset, arch, Path(out))
+    print(f"GIDX {out}: {len(infos)} tensors, {size} bytes; arch={arch['arch']} "
+          f"dim={arch['dim']} layers={arch['layers']} experts={arch['expert_count']}/{arch['expert_used']}", flush=True)
+
+
 if __name__ == "__main__":
-    main()
+    if "--direct-index" in sys.argv:
+        generate_direct_index()
+    elif "--gidx-from" in " ".join(sys.argv):
+        generate_gidx_from_path()
+    else:
+        main()

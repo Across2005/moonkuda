@@ -1,0 +1,22 @@
+{
+  "files": [
+    {
+      "model": "Tencent-Hunyuan/Hy-MT3-30B-A3B-GGUF",
+      "path": "Hy-MT3-30B-A3B-Q4_K_M.gguf",
+      "size": 19502694048,
+      "out": "models/moe/hy-mt3-30b-a3b-q4km.gguf"
+    },
+    {
+      "model": "unsloth/Qwen4-35B-A3B-GGUF",
+      "path": "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf",
+      "size": 9752076384,
+      "out": "models/moe/qwen4-35b-a3b-iq1s-00001-of-00002.gguf"
+    },
+    {
+      "model": "unsloth/Qwen4-35B-A3B-GGUF",
+      "path": "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf",
+      "size": 11520258240,
+      "out": "models/moe/qwen4-35b-a3b-iq1s-00002-of-00002.gguf"
+    }
+  ]
+}

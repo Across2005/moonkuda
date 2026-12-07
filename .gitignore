@@ -3,5 +3,10 @@ _build/
 __pycache__/
 *.pyc
 pkg.generated.mbti
+
+# Large local artifacts: export/download these locally; keep small indexes in git.
 *.bin
 !tests/fixtures/test_small.bin
+*.gguf
+*.mkt1
+/models/

@@ -1,0 +1,24 @@
+=== MoonKUDA MoE integration evidence ===
+date: 2026-12-07
+
+--- moon check / test ---
+moon check --target native: 0 errors
+moon test --target native: 50/50 passed
+
+--- discover (E:/model/bionic) ---
+DIAG: files=12
+DISCOVER: google-gemma-4-26b-a4b-it-qat-q4-0-... arch=gemma4 quant=Q4_0 dim=2816 ffn=2112 heads=16/8 hd=256 layers=30 full_attn=30 tok=262144 merges=514906 eos=1 snap=missing moe=128/8 ffn_exp=704
+
+--- export single MoE layer ---
+python tools/export_gguf_weights.py --model=gemma4moe --moe-layer=0
+WROTE gemma4moe-layer0.bin 3257113598 bytes, 24 tensors
+snapshot v3: experts=128 top_k=8 ffn_exp=704
+
+--- moe harness ---
+=== MoonKUDA gemma4 MoE forward (real weights) ===
+SNAPSHOT: key=gemma4moe version=3 tensors=24 layers=30
+MOE: is_moe=true experts=128 top_k=8 ffn_exp=704
+ROUTER A: probs_sum=1.0000001 top_k=8 descending=true experts=[119, 18, 86, 89, 3, 123, 80, 32]
+ROUTER B: experts=[23, 16, 96, 12, 65, 76, 52, 127]
+MOE FFN: dim=2816 l1_diff(A,B)=937.2267 finite=true
+MOE FORWARD: PASS

@@ -2,6 +2,15 @@
 ///| the operator catalog and verify results elementwise against MoonBit sim.
 ///| All policy/management lives in MoonBit (api.mbt); C stub is atomic only.
 
+fn parse_int_arg(s : String) -> Int {
+  let mut v = 0
+  for i in 0..<s.length() {
+    let c = s[i].to_int()
+    if c >= 48 && c <= 57 { v = v * 10 + (c - 48) }
+  }
+  v
+}
+
 fn check(label : String, rc : Int) -> Unit {
   println("\{label}: rc=\{rc}")
 }
@@ -328,7 +337,7 @@ fn run_gemv(m : Int, k : Int, tol : Float) -> Bool {
   ok
 }
 
-fn main {
+fn run_engine_harness() -> Unit {
   println("=== MoonKUDA LLM operator e2e (MoonBit-managed) ===")
   let rc0 = ku_init()
   check("ku_init", rc0)
@@ -365,4 +374,127 @@ fn main {
   if !run_generate_batch(cfg, "batch") { all_ok = false }
 
   check("ku_ctx_destroy", ku_ctx_destroy())
+}
+
+///| CLI dispatcher: `discover` builds the local model catalog; `serve` starts
+///| the loopback HTTP endpoint; no subcommand runs the engine harness.
+fn main {
+  let args = @env.args()
+  let cmd = if args.length() > 1 { args[1] } else { "" }
+  if cmd == "hyv3" {
+    let a = if args.length() > 2 { args[2] } else { "" }
+    let ok = run_hyv3_harness(a)
+    println("HYV3: \{if ok { "PASS" } else { "FAIL" }}")
+    return
+  }
+  if cmd == "ginfo" {
+    let a = if args.length() > 2 { args[2] } else { "" }
+    let ok = inspect_gidx(a)
+    println("GINFO: \{if ok { "PASS" } else { "FAIL" }}")
+    return
+  }
+  if cmd == "dvec" {
+    let a = if args.length() > 2 { args[2] } else { "" }
+    let b = if args.length() > 3 { args[3] } else { "" }
+    let c = if args.length() > 4 { args[4] } else { "" }
+    let d = if args.length() > 5 { args[5] } else { "" }
+    let ok = check_dequant_vectors(a, b, c, d)
+    println("DVEC: \{if ok { "PASS" } else { "FAIL" }}")
+    return
+  }
+  if cmd == "gfull" {
+    let gidx = if args.length() > 2 { args[2] } else { "" }
+    let tok = if args.length() > 3 { parse_int_arg(args[3]) } else { 1 }
+    if gidx.length() == 0 {
+      println("GFULL: usage: moonkuda gfull <model.gidx> [token_id]")
+    } else {
+      ignore(run_gguf_full_forward(gidx, tok))
+    }
+  } else if cmd == "gcheck" {
+    let gidx = if args.length() > 2 { args[2] } else { "" }
+    let ref = if args.length() > 3 { args[3] } else { "" }
+    if gidx.length() == 0 || ref.length() == 0 {
+      println("GCHECK: usage: moonkuda gcheck <model.gidx> <ref-layer0.bin>")
+    } else {
+      ignore(check_gguf_direct(gidx, ref))
+    }
+  } else if cmd == "moe" {
+    let snap_path = if args.length() > 2 { args[2] } else { "" }
+    if snap_path.length() == 0 {
+      println("MOE: usage: moonkuda moe <moe-snapshot.bin> [layer_limit]")
+    } else {
+      let limit = if args.length() > 3 { parse_int_arg(args[3]) } else { 1 }
+      ignore(run_moe_forward(snap_path, limit))
+    }
+  } else if cmd == "full" {
+    let snap_path = if args.length() > 2 { args[2] } else { "" }
+    if snap_path.length() == 0 {
+      println("FULL: usage: moonkuda full <snapshot.bin> [text] [tokenizer.mkt1]")
+    } else if args.length() > 3 {
+      let text = args[3]
+      let tk_path = if args.length() > 4 { args[4] } else {
+        "E:/model/_snapshots/.moonkuda/qwen3-8-0-8b-distill-qwen3-8-0-8b-distill-q8-0-gguf.mkt1"
+      }
+      ignore(run_full_text(snap_path, tk_path, text))
+    } else {
+      ignore(run_full_forward(snap_path))
+    }
+  } else if cmd == "serve" {
+    var port = 8642
+    var i = 2
+    while i < args.length() {
+      if args[i] == "--port" && i + 1 < args.length() {
+        port = parse_int_arg(args[i + 1])
+        i = i + 2
+      } else {
+        i = i + 1
+      }
+    }
+    check("ku_init", ku_init())
+    check("ku_ctx_create", ku_ctx_create())
+    let catalog_path = "E:/model/_snapshots/catalog.json"
+    let models = load_catalog(catalog_path)
+    let bound = bind_first(models)
+    match bound {
+      Some(b) => println("SERVE: bound model=\{b.entry.key} snapshot=\{b.entry.snapshot}")
+      None => println("SERVE: no ready model; completions disabled")
+    }
+    println("SERVE: loaded models=\{models.length()} from \{catalog_path}")
+    ignore(serve(port, models, bound))
+  } else if cmd == "discover" {
+    let mut root = "E:/model/_snapshots"
+    var i = 2
+    while i < args.length() {
+      if args[i] == "--root" && i + 1 < args.length() {
+        root = args[i + 1]
+        i = i + 2
+      } else {
+        i = i + 1
+      }
+    }
+    let files : Array[String] = []
+    scan_root(root, 4, files)
+    println("DIAG: files=\{files.length()}")
+    let snap_root = join_path(root, ".moonkuda")
+    let models : Array[ModelEntry] = []
+    let roots : Array[String] = [root]
+    for f in files {
+      match inspect_model(f, snap_root) {
+        Some(e) => {
+          models.push(e)
+          let moe = if e.is_moe { " moe=\{e.expert_count}/\{e.expert_used} ffn_exp=\{e.ffn_exp}" } else { "" }
+          println("DISCOVER: \{e.key} arch=\{e.arch} quant=\{e.quant} dim=\{e.dim} ffn=\{e.ffn} heads=\{e.n_heads}/\{e.n_kv_heads} hd=\{e.head_dim} layers=\{e.layers} full_attn=\{e.full_attn} tok=\{e.tok_count} merges=\{e.merge_count} eos=\{e.eos} snap=\{if e.snapshot_ready { "ready" } else { "missing" }}\{moe}")
+        }
+        None => println("DISCOVER: skipped \{f}")
+      }
+    }
+    let json = catalog_json(roots, models)
+    let jb = FixedArray::make(json.length() + 1, b'\x00')
+    for i in 0..<json.length() { jb[i] = (json[i].to_uint() & 0xFF).to_byte() }
+    let catalog_path = join_path(root, "catalog.json")
+    let rc = @ffi.moonku_write_file(cat_path_bytes(catalog_path), catalog_path.length(), jb, json.length())
+    println("CATALOG: models=\{models.length()} bytes=\{json.length()} write_rc=\{rc} path=\{catalog_path}")
+  } else {
+    run_engine_harness()
+  }
 }

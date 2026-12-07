@@ -1,0 +1,38 @@
+=== MoonKUDA gemma4 full 30-layer forward evidence ===
+date: 2026-12-07
+
+--- model ---
+gemma-4-26B-A4B-it-QAT-Q4_0.gguf (14 GB, 30 layers MoE, 128 experts/top-8, ffn_exp=704)
+Q4_0=265 tensors, Q6_K=1 (token_embd), F32=392 (norms/scales)
+
+--- GIDX direct index ---
+python tools/export_gguf_weights.py --direct-index --model=gemma4moe
+=== GGUF direct dequant verification ===
+GIDX: model=gemma4moe-direct layers=30 dim=2816 experts=128/8 ffn_exp=704 vocab=262144 tensors=658 direct=true
+  output_norm.weight: n=2816 maxdiff=0 rel=0
+  blk.0.attn_norm.weight: n=2816 maxdiff=0 rel=0
+  blk.0.ffn_gate_inp.weight: n=360448 maxdiff=0 rel=0
+  blk.0.ffn_gate_inp.scale: n=2816 maxdiff=0 rel=0
+  rope_freqs.weight: ref MISS
+GGUF DIRECT: PASS
+
+--- full 30-layer forward (token=1) ---
+=== MoonKUDA gemma4 full forward (direct GGUF, 30 layers) ===
+MODEL: dim=2816 layers=30 heads=16/8 hd=256 experts=128/8 vocab=262144
+LAYER RMS (every 5): [0.98142684, 2.2272236, 3.0740077, 3.581886, 4.1058517, 4.5885134, 4.853697]
+LAYERS: 30 done in 16562 ms
+FINAL HIDDEN: dim=2816 min=-1046.038 max=1095.8816 finite=true
+TOP-10 TOKENS: [146672, 12023, 87578, 91966, 28943, 45379, 150994, 12799, 123202, 104751]
+LM HEAD: 7500 ms
+
+--- different token (token=100) ---
+=== MoonKUDA gemma4 full forward (direct GGUF, 30 layers) ===
+MODEL: dim=2816 layers=30 heads=16/8 hd=256 experts=128/8 vocab=262144
+LAYER RMS (every 5): [0.9796608, 2.2440066, 3.1294322, 3.7093945, 4.198868, 4.6061854, 4.9328537]
+LAYERS: 30 done in 16782 ms
+FINAL HIDDEN: dim=2816 min=-951.17596 max=973.2341 finite=true
+TOP-10 TOKENS: [4042, 179466, 253254, 8413, 28071, 9968, 20669, 21170, 157549, 7160]
+LM HEAD: 7437 ms
+
+--- regression ---
+moon check: 0 errors; moon test: 50/50; original harness: OVERALL PASS; moe harness: PASS

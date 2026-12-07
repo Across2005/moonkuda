@@ -20,6 +20,12 @@ pub struct WeightSnapshot {
   n_heads : Int
   n_kv : Int
   eps : Float
+  layers : Int
+  ssm_state : Int
+  ssm_group : Int
+  ssm_dt_rank : Int
+  ssm_inner : Int
+  ssm_conv : Int
   tensors : Array[WeightTensor]
 }
 
@@ -43,12 +49,18 @@ struct SnapshotBytes {
 fn read_snapshot_bytes(path : String, cap : Int) -> SnapshotBytes? {
   let p = path_bytes(path)
   let sz64 = @ffi.moonku_file_size(p, path.length())
-  if sz64 <= 0 || sz64 > cap.to_int64() { return None }
+  if sz64 <= 0 || (cap > 0 && sz64 > cap.to_int64()) { return None }
   let sz = sz64.to_int()
   let out = FixedArray::make(sz, b'\x00')
-  let n = @ffi.moonku_read_file(p, path.length(), out, sz)
-  if n != sz { return None }
-  Some({ buf: out, len: n })
+  let chunk = 512 * 1024 * 1024
+  let mut off = 0
+  while off < sz {
+    let len = if chunk < sz - off { chunk } else { sz - off }
+    let got = @ffi.moonku_read_file_at(p, path.length(), off.to_int64(), out, len)
+    if got != len { return None }
+    off = off + len
+  }
+  Some({ buf: out, len: sz })
 }
 
 // ---- little-endian byte readers over FixedArray[Byte] ----
@@ -86,18 +98,36 @@ fn fnv1a(b : FixedArray[Byte], pos : Int, len : Int) -> Int {
   h
 }
 
+///| Sampled FNV-1a for v2 snapshots: per 256KB f32 chunk, hash first 4096 bytes.
+fn fnv1a_sampled(b : FixedArray[Byte], pos : Int, len : Int) -> Int {
+  let chunk = 262144
+  let sample = 4096
+  let mut h = 0x811C9DC5
+  let mut base = 0
+  while base < len {
+    let n = if sample < len - base { sample } else { len - base }
+    for i in 0..<n {
+      h = h ^ rd_u8(b, pos + base + i)
+      h = (h * 0x01000193) & 0xFFFFFFFF
+    }
+    base = base + chunk
+  }
+  h
+}
+
 ///| Parse a full MKW1 snapshot. Returns None on magic/version/checksum failure.
 pub fn load_snapshot(path : String, cap : Int) -> WeightSnapshot? {
   let sb = match read_snapshot_bytes(path, cap) {
     Some(v) => v
-    None => return None
+    None => { return None }
   }
   let bytes = sb.buf
   let len = sb.len
   if len < 8 { return None }
   let magic = ascii_string(bytes, 0, 4)
   if magic != "MKW1" { return None }
-  if rd_u32(bytes, 4) != 1 { return None }
+  let version = rd_u32(bytes, 4)
+  if version != 1 && version != 2 { return None }
 
   let mut pos = 8
   let klen = rd_u32(bytes, pos)
@@ -114,6 +144,22 @@ pub fn load_snapshot(path : String, cap : Int) -> WeightSnapshot? {
   let n_kv = rd_u32(bytes, pos + 16)
   let eps = rd_f32(bytes, pos + 20)
   pos = pos + 24
+  let mut layers = 0
+  let mut ssm_state = 0
+  let mut ssm_group = 0
+  let mut ssm_dt_rank = 0
+  let mut ssm_inner = 0
+  let mut ssm_conv = 0
+  if version >= 2 {
+    if pos + 24 > len { return None }
+    layers = rd_u32(bytes, pos)
+    ssm_state = rd_u32(bytes, pos + 4)
+    ssm_group = rd_u32(bytes, pos + 8)
+    ssm_dt_rank = rd_u32(bytes, pos + 12)
+    ssm_inner = rd_u32(bytes, pos + 16)
+    ssm_conv = rd_u32(bytes, pos + 20)
+    pos = pos + 24
+  }
 
   if pos + 4 > len { return None }
   let n_tensors = rd_u32(bytes, pos)
@@ -146,7 +192,10 @@ pub fn load_snapshot(path : String, cap : Int) -> WeightSnapshot? {
 
     let data_bytes = n_elems * 4
     if data_bytes < 0 || pos + data_bytes > len { return None }
-    if fnv1a(bytes, pos, data_bytes) != checksum { return None }
+    if checksum != 0 {
+      let computed = if version >= 2 { fnv1a_sampled(bytes, pos, data_bytes) } else { fnv1a(bytes, pos, data_bytes) }
+      if computed != checksum { return None }
+    }
 
     let data : FixedArray[Float] = FixedArray::make(n_elems, 0.0)
     for i in 0..<n_elems {
@@ -164,6 +213,8 @@ pub fn load_snapshot(path : String, cap : Int) -> WeightSnapshot? {
     n_heads: n_heads,
     n_kv: n_kv,
     eps: eps,
+    layers: layers, ssm_state: ssm_state, ssm_group: ssm_group,
+    ssm_dt_rank: ssm_dt_rank, ssm_inner: ssm_inner, ssm_conv: ssm_conv,
     tensors: tensors,
   })
 }

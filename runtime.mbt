@@ -255,3 +255,16 @@ test "sampler survives empty logits and zero top_p" {
   let t = s.sample(l, p)
   assert_eq(t >= 0 && t < l.length(), true)
 }
+
+///| Public constructors for the HTTP service layer.
+pub fn service_runtime(max_tokens : Int, eos_token : Int, seed : UInt64) -> RuntimeConfig {
+  {
+    max_tokens, block_size: 4, max_blocks: 64,
+    temperature: 0.0, top_p: 1.0, eos_token, seed,
+  }
+}
+
+pub fn service_params(max_tokens : Int, temperature : Float, top_p : Float,
+                      eos_token : Int) -> SamplingParams {
+  { max_tokens, temperature, top_p, eos_token, ignore_eos: false }
+}

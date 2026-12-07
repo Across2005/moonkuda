@@ -82,3 +82,75 @@ pub extern "C" fn moonku_read_file(path : FixedArray[Byte], path_len : Int,
 ///| Atomic file-size query for exact-size snapshot allocation.
 #borrow(path)
 pub extern "C" fn moonku_file_size(path : FixedArray[Byte], path_len : Int) -> Int64 = "moonku_file_size"
+
+///| Atomic directory enumeration. Handles are UInt64 values, no policy in C.
+#borrow(out, path)
+pub extern "C" fn moonku_dir_open(out : FixedArray[UInt64], path : FixedArray[Byte], path_len : Int) -> Int = "moonku_dir_open"
+
+#borrow(name, is_dir)
+pub extern "C" fn moonku_dir_next(dir : UInt64, name : FixedArray[Byte], cap : Int, is_dir : FixedArray[Int]) -> Int = "moonku_dir_next"
+
+pub extern "C" fn moonku_dir_close(dir : UInt64) -> Int = "moonku_dir_close"
+
+///| Atomic loopback socket ABI. Binds 127.0.0.1 only.
+#borrow(out)
+pub extern "C" fn moonku_sock_listen(out : FixedArray[UInt64], port : Int, backlog : Int) -> Int = "moonku_sock_listen"
+
+#borrow(out)
+pub extern "C" fn moonku_sock_accept(listener : UInt64, out : FixedArray[UInt64]) -> Int = "moonku_sock_accept"
+
+#borrow(buf)
+pub extern "C" fn moonku_sock_recv(sock : UInt64, buf : FixedArray[Byte], cap : Int) -> Int = "moonku_sock_recv"
+
+#borrow(buf)
+pub extern "C" fn moonku_sock_send(sock : UInt64, buf : FixedArray[Byte], len : Int) -> Int = "moonku_sock_send"
+
+pub extern "C" fn moonku_sock_close(sock : UInt64) -> Int = "moonku_sock_close"
+
+///| Atomic file write: truncate and write all bytes. Returns byte count.
+#borrow(path, data)
+pub extern "C" fn moonku_write_file(path : FixedArray[Byte], path_len : Int,
+                                    data : FixedArray[Byte], len : Int) -> Int = "moonku_write_file"
+
+///| Offset file read for snapshots larger than 2GB. Avoids int cap overflow.
+#borrow(path, out)
+pub extern "C" fn moonku_read_file_at(path : FixedArray[Byte], path_len : Int,
+                                      offset : Int64, out : FixedArray[Byte],
+                                      len : Int) -> Int = "moonku_read_file_at"
+
+///| Read n f32 values at a 64-bit offset directly into a Float buffer.
+#borrow(path, out)
+pub extern "C" fn moonku_read_f32_at(path : FixedArray[Byte], path_len : Int,
+                                     offset : Int64, out : FixedArray[Float],
+                                     n : Int) -> Int = "moonku_read_f32_at"
+
+///| Read one token vector from a [dim, vocab] f32 embedding without loading the table.
+#borrow(path, out)
+pub extern "C" fn moonku_emb_token(path : FixedArray[Byte], path_len : Int,
+                                   data_off : Int64, vocab : Int, token : Int,
+                                   out : FixedArray[Float], dim : Int) -> Int = "moonku_emb_token"
+
+///| Dot hidden against a range of embedding rows (LM head chunk).
+#borrow(path, hidden, out)
+pub extern "C" fn moonku_emb_dot(path : FixedArray[Byte], path_len : Int,
+                                 data_off : Int64, vocab : Int,
+                                 hidden : FixedArray[Float], dim : Int,
+                                 v_start : Int, v_end : Int,
+                                 out : FixedArray[Float]) -> Int = "moonku_emb_dot"
+
+///| Direct GGUF tensor dequantization (F32=0, Q4_0=2, Q6_K=14).
+#borrow(path, out)
+pub extern "C" fn moonku_gguf_dequant(path : FixedArray[Byte], path_len : Int,
+                                       data_off : Int64, ggml_type : Int,
+                                       out : FixedArray[Float], n : Int) -> Int = "moonku_gguf_dequant"
+
+///| LM head over a GGUF [dim, vocab] embedding with on-demand dequant.
+#borrow(path, hidden, out)
+pub extern "C" fn moonku_gguf_lm_head(path : FixedArray[Byte], path_len : Int,
+                                      data_off : Int64, ggml_type : Int,
+                                      vocab : Int, hidden : FixedArray[Float], dim : Int,
+                                      v_start : Int, v_end : Int,
+                                      out : FixedArray[Float]) -> Int = "moonku_gguf_lm_head"
+
+///| Monotonic wall-clock in milliseconds (for harness timing).
+pub extern "C" fn moonku_time_ms() -> Int64 = "moonku_time_ms"

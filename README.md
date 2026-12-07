@@ -66,7 +66,7 @@ ssm.mbt             Gated Delta Net 层（conv1d / 递推 / z 门控）
 stack.mbt           完整层堆叠（SSM + 全注意力）
 moe.mbt             通用 top-k 路由、专家 FFN、共享专家
 gemma4.mbt          gemma4 attention / dense / MoE 层与完整前向
-hy_v3.mbt           hy_v3 sigmoid 路由与专家 FFN harness
+hy_v3.mbt           hy_v3 sigmoid 路由、专家 FFN、attention 与 48 层完整前向
 full_forward.mbt    完整前向、GGUF 直连、反量化与 GIDX harness
 main.mbt            算子 / block / 全引擎 / MoE / CLI harness
 ffi/                原子 C ABI stub 与 MoonBit 声明
@@ -160,7 +160,11 @@ harness 配置 `base_url=http://127.0.0.1:8642/v1`。快照和 tokenizer 文件�
 - `ginfo`：GIDX v1（gemma4）与 v2（hy_v3，含 arch 与 MoE 扩展）均可解析。
 - `hyv3`：hy_v3 sigmoid 路由权重和 1.0、有限、两个 probe 的 top-8 不同。
 - `gfull`：gemma4 30 层完整前向有限，top-10 随输入 token 变化。
-- 证据日志在 `docs/evidence/`，含算子、decoder block、全引擎、真实权重、MoE、GIDX 与 hy_v3 各阶段输出。
+- `hyfull`：hy_v3 48 层完整前向，层 RMS 0.05 → 2.0 无爆炸、final hidden 有限、
+  top-10 随输入 token 变化（详见 `docs/evidence/hy-mt3-batch-tests.md`）。
+- `check_expert_slice.py`：真实 GGUF 上按专家切片反量化与 ggml 布局对拍（Q4_K / Q6_K / IQ1_S）。
+- 证据日志在 `docs/evidence/`，含算子、decoder block、全引擎、真实权重、MoE、GIDX、
+  hy_v3、hy-mt3 分批测试（`batch-hy-mt3.log`）各阶段输出。
 
 ## 完整层堆叠（MKW1 v2）
 
@@ -243,14 +247,40 @@ moonkuda hyv3 docs/evidence/moonkuda/weights/hy-mt3.gidx
 两个 probe 选出不同专家；`dvec` 四种新增量化格式全部匹配参考向量。
 证据见 `docs/evidence/moe-revolution-hy-v3.log`。
 
+### Hy-MT3 下载完成后的分批测试
+
+hy-mt3 Q4_K_M（18.16 GB）落盘后按三批验证，全部 PASS，详见
+`docs/evidence/hy-mt3-batch-tests.md` 与 `docs/evidence/batch-hy-mt3.log`：
+
+- 批次 A：文件大小精确匹配、GIDX v2 元数据正确、gate/down 专家切片布局对拍。
+- 批次 B：不同 probe 的 top-8 完全不同、路由权重和归一化。
+- 批次 C：48 层完整前向首次跑通。单次约 48 s（层）+ 9 s（LM head），
+  层 RMS 0.05 → 2.0 平滑无爆炸，两次不同 token 的 top-10 完全不同。
+
+批量复跑（下载完成后）：
+
+```bash
+bash tools/run_batch_tests.sh \
+  models/moe/hy-mt3-30b-a3b-q4km.gguf \
+  docs/evidence/moonkuda/weights/hy-mt3.gidx \
+  hy-mt3 19502694048
+```
+
+关键工程修复：GIDX 直连下按专家切片反量化（`moonku_gguf_dequant_expert`
++ `lazy_expert_slice` + `hv_gemv_slice`），避免把整个 3D 专家张量（约 800 MB）
+反复反量化；这是 48 层前向从超时到 48 s 跑通的前提。
+
 ## 明确边界
 
 - gemma4 完整 30 层前向已跑通（GIDX 直连真实权重，数值有限、token 有区分度），
   但未与 llama.cpp 逐层对齐：RoPE 采用外部 `rope_freqs` 表的近似实现，
   attention 残差与 MoE 双 norm 分支顺序按 llama.cpp 语义复刻但未经 oracle 校验。
   当前输出不应当作正确的模型文本。
-- hy_v3 目前只验证到 sigmoid 路由与专家 FFN；完整 48 层前向、attention 步骤、
-  Qwen4（IQ1_S）端到端尚未跑通。IQ1_S 仅完成反量化向量对拍。
+- hy_v3 完整 48 层前向已跑通（数值有限、token 有区分度），但未与 llama.cpp 逐层对齐：
+  GIDX 无 `rope_freqs` 表，RoPE 按 `freq_base=11158840` 自算 inv_freq；
+  attention 残差与 MoE 双 norm 分支未经 oracle 校验，当前输出不应当作正确的模型文本。
+- Qwen4（qwen4exp，IQ1_S，41 层 / 256 专家 top-8）为独立架构，仅完成分片1头部解析
+  与 IQ1_S 专家切片对拍；两个分片尚未下载完成，端到端前向与新架构适配未做。
 - 完整层堆叠的数值尚未与 llama.cpp 逐层对齐。生成 token 来自真实权重，但文本不连贯，
   不应当作正确的模型输出；SSM 的 conv 状态初始化与细节顺序仍需 oracle 对齐（已按用户决定不做）。
 - tokenizer 的 `decode` 逐 token 拼接字节，未处理跨 token 的 UTF-8 边界，2B 文本输出有乱码。

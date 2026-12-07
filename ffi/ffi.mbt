@@ -144,6 +144,13 @@ pub extern "C" fn moonku_gguf_dequant(path : FixedArray[Byte], path_len : Int,
                                        data_off : Int64, ggml_type : Int,
                                        out : FixedArray[Float], n : Int) -> Int = "moonku_gguf_dequant"
 
+///| Dequantize one expert slice of a 3D GGUF tensor [ne0, ne1, E].
+#borrow(path, out)
+pub extern "C" fn moonku_gguf_dequant_expert(path : FixedArray[Byte], path_len : Int,
+                                              data_off : Int64, ggml_type : Int,
+                                              ne0 : Int, ne1 : Int, expert : Int,
+                                              out : FixedArray[Float], n : Int) -> Int = "moonku_gguf_dequant_expert"
+
 ///| LM head over a GGUF [dim, vocab] embedding with on-demand dequant.
 #borrow(path, hidden, out)
 pub extern "C" fn moonku_gguf_lm_head(path : FixedArray[Byte], path_len : Int,

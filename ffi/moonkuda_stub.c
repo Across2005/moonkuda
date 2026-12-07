@@ -1829,6 +1829,47 @@ int moonku_gguf_dequant(const uint8_t *path, int path_len, int64_t data_off,
     return -7;  /* unsupported type */
 }
 
+/* Dequantize one expert slice of a 3D GGUF tensor with dims [ne0, ne1, E].
+ * ggml stores experts contiguously: slice e occupies ne0*ne1 elements starting
+ * at e*ne0*ne1. With ne0 a multiple of the block element count the slice is
+ * block-aligned, so its byte offset = base + (e*ne0*ne1/be)*bs. Only one slice
+ * (ne0*ne1 floats) is materialized, keeping memory bounded for big MoE models. */
+int moonku_gguf_dequant_expert(const uint8_t *path, int path_len, int64_t data_off,
+                               int ggml_type, int ne0, int ne1, int expert,
+                               float *out, int n) {
+    if (!path || path_len <= 0 || !out || n <= 0 || ne0 <= 0 || ne1 <= 0 || expert < 0) return -1;
+    char *p = (char *)malloc((size_t)path_len + 1);
+    if (!p) return -1;
+    memcpy(p, path, (size_t)path_len);
+    p[path_len] = '\0';
+    FILE *f = fopen(p, "rb");
+    free(p);
+    if (!f) return -2;
+    if (ggml_type == 0) {
+        int64_t off = data_off + (int64_t)expert * ne0 * ne1 * 4;
+        if (_fseeki64(f, off, SEEK_SET) != 0) { fclose(f); return -3; }
+        if (fread(out, sizeof(float), (size_t)n, f) != (size_t)n) { fclose(f); return -4; }
+        fclose(f);
+        return n;
+    }
+    int be, bs;
+    if (ku_block_geom(ggml_type, &be, &bs) != 0) { fclose(f); return -7; }
+    if ((ne0 % be) != 0 || (ne0 * ne1) != n) { fclose(f); return -8; }
+    int64_t blocks_per_slice = (int64_t)(ne0 / be) * ne1;
+    int64_t off = data_off + (int64_t)expert * blocks_per_slice * bs;
+    if (_fseeki64(f, off, SEEK_SET) != 0) { fclose(f); return -3; }
+    uint8_t raw[210];
+    int done = 0;
+    while (done < n) {
+        if (fread(raw, 1, (size_t)bs, f) != (size_t)bs) { fclose(f); return -5; }
+        int got = ku_dequant_block(ggml_type, raw, out + done);
+        if (got < 0) { fclose(f); return -6; }
+        done += got;
+    }
+    fclose(f);
+    return n;
+}
+
 /* LM head over a Q6_K [dim, vocab] embedding: dot hidden with each token row,
  * dequantizing one 4KB page at a time. Avoids materializing the 1.4GB table. */
 int moonku_gguf_lm_head(const uint8_t *path, int path_len, int64_t data_off,

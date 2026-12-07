@@ -168,6 +168,25 @@ pub fn lazy_tensor(snap : LazySnapshot, name : String) -> FixedArray[Float]? {
   None
 }
 
+///| Dequantize one expert slice of a 3D GGUF tensor [ne0, ne1, E] on demand.
+///| Only ne0*ne1 floats are materialized instead of the whole E-slice tensor.
+pub fn lazy_expert_slice(snap : LazySnapshot, name : String, expert : Int) -> FixedArray[Float]? {
+  for t in snap.tensors {
+    if t.name == name && t.dims.length() >= 3 {
+      let ne0 = t.dims[0]
+      let ne1 = t.dims[1]
+      let n = ne0 * ne1
+      let buf = FixedArray::make(n, (0.0 : Float))
+      let p = lw_path_bytes(snap.path)
+      let got = @ffi.moonku_gguf_dequant_expert(p, snap.path.length(), t.data_off,
+                                                t.gg_type, ne0, ne1, expert, buf, n)
+      if got != n { return None }
+      return Some(buf)
+    }
+  }
+  None
+}
+
 ///| Get dimensions of a tensor by name (metadata only, no payload read).
 pub fn lazy_dims(snap : LazySnapshot, name : String) -> Array[Int]? {
   for t in snap.tensors {

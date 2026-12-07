@@ -242,8 +242,26 @@ Hy-MT3-30B-A3B-GGUF（Q4_K_M）优先，Qwen4-35B-A3B-GGUF（UD-IQ1_S）次之�
 下载脚本支持断点续传，模型二进制不入库。
 
 **当前状态**：`dvec` 四格式 PASS，`ginfo` v1/v2 PASS，`hyv3` 路由 PASS。
-hy_v3 完整 48 层前向、attention 步骤与 IQ1_S 端到端尚未实施；gemma4 的逐层
-oracle 对齐仍是未完成项。证据见 `docs/evidence/moe-revolution-hy-v3.log`。
+证据见 `docs/evidence/moe-revolution-hy-v3.log`。
+
+### 阶段二·续：hy_v3 完整 48 层前向（2026-12-07）
+
+hy-mt3 Q4_K_M（18.16 GB）下载完成后，补齐 attention 与完整前向，三批测试全 PASS。
+关键在按专家切片反量化：原 `lazy_tensor` 每次把整个 3D 专家张量（gate_exps 约
+800 MB）反量化，48 层逐专家读取不可行。新增 C 接口
+`moonku_gguf_dequant_expert` + `lazy_expert_slice` + `hv_gemv_slice`，只取选中
+专家的 `ne0×ne1` 切片（约 6 MB），单次完整前向从超时降到约 48 s。
+
+- attention：GQA 32/4 heads、head_dim=128、per-head Q/K RMSNorm、RoPE
+  `freq_base=11158840`（GIDX 无 rope_freqs 表，自算 inv_freq）。
+- 路由后每个专家 `SiLU(gate)*up -> down` + 共享专家，按 `moe_ext` scale=2.826 加权。
+- 批次 A：完整性 + GIDX + 专家切片布局对拍 PASS；批次 B：路由 distinct + 归一化 PASS；
+  批次 C：48 层 × 2 token 跑完，层 RMS 0.05 → 2.0 无爆炸、final hidden 有限、
+  top-10 随 token 变化。详见 `docs/evidence/hy-mt3-batch-tests.md`。
+
+**未完成**：hy_v3 数值未与 llama.cpp 逐层对齐，输出不作正确文本；gemma4 逐层 oracle
+对齐仍未做；Qwen4（qwen4exp / IQ1_S / 41 层 / 256 专家）为独立架构，两个分片下载中，
+目前仅完成头部解析与 IQ1_S 专家切片对拍，端到端前向与新架构适配未实施。
 
 ### 阶段三：状态一致性接口
 

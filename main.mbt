@@ -403,6 +403,16 @@ fn main {
     println("GINFO: \{if ok { "PASS" } else { "FAIL" }}")
     return
   }
+  if cmd == "selfcheck" {
+    let a = if args.length() > 2 { args[2] } else { "" }
+    if a.length() == 0 {
+      println("SELFCHECK: usage: moonkuda selfcheck <model.gidx>")
+    } else {
+      let ok = run_selfcheck(a)
+      println("SELFCHECK: \{if ok { "PASS" } else { "FAIL" }}")
+    }
+    return
+  }
   if cmd == "dvec" {
     let a = if args.length() > 2 { args[2] } else { "" }
     let b = if args.length() > 3 { args[3] } else { "" }

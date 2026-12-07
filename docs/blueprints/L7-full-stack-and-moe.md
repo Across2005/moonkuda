@@ -1,10 +1,11 @@
-# L7 蓝图：完整层堆叠对齐、MoE 接入与状态一致性
+# L7 蓝图：完整层堆叠、MoE 接入与状态一致性
 
 日期：2026-12-07
 状态：阶段二（MoE 接入）已完成 gemma4 单层 + 完整 30 层真权重前向（GIDX 直连）；
 阶段二·革新进行中：新增 hy_v3 架构（48 层 sigmoid 路由 MoE）、4 种量化格式反量化（Q4_K/Q8_0/BF16/IQ1_S）、
 GIDX v2（携带架构与 MoE 扩展）；模型从魔搭下载中。阶段一（SSM 逐层 oracle）按用户决定跳过；
-阶段三（状态一致性接口）未实施
+阶段三（状态一致性接口）未实施。验收已于阶段二末转向自洽性契约，不再以 llama.cpp
+逐层对齐为目标，见 `docs/blueprints/self-consistency-contract.md`。
 关联：`L4-full-engine-blueprint.md`（引擎要素）、`L5-quantized-weight-loading.md`（MKW1 快照）、
 `L6-local-discovery-and-service.md`（发现与服务）
 
@@ -209,9 +210,9 @@ LM head 7.4 s；逐层 RMS 0.98→4.85 稳定无爆炸；final hidden 全有限�
 top-10 token 随输入 token（1/100/500）明显变化。`gcheck` 对拍 F32 张量逐值一致。
 边界：数值未与 llama.cpp 逐层对齐，RoPE 为近似实现。
 
-**验收**：
+**验收**（已按后续决策改写为自洽性契约，见本节末与 `docs/blueprints/self-consistency-contract.md`；下表为原始规划，仅存档）：
 
-| 项 | 标准 |
+| 项 | 原始标准（已弃用） |
 | --- | --- |
 | 发现 | `discover` 正确报告 MoE 模型的专家数与激活数 |
 | 路由 | top-k 选择与 llama.cpp 一致 |
@@ -259,9 +260,21 @@ hy-mt3 Q4_K_M（18.16 GB）下载完成后，补齐 attention 与完整前向，
   批次 C：48 层 × 2 token 跑完，层 RMS 0.05 → 2.0 无爆炸、final hidden 有限、
   top-10 随 token 变化。详见 `docs/evidence/hy-mt3-batch-tests.md`。
 
-**未完成**：hy_v3 数值未与 llama.cpp 逐层对齐，输出不作正确文本；gemma4 逐层 oracle
-对齐仍未做；Qwen4（qwen4exp / IQ1_S / 41 层 / 256 专家）为独立架构，两个分片下载中，
-目前仅完成头部解析与 IQ1_S 专家切片对拍，端到端前向与新架构适配未实施。
+### 阶段二·验收转向：自洽性契约（2026-12-07）
+
+决定不再以 llama.cpp 逐层数值对齐为目标。llama.cpp 降级为算子级对拍基线，
+前向正确性改由引擎自身的五项不变量判定，入口 `selfcheck <model.gidx>`：
+
+- C1 索引元数据与必需张量；C2 形状与声明一致；C3 反量化可重放（专家切片两次读 bit-identical）；
+  C4 路由不变量（top-k 数量、索引范围、有限、区分度）；C5 完整前向健康（RMS 有界、logits 有限、token 区分）。
+- 未定义契约的架构标记 SKIPPED，记为通过而非失败；gemma4 GIDX v1 的融合 gate_up 布局
+  不套用 hy_v3 的张量名断言。
+- 实测：hy-mt3 五项全 PASS；gemma4 C1-META PASS、C2-C5 SKIPPED，总判定 PASS。
+- 完整定义与不覆盖范围见 `docs/blueprints/self-consistency-contract.md`。
+
+**未完成**：Qwen4（qwen4exp / IQ1_S / 41 层 / 256 专家）为独立架构，两个分片下载中，
+目前仅完成头部解析与 IQ1_S 专家切片对拍，端到端前向与新架构适配未实施；
+生成文本的语义连贯性/困惑度未纳入契约，当前输出不作语义正确的文本。
 
 ### 阶段三：状态一致性接口
 

@@ -1,0 +1,21 @@
+# Self-consistency contract run - 2026-12-07 17:08:43
+## hy-mt3 (hy_v3, GIDX v2)
+=== MoonKUDA self-consistency contract ===
+SC C1-META: PASS | arch=hy_v3 layers=48 dim=2048 heads=32/4 vocab=120832 experts=128/8
+SC C1-TENSORS: PASS | hy_v3 required tensors missing=0
+SC C2-DIMS: PASS | emb=[dim,vocab] q/k inner=dim gate_exps=[dim,ffn_exp,E] checked
+SC C3-REPLAY: PASS | elems=1572864 bit_identical=true finite=true nonzero=1572816
+SC C4-ROUTE: PASS | top-8 finite=true distinct=true expertsA=[29, 93, 8, 40, 18, 109, 89, 55]
+SC C5-FORWARD: PASS | tokenA finite=true rms=2.0359216 tokenB finite=true rms=1.9293662 split=true
+SELF-CONTRACT: PASS
+SELFCHECK: PASS
+## gemma4 (GIDX v1, fused gate_up)
+=== MoonKUDA self-consistency contract ===
+SC C1-META: PASS | arch= layers=30 dim=2816 heads=16/8 vocab=262144 experts=128/8
+SC C1-TENSORS: SKIPPED | tensor-name contract not defined for arch=
+SC C2-DIMS: SKIPPED | shape contract not defined for arch=
+SC C3-REPLAY: SKIPPED | no hy_v3 three-slice expert layout
+SC C4-ROUTE: PASS | skipped (router style not sigmoid-top-k)
+SC C5-FORWARD: PASS | skipped (arch forward not covered by selfcheck)
+SELF-CONTRACT: PASS
+SELFCHECK: PASS

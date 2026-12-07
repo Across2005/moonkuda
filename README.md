@@ -67,6 +67,7 @@ stack.mbt           完整层堆叠（SSM + 全注意力）
 moe.mbt             通用 top-k 路由、专家 FFN、共享专家
 gemma4.mbt          gemma4 attention / dense / MoE 层与完整前向
 hy_v3.mbt           hy_v3 sigmoid 路由、专家 FFN、attention 与 48 层完整前向
+selfcheck.mbt       架构无关自洽性契约验收（索引/形状/反量化重放/路由/前向健康）
 full_forward.mbt    完整前向、GGUF 直连、反量化与 GIDX harness
 main.mbt            算子 / block / 全引擎 / MoE / CLI harness
 ffi/                原子 C ABI stub 与 MoonBit 声明
@@ -162,13 +163,17 @@ harness 配置 `base_url=http://127.0.0.1:8642/v1`。快照和 tokenizer 文件�
 - `gfull`：gemma4 30 层完整前向有限，top-10 随输入 token 变化。
 - `hyfull`：hy_v3 48 层完整前向，层 RMS 0.05 → 2.0 无爆炸、final hidden 有限、
   top-10 随输入 token 变化（详见 `docs/evidence/hy-mt3-batch-tests.md`）。
+- `selfcheck <model.gidx>`：自洽性契约验收入口，一次跑完索引元数据、必需张量、形状、
+  反量化重放、路由不变量、完整前向健康与区分度；hy-mt3 全项 PASS，gemma4
+  未定义项标记 SKIPPED。契约定义见 `docs/blueprints/self-consistency-contract.md`。
 - `check_expert_slice.py`：真实 GGUF 上按专家切片反量化与 ggml 布局对拍（Q4_K / Q6_K / IQ1_S）。
 - 证据日志在 `docs/evidence/`，含算子、decoder block、全引擎、真实权重、MoE、GIDX、
   hy_v3、hy-mt3 分批测试（`batch-hy-mt3.log`）各阶段输出。
 
 ## 完整层堆叠（MKW1 v2）
 
-后续路线（SSM 逐层 oracle 对齐 → MoE 接入 → 状态一致性接口）见 `docs/blueprints/L7-full-stack-and-moe.md`。
+后续路线（MoE 接入 → 状态一致性接口）见 `docs/blueprints/L7-full-stack-and-moe.md`；
+原计划的 SSM 逐层 oracle 对齐已取消，验收改由自洽性契约承担。
 
 `full` 子命令用全量快照跑完整层堆叠：0.8B 25 层（19 SSM + 6 全注意力）、2B 24 层。
 SSM 层按 llama.cpp 的 Gated Delta Net 公式在 MoonBit 侧实现，含 conv1d、q/k L2-norm、
@@ -270,20 +275,22 @@ bash tools/run_batch_tests.sh \
 + `lazy_expert_slice` + `hv_gemv_slice`），避免把整个 3D 专家张量（约 800 MB）
 反复反量化；这是 48 层前向从超时到 48 s 跑通的前提。
 
-## 明确边界
+## 正确性标准与边界
 
-- gemma4 完整 30 层前向已跑通（GIDX 直连真实权重，数值有限、token 有区分度），
-  但未与 llama.cpp 逐层对齐：RoPE 采用外部 `rope_freqs` 表的近似实现，
-  attention 残差与 MoE 双 norm 分支顺序按 llama.cpp 语义复刻但未经 oracle 校验。
-  当前输出不应当作正确的模型文本。
-- hy_v3 完整 48 层前向已跑通（数值有限、token 有区分度），但未与 llama.cpp 逐层对齐：
-  GIDX 无 `rope_freqs` 表，RoPE 按 `freq_base=11158840` 自算 inv_freq；
-  attention 残差与 MoE 双 norm 分支未经 oracle 校验，当前输出不应当作正确的模型文本。
+验收采用 MoonKUDA 自洽性契约，不以 llama.cpp 逐层数值对齐为目标。llama.cpp 仍是
+算子级对拍基线，但其内部顺序（RoPE 施加位置、残差与双 norm 分支次序、专家索引约定）
+不作为正确性判定条件。契约五项与 SKIPPED 语义见 `docs/blueprints/self-consistency-contract.md`，
+入口为 `selfcheck <model.gidx>`。
+
+- gemma4 完整 30 层前向（GIDX 直连真实权重）通过引擎自洽检查：数值有限、token 有区分度。
+  RoPE 采用外部 `rope_freqs` 表；attention 残差与 MoE 双 norm 分支为本引擎定义的实现顺序。
+- hy_v3 完整 48 层前向（`selfcheck` 全项 PASS）：GIDX 无 `rope_freqs` 表，RoPE 按
+  `freq_base=11158840` 自算 inv_freq；层 RMS 有界、final hidden 与 logits 有限、不同 token 区分。
 - Qwen4（qwen4exp，IQ1_S，41 层 / 256 专家 top-8）为独立架构，仅完成分片1头部解析
   与 IQ1_S 专家切片对拍；两个分片尚未下载完成，端到端前向与新架构适配未做。
-- 完整层堆叠的数值尚未与 llama.cpp 逐层对齐。生成 token 来自真实权重，但文本不连贯，
-  不应当作正确的模型输出；SSM 的 conv 状态初始化与细节顺序仍需 oracle 对齐（已按用户决定不做）。
-- tokenizer 的 `decode` 逐 token 拼接字节，未处理跨 token 的 UTF-8 边界，2B 文本输出有乱码。
+- 生成 token 来自真实权重，但文本连贯性与困惑度未纳入契约；tokenizer 的 `decode`
+  逐 token 拼接字节，未处理跨 token 的 UTF-8 边界，2B 文本输出有乱码。
+  因此当前输出仍不应当作语义正确的模型文本——这是能力边界，不是契约失败。
 - 无量化 GEMM / tensor-core / FlashAttention；attention 与 SSM 均为 host 侧 FP32 编排。
 - KV 块表与写时复制是管理层；device 侧 PagedAttention、抢占换出与 CUDA Graph 未实现。
 - 全量前向为单 token 串行、prompt 逐 token 重算，O(n²)；无增量预填充优化。

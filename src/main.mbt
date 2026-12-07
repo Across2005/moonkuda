@@ -461,10 +461,18 @@ fn main {
     }
   } else if cmd == "serve" {
     var port = 8642
+    var catalog_path = "E:/model/_snapshots/catalog.json"
+    var model_key = ""
     var i = 2
     while i < args.length() {
       if args[i] == "--port" && i + 1 < args.length() {
         port = parse_int_arg(args[i + 1])
+        i = i + 2
+      } else if args[i] == "--catalog" && i + 1 < args.length() {
+        catalog_path = args[i + 1]
+        i = i + 2
+      } else if args[i] == "--model" && i + 1 < args.length() {
+        model_key = args[i + 1]
         i = i + 2
       } else {
         i = i + 1
@@ -472,12 +480,11 @@ fn main {
     }
     check("ku_init", ku_init())
     check("ku_ctx_create", ku_ctx_create())
-    let catalog_path = "E:/model/_snapshots/catalog.json"
     let models = load_catalog(catalog_path)
-    let bound = bind_first(models)
+    let bound = if model_key.length() > 0 { bind_key(models, model_key) } else { bind_first(models) }
     match bound {
       Some(b) => println("SERVE: bound model=\{b.entry.key} snapshot=\{b.entry.snapshot}")
-      None => println("SERVE: no ready model; completions disabled")
+      None => println("SERVE: no ready model; completions disabled requested_key=\{model_key}")
     }
     println("SERVE: loaded models=\{models.length()} from \{catalog_path}")
     ignore(serve(port, models, bound))

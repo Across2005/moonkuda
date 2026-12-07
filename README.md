@@ -144,11 +144,17 @@ MOONKUDA_WEIGHTS=docs/evidence/moonkuda/weights/qwen08b.bin \
 # 导出 tokenizer
 python tools/export_tokenizer.py <model.gguf> E:/model/_snapshots/.moonkuda/<key>.mkt1
 
-# 启动服务
+# 启动服务：默认 catalog 与第一个 ready 模型
 ./_build/native/debug/build/src/src.exe serve --port 8642
+
+# 指定 catalog 与要绑定的模型 key
+./_build/native/debug/build/src/src.exe serve \
+  --catalog E:/model/_snapshots/catalog.json \
+  --model qwen3-8-0-8b-distill-qwen3-8-0-8b-distill-q8-0-gguf \
+  --port 8642
 ```
 
-服务默认绑定 `127.0.0.1:8642`，harness 配置 `base_url=http://127.0.0.1:8642/v1`。快照与 tokenizer 放在 `<root>/.moonkuda/`，文件名与 catalog 中的 `key` 对应；`snapshot_ready=false` 的模型不参与服务。响应中的 `engine_scope=single-full-attention-layer` 标明 HTTP 服务仍走旧单层路径，完整层堆叠通过 `full` 子命令提供。
+`serve` 可配置 `--catalog`、`--model` 与 `--port`。`--model` 取 catalog 中的 `key`，只绑定对应且 `snapshot_ready=true` 的模型；省略时绑定第一个 ready 模型。服务默认绑定 `127.0.0.1:8642`，harness 配置 `base_url=http://127.0.0.1:8642/v1`。快照与 tokenizer 放在 `<root>/.moonkuda/`，文件名与 catalog 中的 `key` 对应；`snapshot_ready=false` 的模型不参与服务。响应中的 `engine_scope=single-full-attention-layer` 标明 HTTP 服务仍走旧单层路径，完整层堆叠通过 `full` 子命令提供。
 
 ## CLI 验收入口
 
@@ -163,7 +169,7 @@ python tools/export_tokenizer.py <model.gguf> E:/model/_snapshots/.moonkuda/<key
 | `hyfull <gidx> <token>` | hy_v3 48 层完整前向 |
 | `selfcheck <gidx>` | 一次运行 C1-C5 自洽性契约 |
 | `discover --root <dir>` | 扫描 GGUF 目录并生成 catalog |
-| `serve --port <n>` | 启动 loopback HTTP 服务 |
+| `serve --catalog <path> --model <key> --port <n>` | 启动 loopback HTTP 服务并绑定指定 ready 模型 |
 | `full <snapshot> <prompt> <tokenizer>` | MKW1 全量快照完整层前向 |
 
 ## 自洽性契约

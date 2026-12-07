@@ -10,18 +10,25 @@ pub struct BoundModel {
 
 ///| Bind the first ready model. Returns None when no snapshot is available.
 pub fn bind_first(models : Array[ModelEntry]) -> BoundModel? {
+  bind_key(models, "")
+}
+
+///| Bind a ready model by catalog key. Empty key binds the first ready model.
+pub fn bind_key(models : Array[ModelEntry], key : String) -> BoundModel? {
   for e in models {
     if e.snapshot_ready && e.snapshot.length() > 0 {
-      @env.set_env_var("MOONKUDA_WEIGHTS", e.snapshot)
-      let cfg = make_config(e.key, e.label, e.arch, e.dim, e.ffn,
-        e.n_heads, e.n_kv_heads, e.head_dim, e.layers, e.full_attn, 0.000001)
-      let runtime = service_runtime(32, e.eos, 12345UL)
-      let tk_path = if e.snapshot.length() > 4 {
-        substring_compat(e.snapshot, 0, e.snapshot.length() - 4) + ".mkt1"
-      } else { "" }
-      let tokenizer = load_tokenizer(tk_path, 400000000)
-      println("TOKENIZER: \{tokenizer.note} ok=\{tokenizer.ok}")
-      return Some({ entry: e, cfg, runtime, tokenizer })
+      if key.length() == 0 || e.key == key {
+        @env.set_env_var("MOONKUDA_WEIGHTS", e.snapshot)
+        let cfg = make_config(e.key, e.label, e.arch, e.dim, e.ffn,
+          e.n_heads, e.n_kv_heads, e.head_dim, e.layers, e.full_attn, 0.000001)
+        let runtime = service_runtime(32, e.eos, 12345UL)
+        let tk_path = if e.snapshot.length() > 4 {
+          substring_compat(e.snapshot, 0, e.snapshot.length() - 4) + ".mkt1"
+        } else { "" }
+        let tokenizer = load_tokenizer(tk_path, 400000000)
+        println("TOKENIZER: \{tokenizer.note} ok=\{tokenizer.ok}")
+        return Some({ entry: e, cfg, runtime, tokenizer })
+      }
     }
   }
   None

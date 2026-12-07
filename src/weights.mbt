@@ -266,6 +266,14 @@ pub fn active_snapshot() -> WeightSnapshot? {
   }
 }
 
+///| Drop the cached snapshot so the next request can wake a different model.
+///| Called on model switch and on idle release; no payload is freed explicitly,
+///| the allocator reclaims it once no longer referenced.
+pub fn reset_active_snapshot() -> Unit {
+  active_weights.tried = false
+  active_weights.snap = None
+}
+
 test "MKW1 snapshot loads and validates tensor payloads" {
   match load_snapshot("tests/fixtures/test_small.bin", 100000) {
     Some(s) => {

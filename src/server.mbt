@@ -137,19 +137,22 @@ fn health_json(models : Array[ModelEntry]) -> String {
   ",\"backend\":\"" + (if using_sim() { "sim" } else { "gpu" }) + "\"}"
 }
 
-///| Handle one request and write the response. Returns false on socket error.
-pub fn handle_connection(sock : UInt64, models : Array[ModelEntry], bound : BoundModel?) -> Bool {
+///| Handle one request and write the response.
+///| Returns (socket_ok, active_model) so the serve loop can keep the woken
+///| model and release it after the dialog goes idle.
+pub fn handle_connection(sock : UInt64, models : Array[ModelEntry], bound : BoundModel?) -> (Bool, BoundModel?) {
   let buf = FixedArray::make(65536, b'\x00')
   let n = @ffi.moonku_sock_recv(sock, buf, buf.length())
-  if n <= 0 { ignore(@ffi.moonku_sock_close(sock)); return false }
+  if n <= 0 { ignore(@ffi.moonku_sock_close(sock)); return (false, bound) }
   let req = parse_request(buf, n)
   if !req.ok {
     let resp = http_response("400 Bad Request", "application/json",
       "{\"error\":{\"message\":\"malformed request\",\"type\":\"invalid_request\"}}")
     let ok = send_all(sock, resp)
     ignore(@ffi.moonku_sock_close(sock))
-    return ok
+    return (ok, bound)
   }
+  let active = ensure_bound(models, bound, request_model(req.body))
   let path = req.path
   let mut resp = ""
   if path == "/health" && req.method == "GET" {
@@ -166,12 +169,12 @@ pub fn handle_connection(sock : UInt64, models : Array[ModelEntry], bound : Boun
           "{\"error\":{\"message\":\"invalid chat body\",\"type\":\"invalid_request\"}}")
       }
       Some(reqp) => {
-        guard bound is Some(b) else {
+        guard active is Some(b) else {
           let r = http_response("503 Service Unavailable", "application/json",
-            "{\"error\":{\"message\":\"no ready model\",\"type\":\"server_error\"}}")
+            "{\"error\":{\"message\":\"model not ready or unknown\",\"type\":\"server_error\"}}")
           let ok = send_all(sock, r)
           ignore(@ffi.moonku_sock_close(sock))
-          return ok
+          return (ok, active)
         }
         let (model, text, max_tokens, stream) = reqp
         let prompt = encode(b.tokenizer, text)
@@ -193,7 +196,7 @@ pub fn handle_connection(sock : UInt64, models : Array[ModelEntry], bound : Boun
               "Content-Length: " + sse.length().to_string() + "\r\n\r\n"
             let ok = send_all(sock, h + sse)
             ignore(@ffi.moonku_sock_close(sock))
-            return ok
+            return (ok, active)
           }
           resp = http_response("200 OK", "application/json", chat_json(model, decoded, toks.length()))
         }
@@ -206,12 +209,12 @@ pub fn handle_connection(sock : UInt64, models : Array[ModelEntry], bound : Boun
           "{\"error\":{\"message\":\"invalid completion body\",\"type\":\"invalid_request\"}}")
       }
       Some(reqp) => {
-        guard bound is Some(b) else {
+        guard active is Some(b) else {
           let resp_no_model = http_response("503 Service Unavailable", "application/json",
-            "{\"error\":{\"message\":\"no ready model\",\"type\":\"server_error\"}}")
+            "{\"error\":{\"message\":\"model not ready or unknown\",\"type\":\"server_error\"}}")
           let ok = send_all(sock, resp_no_model)
           ignore(@ffi.moonku_sock_close(sock))
-          return ok
+          return (ok, active)
         }
         let (model, prompt, max_tokens, temperature, top_p, eos, stream) = reqp
         let tokens = run_completion(b, prompt, max_tokens, temperature, top_p, eos)
@@ -224,7 +227,7 @@ pub fn handle_connection(sock : UInt64, models : Array[ModelEntry], bound : Boun
             "Content-Length: " + sse.length().to_string() + "\r\n\r\n"
           let ok = send_all(sock, h + sse)
           ignore(@ffi.moonku_sock_close(sock))
-          return ok
+          return (ok, active)
         }
         resp = http_response("200 OK", "application/json", completion_json(model, tokens, stream))
       }
@@ -235,27 +238,61 @@ pub fn handle_connection(sock : UInt64, models : Array[ModelEntry], bound : Boun
   }
   let ok = send_all(sock, resp)
   ignore(@ffi.moonku_sock_close(sock))
-  ok
+  (ok, active)
 }
 
-///| Start the loopback accept loop. Blocks forever until process termination.
-pub fn serve(port : Int, models : Array[ModelEntry], bound : BoundModel?) -> Int {
+fn host_bytes(host : String) -> FixedArray[Byte] {
+  let b = FixedArray::make(host.length() + 1, b'\x00')
+  for i in 0..<host.length() { b[i] = (host[i].to_uint() & 0xFF).to_byte() }
+  b
+}
+
+///| Start the accept loop. Models are woken by requests and released when idle.
+///| idle_exit_sec > 0 terminates the process after that many idle seconds.
+pub fn serve(port : Int, host : String, models : Array[ModelEntry],
+             idle_unload_sec : Int, idle_exit_sec : Int) -> Int {
   let handles = FixedArray::make(1, 0UL)
-  let rc = @ffi.moonku_sock_listen(handles, port, 16)
+  let hb = host_bytes(host)
+  let rc = @ffi.moonku_sock_listen_at(handles, hb, host.length(), port, 16)
   if rc != 0 {
-    println("SERVE: listen failed rc=\{rc} port=\{port}")
+    println("SERVE: listen failed rc=\{rc} host=\{host} port=\{port}")
     return rc
   }
   let listener = handles[0]
-  println("SERVE: listening on 127.0.0.1:\{port} models=\{models.length()}")
+  let mut active : BoundModel? = None
+  let mut last_request = @ffi.moonku_time_ms()
+  println("SERVE: listening on \{host}:\{port} models=\{models.length()} lazy-load=on idle_unload=\{idle_unload_sec}s")
   while true {
+    let now = @ffi.moonku_time_ms()
+    let idle_ms = now - last_request
+    if idle_exit_sec > 0 && idle_ms > idle_exit_sec.to_int64() * 1000L {
+      println("SERVE: idle exit after \{idle_exit_sec}s")
+      return 0
+    }
+    match active {
+      Some(b) => {
+        if idle_unload_sec > 0 && idle_ms > idle_unload_sec.to_int64() * 1000L {
+          println("MODEL: sleep key=\{b.entry.key} idle=\{idle_unload_sec}s")
+          reset_active_snapshot()
+          active = None
+        }
+      }
+      None => ()
+    }
     let clients = FixedArray::make(1, 0UL)
-    let arc = @ffi.moonku_sock_accept(listener, clients)
+    let arc = @ffi.moonku_sock_accept_timeout(listener, clients, 1000)
+    if arc == -3 { continue }
     if arc != 0 {
       println("SERVE: accept error \{arc}")
       continue
     }
-    ignore(handle_connection(clients[0], models, bound))
+    let (ok, next) = handle_connection(clients[0], models, active)
+    ignore(ok)
+    active = next
+    match active {
+      Some(_) => last_request = @ffi.moonku_time_ms()
+      None => ()
+    }
   }
   0
 }

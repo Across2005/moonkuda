@@ -451,12 +451,66 @@ int moonku_sock_listen(uint64_t *out, int port, int backlog) {
     return 0;
 }
 
+/* Bind to a caller-supplied IPv4 address. "*" or "0.0.0.0" binds all
+   interfaces; "127.0.0.1" keeps the original loopback-only behaviour. */
+int moonku_sock_listen_at(uint64_t *out, const uint8_t *host, int host_len,
+                          int port, int backlog) {
+    if (!out || !host || host_len < 0 || port <= 0 || port > 65535) return -1;
+    if (wsa_init() != 0) return -2;
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return -3;
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((unsigned short)port);
+    if (host_len == 1 && host[0] == '*') {
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    } else {
+        char hbuf[64];
+        int n = host_len < 63 ? host_len : 63;
+        for (int i = 0; i < n; ++i) hbuf[i] = (char)host[i];
+        hbuf[n] = '\0';
+        addr.sin_addr.s_addr = inet_addr(hbuf);
+        if (addr.sin_addr.s_addr == INADDR_NONE) {
+            closesocket(s); return -6;
+        }
+    }
+    if (bind(s, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        closesocket(s); return -4;
+    }
+    if (listen(s, backlog > 0 ? backlog : 8) != 0) {
+        closesocket(s); return -5;
+    }
+    *out = (uint64_t)s;
+    return 0;
+}
+
 /* Returns 0 on success, negative on error (timeout is treated as error). */
 int moonku_sock_accept(uint64_t listener, uint64_t *out) {
     if (!out) return -1;
     SOCKET s = (SOCKET)(uintptr_t)listener;
     SOCKET client = accept(s, NULL, NULL);
     if (client == INVALID_SOCKET) return -2;
+    *out = (uint64_t)client;
+    return 0;
+}
+
+/* Accept with a bounded wait so the MoonBit loop can check idle state.
+   Returns -3 on timeout, -2 on select error, -4 on accept error. */
+int moonku_sock_accept_timeout(uint64_t listener, uint64_t *out, int timeout_ms) {
+    if (!out || timeout_ms < 0) return -1;
+    SOCKET s = (SOCKET)(uintptr_t)listener;
+    fd_set fds;
+    FD_ZERO(&fds);
+    FD_SET(s, &fds);
+    struct timeval tv;
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+    int r = select(0, &fds, NULL, NULL, &tv);
+    if (r == 0) return -3;
+    if (r < 0) return -2;
+    SOCKET client = accept(s, NULL, NULL);
+    if (client == INVALID_SOCKET) return -4;
     *out = (uint64_t)client;
     return 0;
 }

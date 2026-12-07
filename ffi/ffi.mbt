@@ -96,8 +96,17 @@ pub extern "C" fn moonku_dir_close(dir : UInt64) -> Int = "moonku_dir_close"
 #borrow(out)
 pub extern "C" fn moonku_sock_listen(out : FixedArray[UInt64], port : Int, backlog : Int) -> Int = "moonku_sock_listen"
 
+///| Atomic socket ABI with a caller-supplied bind address.
+///| "*" or "0.0.0.0" binds all interfaces; "127.0.0.1" is loopback-only.
+#borrow(out, host)
+pub extern "C" fn moonku_sock_listen_at(out : FixedArray[UInt64], host : FixedArray[Byte], host_len : Int, port : Int, backlog : Int) -> Int = "moonku_sock_listen_at"
+
 #borrow(out)
 pub extern "C" fn moonku_sock_accept(listener : UInt64, out : FixedArray[UInt64]) -> Int = "moonku_sock_accept"
+
+///| Accept with a bounded wait; returns -3 on timeout so idle state can be checked.
+#borrow(out)
+pub extern "C" fn moonku_sock_accept_timeout(listener : UInt64, out : FixedArray[UInt64], timeout_ms : Int) -> Int = "moonku_sock_accept_timeout"
 
 #borrow(buf)
 pub extern "C" fn moonku_sock_recv(sock : UInt64, buf : FixedArray[Byte], cap : Int) -> Int = "moonku_sock_recv"

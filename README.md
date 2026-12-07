@@ -144,17 +144,29 @@ MOONKUDA_WEIGHTS=docs/evidence/moonkuda/weights/qwen08b.bin \
 # 导出 tokenizer
 python tools/export_tokenizer.py <model.gguf> E:/model/_snapshots/.moonkuda/<key>.mkt1
 
-# 启动服务：默认 catalog 与第一个 ready 模型
-./_build/native/debug/build/src/src.exe serve --port 8642
-
-# 指定 catalog 与要绑定的模型 key
+# 启动服务：零预加载，模型随请求唤醒
 ./_build/native/debug/build/src/src.exe serve \
   --catalog E:/model/_snapshots/catalog.json \
-  --model qwen3-8-0-8b-distill-qwen3-8-0-8b-distill-q8-0-gguf \
-  --port 8642
+  --host 0.0.0.0 --port 8642 --idle-unload 300
 ```
 
-`serve` 可配置 `--catalog`、`--model` 与 `--port`。`--model` 取 catalog 中的 `key`，只绑定对应且 `snapshot_ready=true` 的模型；省略时绑定第一个 ready 模型。服务默认绑定 `127.0.0.1:8642`，harness 配置 `base_url=http://127.0.0.1:8642/v1`。快照与 tokenizer 放在 `<root>/.moonkuda/`，文件名与 catalog 中的 `key` 对应；`snapshot_ready=false` 的模型不参与服务。响应中的 `engine_scope=single-full-attention-layer` 标明 HTTP 服务仍走旧单层路径，完整层堆叠通过 `full` 子命令提供。
+服务不预加载任何模型：启动时只读取 catalog 元数据。请求到达时按 `model` 字段查找 `snapshot_ready=true` 的条目并唤醒；不同 `model` 触发切换，未知或未就绪 id 返回 503。空闲超过 `--idle-unload` 秒后释放当前模型与权重缓存，下次请求再唤醒。`--idle-exit <秒>` 可让进程在空闲后退出（`0` 表示保持监听）。`--model` 参数仅为旧命令兼容而保留，实际模型选择权在 harness 请求。
+
+监听地址默认 `0.0.0.0`，本机与局域网均可接入：
+
+```text
+base_url: http://127.0.0.1:8642/v1
+base_url: http://10.11.105.100:8642/v1   # 示例局域网地址，按实际网卡替换
+```
+
+harness 中的多个模型条目共用同一 `base_url`，以 `model` 字段区分：
+
+```text
+qwen3-8-0-8b-distill-qwen3-8-0-8b-distill-q8-0-gguf
+qwen3-5-2b-qwen3-5-2b-q4-k-m-gguf
+```
+
+快照与 tokenizer 放在 `<root>/.moonkuda/`，文件名与 catalog 中的 `key` 对应；`snapshot_ready=false` 的模型不参与服务。响应中的 `engine_scope=single-full-attention-layer` 标明 HTTP 服务仍走旧单层路径，完整层堆叠通过 `full` 子命令提供。
 
 ## CLI 验收入口
 
@@ -169,7 +181,7 @@ python tools/export_tokenizer.py <model.gguf> E:/model/_snapshots/.moonkuda/<key
 | `hyfull <gidx> <token>` | hy_v3 48 层完整前向 |
 | `selfcheck <gidx>` | 一次运行 C1-C5 自洽性契约 |
 | `discover --root <dir>` | 扫描 GGUF 目录并生成 catalog |
-| `serve --catalog <path> --model <key> --port <n>` | 启动 loopback HTTP 服务并绑定指定 ready 模型 |
+| `serve --catalog <path> --host <addr> --port <n> --idle-unload <sec>` | 零预加载 HTTP 服务；按请求唤醒模型，空闲释放 |
 | `full <snapshot> <prompt> <tokenizer>` | MKW1 全量快照完整层前向 |
 
 ## 自洽性契约

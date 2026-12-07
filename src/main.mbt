@@ -461,18 +461,29 @@ fn main {
     }
   } else if cmd == "serve" {
     var port = 8642
+    var host = "0.0.0.0"
     var catalog_path = "E:/model/_snapshots/catalog.json"
-    var model_key = ""
+    var idle_unload = 300
+    var idle_exit = 0
     var i = 2
     while i < args.length() {
       if args[i] == "--port" && i + 1 < args.length() {
         port = parse_int_arg(args[i + 1])
         i = i + 2
+      } else if args[i] == "--host" && i + 1 < args.length() {
+        host = args[i + 1]
+        i = i + 2
       } else if args[i] == "--catalog" && i + 1 < args.length() {
         catalog_path = args[i + 1]
         i = i + 2
+      } else if args[i] == "--idle-unload" && i + 1 < args.length() {
+        idle_unload = parse_int_arg(args[i + 1])
+        i = i + 2
+      } else if args[i] == "--idle-exit" && i + 1 < args.length() {
+        idle_exit = parse_int_arg(args[i + 1])
+        i = i + 2
       } else if args[i] == "--model" && i + 1 < args.length() {
-        model_key = args[i + 1]
+        println("SERVE: --model ignored in lazy-load mode; harness selects via request.model")
         i = i + 2
       } else {
         i = i + 1
@@ -481,13 +492,8 @@ fn main {
     check("ku_init", ku_init())
     check("ku_ctx_create", ku_ctx_create())
     let models = load_catalog(catalog_path)
-    let bound = if model_key.length() > 0 { bind_key(models, model_key) } else { bind_first(models) }
-    match bound {
-      Some(b) => println("SERVE: bound model=\{b.entry.key} snapshot=\{b.entry.snapshot}")
-      None => println("SERVE: no ready model; completions disabled requested_key=\{model_key}")
-    }
-    println("SERVE: loaded models=\{models.length()} from \{catalog_path}")
-    ignore(serve(port, models, bound))
+    println("SERVE: catalog=\{catalog_path} models=\{models.length()} preload=off")
+    ignore(serve(port, host, models, idle_unload, idle_exit))
   } else if cmd == "discover" {
     let mut root = "E:/model/_snapshots"
     var i = 2

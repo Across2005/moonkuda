@@ -286,8 +286,11 @@ bash tools/run_batch_tests.sh \
   RoPE 采用外部 `rope_freqs` 表；attention 残差与 MoE 双 norm 分支为本引擎定义的实现顺序。
 - hy_v3 完整 48 层前向（`selfcheck` 全项 PASS）：GIDX 无 `rope_freqs` 表，RoPE 按
   `freq_base=11158840` 自算 inv_freq；层 RMS 有界、final hidden 与 logits 有限、不同 token 区分。
-- Qwen4（qwen4exp，IQ1_S，41 层 / 256 专家 top-8）为独立架构，仅完成分片1头部解析
-  与 IQ1_S 专家切片对拍；两个分片尚未下载完成，端到端前向与新架构适配未做。
+- Qwen4（qwen4exp，IQ1_S，41 层 / 256 专家 top-8）为混合架构。两分片 20.48 GB 已下载
+  完成并精确匹配；GIDX v2 生成、IQ1_S 专家切片对拍（首/中/末专家）、F32 路由 probe、
+  契约元数据检查全部 PASS，详见 `docs/evidence/qwen4-batch-d.md`。端到端前向未实施：
+  其 11 种张量类型中 6 种超出 C 端反量化器范围，且需 HC 注入 / PLE / SSM / indexer
+  等全新算子与跨分片索引，属独立新架构适配工程。
 - 生成 token 来自真实权重，但文本连贯性与困惑度未纳入契约；tokenizer 的 `decode`
   逐 token 拼接字节，未处理跨 token 的 UTF-8 边界，2B 文本输出有乱码。
   因此当前输出仍不应当作语义正确的模型文本——这是能力边界，不是契约失败。

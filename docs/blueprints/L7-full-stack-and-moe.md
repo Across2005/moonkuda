@@ -272,9 +272,17 @@ hy-mt3 Q4_K_M（18.16 GB）下载完成后，补齐 attention 与完整前向，
 - 实测：hy-mt3 五项全 PASS；gemma4 C1-META PASS、C2-C5 SKIPPED，总判定 PASS。
 - 完整定义与不覆盖范围见 `docs/blueprints/self-consistency-contract.md`。
 
-**未完成**：Qwen4（qwen4exp / IQ1_S / 41 层 / 256 专家）为独立架构，两个分片下载中，
-目前仅完成头部解析与 IQ1_S 专家切片对拍，端到端前向与新架构适配未实施；
-生成文本的语义连贯性/困惑度未纳入契约，当前输出不作语义正确的文本。
+### 阶段二·批次 D：Qwen4 分片验证（2026-12-07）
+
+两分片 20.48 GB 下载完成、精确匹配（`DOWNLOAD: PASS`）。可验证项全过：
+分片头部解析（qwen4exp / 41 层 / 256-8 专家 / rope.dimension_count=64）、
+GIDX v2 生成与 `ginfo` PASS、IQ1_S 专家切片对拍（expert=0/128/255）、
+F32 路由 probe 两 probe top-8 完全不重叠、`selfcheck` 元数据 PASS + 未定义项 SKIPPED。
+证据见 `docs/evidence/qwen4-batch-d.md`。
+
+**未完成**：qwen4exp 端到端前向需扩展 C 端反量化器（13/16/17/20/29/1 六种类型）、
+新增 HC 注入 / PLE / SSM / indexer 混合算子、跨分片索引与超大词表 PLE 分段；
+属独立新架构适配工程。生成文本的语义连贯性/困惑度未纳入契约，当前输出不作语义正确文本。
 
 ### 阶段三：状态一致性接口
 

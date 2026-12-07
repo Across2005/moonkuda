@@ -153,7 +153,7 @@ python tools/export_model_configs.py tir-moon/moonkuda/model_configs.mbt
 cd tir-moon
 moon test --target native -p moonkuda                     # 50/50
 moon build --target native moonkuda
-B=./_build/native/debug/build/moonkuda/moonkuda.exe
+B=./_build/native/debug/build/src/src.exe
 W=../docs/evidence/moonkuda/weights
 MOONKUDA_MODEL=qwen08b MOONKUDA_WEIGHTS=$W/qwen08b.bin $B \
   | grep -E "WEIGHTS|REAL WEIGHTS|REAL LM HEAD|generate:|batch:"

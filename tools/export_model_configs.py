@@ -214,7 +214,7 @@ def emit(models):
 
 
 def main():
-    out = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("model_configs.mbt")
+    out = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("src/model_configs.mbt")
     models = []
     for spec in MODELS:
         path = Path(spec["path"])

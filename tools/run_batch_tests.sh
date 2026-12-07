@@ -8,7 +8,7 @@ GIDX="$2"
 LABEL="$3"
 EXPECTED="$4"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BIN="$ROOT/_build/native/debug/build/moonkuda.exe"
+BIN="$ROOT/_build/native/debug/build/src/src.exe"
 EVIDENCE="$ROOT/docs/evidence"
 LOG="$EVIDENCE/batch-$LABEL.log"
 

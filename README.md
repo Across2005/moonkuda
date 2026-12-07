@@ -46,7 +46,10 @@ GPU 路径通过 `nvcuda.dll` 做 PTX JIT 并发射 kernel；无 GPU 或驱动�
 
 ## 目录
 
+源码集中在 `src/`（MoonBit 单包布局，根目录只保留 `moon.mod` 与文档）。下列 `.mbt` 均相对 `src/`：
+
 ```
+src/
 api.mbt             ku* 生命周期、参数打包、launch 校验
 table.mbt           u64 句柄表
 kernels.mbt         PTX 源与 sim 算子
@@ -89,10 +92,16 @@ moon test --target native          # 50/50
 
 # CPU sim 端到端
 moon build --target native
-MOONKUDA_FORCE_SIM=1 ./_build/native/debug/build/moonkuda.exe
+MOONKUDA_FORCE_SIM=1 ./_build/native/debug/build/src/src.exe
 
 # GPU 端到端（驱动可用时）
-./_build/native/debug/build/moonkuda.exe
+./_build/native/debug/build/src/src.exe
+```
+
+免记产物路径可用包装脚本（未构建时自动 build，参数原样转发）：
+
+```bash
+./moonrun.sh ginfo docs/evidence/moonkuda/weights/hy-mt3.gidx
 ```
 
 筛选结果可加 `| grep -E "OVERALL|BLOCK OVERALL|generate:|batch:"`。
@@ -108,12 +117,12 @@ MOONKUDA_FORCE_SIM=1 ./_build/native/debug/build/moonkuda.exe
 
 ```bash
 MOONKUDA_WEIGHTS=docs/evidence/moonkuda/weights/qwen08b.bin \
-  ./_build/native/debug/build/moonkuda.exe
+  ./_build/native/debug/build/src/src.exe
 ```
 
 可见 `WEIGHTS: loaded ...`、`REAL WEIGHTS BLOCK OVERALL: PASS`、`REAL LM HEAD ... deterministic=PASS`。
 
-模型配置可用 `python tools/export_model_configs.py [输出路径]` 从 GGUF 重新生成，默认覆盖仓库根目录的 `model_configs.mbt`。
+模型配置可用 `python tools/export_model_configs.py [输出路径]` 从 GGUF 重新生成，默认覆盖 `src/model_configs.mbt`。
 
 ## 本地模型发现与 harness 服务
 
@@ -121,13 +130,13 @@ MOONKUDA_WEIGHTS=docs/evidence/moonkuda/weights/qwen08b.bin \
 
 ```bash
 # 1. 发现本机模型，写出 catalog.json
-./_build/native/debug/build/moonkuda.exe discover --root E:/model/_snapshots
+./_build/native/debug/build/src/src.exe discover --root E:/model/_snapshots
 
 # 2. 导出某个模型的 tokenizer（一次性，按模型路径）
 python tools/export_tokenizer.py <model.gguf> E:/model/_snapshots/.moonkuda/<key>.mkt1
 
 # 3. 启动服务，默认 127.0.0.1:8642
-./_build/native/debug/build/moonkuda.exe serve --port 8642
+./_build/native/debug/build/src/src.exe serve --port 8642
 ```
 
 服务端点：

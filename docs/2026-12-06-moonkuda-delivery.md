@@ -308,7 +308,7 @@ python tools/export_gguf_weights.py                                       # 导�
 cd tir-moon
 moon build --target native moonkuda
 moon test --target native -p moonkuda                         # 50/50
-B=./_build/native/debug/build/moonkuda/moonkuda.exe
+B=./_build/native/debug/build/src/src.exe
 $B | grep -E "OVERALL|BLOCK OVERALL|generate:|batch:"          # 0.8B GPU 标准基线
 MOONKUDA_MODEL=qwen2b MOONKUDA_FORCE_SIM=1 $B | grep -E "OVERALL|BLOCK OVERALL|generate:|batch:"
 W=../docs/evidence/moonkuda/weights

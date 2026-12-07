@@ -53,10 +53,10 @@ moon check --target native
 moon test --target native          # 50/50 通过
 
 moon build --target native
-MOONKUDA_FORCE_SIM=1 ./_build/native/debug/build/moonkuda.exe
+MOONKUDA_FORCE_SIM=1 ./_build/native/debug/build/src/src.exe
 
 # 驱动可用时走 GPU 路径
-./_build/native/debug/build/moonkuda.exe
+./_build/native/debug/build/src/src.exe
 ```
 
 使用真实权重时，先编辑 `tools/export_gguf_weights.py` 顶部的模型路径，运行导出脚本生成 MKW1 快照，再设置 `MOONKUDA_WEIGHTS` 环境变量运行。README 列出了完整命令与预期输出。

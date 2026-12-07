@@ -15,9 +15,41 @@ fn bytes_to_string(buf : FixedArray[Byte], n : Int) -> String {
 }
 
 fn string_to_bytes(s : String) -> (FixedArray[Byte], Int) {
-  let b = FixedArray::make(s.length() + 1, b'\x00')
-  for i in 0..<s.length() { b[i] = (s[i].to_uint() & 0xFF).to_byte() }
-  (b, s.length())
+  let b = FixedArray::make(s.length() * 4 + 1, b'\x00')
+  let mut n = 0
+  for i in 0..<s.length() {
+    let cp = s[i].to_int()
+    if cp < 0x80 {
+      b[n] = cp.to_byte()
+      n = n + 1
+    } else if cp < 0x800 {
+      b[n] = (0xC0 | (cp >> 6)).to_byte()
+      b[n + 1] = (0x80 | (cp & 0x3F)).to_byte()
+      n = n + 2
+    } else if cp < 0x10000 {
+      b[n] = (0xE0 | (cp >> 12)).to_byte()
+      b[n + 1] = (0x80 | ((cp >> 6) & 0x3F)).to_byte()
+      b[n + 2] = (0x80 | (cp & 0x3F)).to_byte()
+      n = n + 3
+    } else {
+      b[n] = (0xF0 | (cp >> 18)).to_byte()
+      b[n + 1] = (0x80 | ((cp >> 12) & 0x3F)).to_byte()
+      b[n + 2] = (0x80 | ((cp >> 6) & 0x3F)).to_byte()
+      b[n + 3] = (0x80 | (cp & 0x3F)).to_byte()
+      n = n + 4
+    }
+  }
+  (b, n)
+}
+
+fn utf8_len(s : String) -> Int {
+  let mut n = 0
+  for i in 0..<s.length() {
+    let cp = s[i].to_int()
+    let step = if cp < 0x80 { 1 } else if cp < 0x800 { 2 } else if cp < 0x10000 { 3 } else { 4 }
+    n = n + step
+  }
+  n
 }
 
 ///| Parse one HTTP request from a complete receive buffer.
@@ -99,10 +131,17 @@ fn srv_json_escape(s : String) -> String {
   out
 }
 
+fn cors_headers() -> String {
+  "Access-Control-Allow-Origin: *\r\n" +
+  "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" +
+  "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+}
+
 fn http_response(status : String, ctype : String, body : String) -> String {
   "HTTP/1.1 " + status + "\r\n" +
   "Content-Type: " + ctype + "\r\n" +
-  "Content-Length: " + body.length().to_string() + "\r\n" +
+  cors_headers() +
+  "Content-Length: " + utf8_len(body).to_string() + "\r\n" +
   "Connection: close\r\n" +
   "\r\n" + body
 }
@@ -129,11 +168,16 @@ fn models_json(models : Array[ModelEntry]) -> String {
   out + "]}"
 }
 
-fn health_json(models : Array[ModelEntry]) -> String {
+fn health_json(models : Array[ModelEntry], active : BoundModel?) -> String {
   var ready = 0
   for m in models { if m.snapshot_ready { ready = ready + 1 } }
+  let active_key = match active {
+    Some(b) => b.entry.key
+    None => ""
+  }
   "{\"status\":\"ok\",\"models\":" + models.length().to_string() +
   ",\"ready\":" + ready.to_string() +
+  ",\"active_model\":\"" + srv_json_escape(active_key) + "\"" +
   ",\"backend\":\"" + (if using_sim() { "sim" } else { "gpu" }) + "\"}"
 }
 
@@ -154,15 +198,22 @@ pub fn handle_connection(sock : UInt64, models : Array[ModelEntry], bound : Boun
   }
   let active = ensure_bound(models, bound, request_model(req.body))
   let path = req.path
+  if req.method == "OPTIONS" {
+    let ok = send_all(sock, http_response("200 OK", "text/plain", ""))
+    ignore(@ffi.moonku_sock_close(sock))
+    return (ok, active)
+  }
   let mut resp = ""
-  if path == "/health" && req.method == "GET" {
-    resp = http_response("200 OK", "application/json", health_json(models))
-  } else if path == "/v1/models" && req.method == "GET" {
+  if path == "/ui" || path == "/" {
+    resp = http_response("200 OK", "text/html; charset=utf-8", console_html())
+  } else if path == "/health" && req.method == "GET" {
+    resp = http_response("200 OK", "application/json", health_json(models, active))
+  } else if (path == "/v1/models" || path == "/models") && req.method == "GET" {
     resp = http_response("200 OK", "application/json", models_json(models))
-  } else if path == "/v1/models" {
+  } else if path == "/v1/models" || path == "/models" {
     resp = http_response("405 Method Not Allowed", "application/json",
       "{\"error\":{\"message\":\"method not allowed\",\"type\":\"invalid_request\"}}")
-  } else if path == "/v1/chat/completions" && req.method == "POST" {
+  } else if (path == "/v1/chat/completions" || path == "/chat/completions") && req.method == "POST" {
     match parse_chat(req.body) {
       None => {
         resp = http_response("400 Bad Request", "application/json",
@@ -192,8 +243,9 @@ pub fn handle_connection(sock : UInt64, models : Array[ModelEntry], bound : Boun
             }
             sse = sse + sse_chat_frame(model, "", true) + sse_done_frame()
             let h = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n" +
+              cors_headers() +
               "Cache-Control: no-cache\r\nConnection: close\r\n" +
-              "Content-Length: " + sse.length().to_string() + "\r\n\r\n"
+              "Content-Length: " + utf8_len(sse).to_string() + "\r\n\r\n"
             let ok = send_all(sock, h + sse)
             ignore(@ffi.moonku_sock_close(sock))
             return (ok, active)
@@ -202,7 +254,7 @@ pub fn handle_connection(sock : UInt64, models : Array[ModelEntry], bound : Boun
         }
       }
     }
-  } else if path == "/v1/completions" && req.method == "POST" {
+  } else if (path == "/v1/completions" || path == "/completions") && req.method == "POST" {
     match parse_completion(req.body) {
       None => {
         resp = http_response("400 Bad Request", "application/json",
@@ -223,8 +275,9 @@ pub fn handle_connection(sock : UInt64, models : Array[ModelEntry], bound : Boun
           for t in tokens { sse = sse + sse_token_frame(model, t, false) }
           sse = sse + sse_token_frame(model, 0, true) + sse_done_frame()
           let h = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n" +
+            cors_headers() +
             "Cache-Control: no-cache\r\nConnection: close\r\n" +
-            "Content-Length: " + sse.length().to_string() + "\r\n\r\n"
+            "Content-Length: " + utf8_len(sse).to_string() + "\r\n\r\n"
           let ok = send_all(sock, h + sse)
           ignore(@ffi.moonku_sock_close(sock))
           return (ok, active)

@@ -168,6 +168,22 @@ qwen3-5-2b-qwen3-5-2b-q4-k-m-gguf
 
 快照与 tokenizer 放在 `<root>/.moonkuda/`，文件名与 catalog 中的 `key` 对应；`snapshot_ready=false` 的模型不参与服务。响应中的 `engine_scope=single-full-attention-layer` 标明 HTTP 服务仍走旧单层路径，完整层堆叠通过 `full` 子命令提供。
 
+### 控制台与开关
+
+```bash
+./tools/moonkuda-ctl.sh start        # 启动；已运行则跳过
+./tools/moonkuda-ctl.sh stop         # 停止监听 8642 的进程
+./tools/moonkuda-ctl.sh restart      # 重启
+./tools/moonkuda-ctl.sh status       # 健康状态
+./tools/moonkuda-ctl.sh models       # 模型清单与 ready 状态
+./tools/moonkuda-ctl.sh test [model] # 唤醒测试
+./tools/moonkuda-ctl.sh ui           # 打印控制台地址
+```
+
+浏览器打开 `http://127.0.0.1:8642/ui`：显示服务健康、backend、活动模型与 base_url，列出全部模型及 ready 状态；每个 ready 模型可点击"测试"触发一次真实唤醒，返回 token、耗时与完整响应。页面每 5 秒刷新状态，不依赖额外进程。
+
+HTTP 层已补齐 CORS 响应头与 OPTIONS 预检，并同时接受 `/v1/...` 与无前缀的 `/models`、`/completions`、`/chat/completions`，便于 harness 按不同 base_url 约定接入。
+
 ## CLI 验收入口
 
 下表中的 `moonkuda` 指 `./_build/native/debug/build/src/src.exe` 或 `./moonrun.sh`。

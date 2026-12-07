@@ -1,0 +1,2 @@
+// MoonKUDA harness console: typed HTML builder as a native MoonBit package.
+pkgtype(kind: "library")

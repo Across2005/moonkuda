@@ -89,6 +89,7 @@ src/
   discover.mbt catalog.mbt catalog_load.mbt   模型发现与目录
   server.mbt service.mbt tokenizer.mbt        HTTP 服务与 tokenizer
   full_forward.mbt selfcheck.mbt main.mbt     完整前向、契约验收、CLI harness
+  console/    独立库包：类型化 HTML 构建与 /ui 控制台页面
 ffi/        原子 C ABI stub 与 MoonBit 声明
 tools/      GGUF 导出、量化张量、tokenizer、GIDX、下载与批处理脚本
 docs/       蓝图、调研、交付报告与证据日志
@@ -180,7 +181,7 @@ qwen3-5-2b-qwen3-5-2b-q4-k-m-gguf
 ./tools/moonkuda-ctl.sh ui           # 打印控制台地址
 ```
 
-浏览器打开 `http://127.0.0.1:8642/ui`：显示服务健康、backend、活动模型与 base_url，列出全部模型及 ready 状态；每个 ready 模型可点击"测试"触发一次真实唤醒，返回 token、耗时与完整响应。页面每 5 秒刷新状态，不依赖额外进程。
+控制台是 MoonBit 库包 `src/console/`，由 `moon check`、`moon test` 与 `moon build` 一并校验和构建；页面由类型化 HTML 构建器生成，不依赖外部静态资源。浏览器打开 `http://127.0.0.1:8642/ui`：显示服务健康、backend、活动模型与 base_url。模型列表默认不加载，点击"检索模型"后才向 `/v1/models` 请求并展示；每个 ready 模型可点击"测试"触发一次真实唤醒，返回 token、耗时与完整响应。仅服务状态每 5 秒刷新，模型列表不会被后台自动刷新。
 
 HTTP 层已补齐 CORS 响应头与 OPTIONS 预检，并同时接受 `/v1/...` 与无前缀的 `/models`、`/completions`、`/chat/completions`，便于 harness 按不同 base_url 约定接入。
 

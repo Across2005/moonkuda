@@ -1,6 +1,7 @@
 pkgtype(kind: "executable")
 import {
   "across2005/moonkuda/ffi" @ffi,
+  "across2005/moonkuda/src/console" @console,
   "moonbitlang/core/math" @math,
   "moonbitlang/core/env" @env,
   "moonbitlang/core/json" @json,

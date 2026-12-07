@@ -205,7 +205,7 @@ pub fn handle_connection(sock : UInt64, models : Array[ModelEntry], bound : Boun
   }
   let mut resp = ""
   if path == "/ui" || path == "/" {
-    resp = http_response("200 OK", "text/html; charset=utf-8", console_html())
+    resp = http_response("200 OK", "text/html; charset=utf-8", @console.page())
   } else if path == "/health" && req.method == "GET" {
     resp = http_response("200 OK", "application/json", health_json(models, active))
   } else if (path == "/v1/models" || path == "/models") && req.method == "GET" {

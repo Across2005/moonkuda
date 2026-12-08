@@ -7,6 +7,15 @@ pub struct BoundModel {
   runtime : RuntimeConfig
   tokenizer : Tokenizer
   gidx : String
+  full_stack : Bool
+}
+
+///| One generation with its timing and weight-traffic accounting.
+pub struct GenResult {
+  tokens : Array[Int]
+  ms : Int64
+  bytes_per_token : Int64
+  scope : String
 }
 
 ///| Find a ready catalog entry by model id.
@@ -37,7 +46,7 @@ pub fn bind_entry(e : ModelEntry) -> BoundModel? {
   } else { "" }
   let tokenizer = load_tokenizer(tk_path, 400000000)
   println("MODEL: wake key=\{e.key} snapshot=\{e.snapshot} tokenizer.ok=\{tokenizer.ok}")
-  Some({ entry: e, cfg, runtime, tokenizer, gidx: "" })
+  Some({ entry: e, cfg, runtime, tokenizer, gidx: "", full_stack: true })
 }
 
 ///| Wake a GIDX-backed model: weights stay in the original GGUF and are read
@@ -52,7 +61,7 @@ pub fn bind_gidx_entry(e : ModelEntry) -> BoundModel? {
   let runtime = service_runtime(32, e.eos, 12345UL)
   let tokenizer = load_tokenizer("", 0)
   println("MODEL: wake key=\{e.key} gidx=\{e.gidx} layers=\{e.layers}")
-  Some({ entry: e, cfg, runtime, tokenizer, gidx: e.gidx })
+  Some({ entry: e, cfg, runtime, tokenizer, gidx: e.gidx, full_stack: false })
 }
 
 ///| Bind the first ready model. Kept for CLI compatibility only.
@@ -189,6 +198,35 @@ pub fn parse_completion_text(body : String) -> (String, String, Int, Float, Floa
   Some((model, prompt, max_tokens, temperature, top_p, eos, stream))
 }
 
+///| Path bytes for the C ABI (path length in bytes equals character count
+///| for the ASCII paths the engine uses).
+fn svc_path_bytes(path : String) -> FixedArray[Byte] {
+  let b = FixedArray::make(path.length() + 1, b'\x00')
+  for i in 0..<path.length() { b[i] = (path[i].to_uint() & 0xFF).to_byte() }
+  b
+}
+
+///| Generate with timing and weight-traffic accounting.
+///| Snapshot models run the real full layer stack (real vocab, real LM head);
+///| the legacy runner path stays for models without a full snapshot.
+pub fn run_completion_timed(bound : BoundModel, prompt : Array[Int],
+                           max_tokens : Int, temperature : Float,
+                           top_p : Float, eos : Int) -> GenResult {
+  let t0 = @ffi.moonku_time_ms()
+  let mut tokens : Array[Int] = []
+  let mut scope = "single-full-attention-layer"
+  let mut bpt = 0L
+  if bound.full_stack && bound.entry.snapshot.length() > 0 {
+    scope = "full-stack"
+    tokens = full_generate_ids(bound.entry.snapshot, prompt, max_tokens)
+    bpt = @ffi.moonku_file_size(svc_path_bytes(bound.entry.snapshot), bound.entry.snapshot.length())
+  } else {
+    tokens = run_completion(bound, prompt, max_tokens, temperature, top_p, eos)
+  }
+  let ms = @ffi.moonku_time_ms() - t0
+  { tokens, ms, bytes_per_token: bpt, scope }
+}
+
 ///| Run one generation and return token ids. Empty array means rejected input.
 pub fn run_completion(bound : BoundModel, prompt : Array[Int],
                       max_tokens : Int, temperature : Float,
@@ -200,9 +238,24 @@ pub fn run_completion(bound : BoundModel, prompt : Array[Int],
   generate(bound.cfg, rt, prompt, sp)
 }
 
+///| Metrics block: TTFT, per-token latency, token rate and weight traffic.
+pub fn metrics_json(count : Int, ms : Int64, bpt : Int64, scope : String) -> String {
+  let tpot = if count > 0 { ms / count.to_int64() } else { 0L }
+  let tps = if ms > 0 {
+    Float::from_int(count) * 1000.0 / Float::from_int(ms.to_int())
+  } else {
+    0.0
+  }
+  "{\"ttft_ms\":" + ms.to_string() +
+  ",\"tpot_ms\":" + tpot.to_string() +
+  ",\"tokens_per_s\":" + tps.to_string() +
+  ",\"bytes_per_token\":" + bpt.to_string() +
+  ",\"engine_scope\":\"" + scope + "\"}"
+}
+
 ///| Build an OpenAI-shaped completion response. Tokens are carried as
 ///| a JSON array string in `text`; `engine_scope` marks the limited coverage.
-pub fn completion_json(model : String, tokens : Array[Int], stream : Bool, scope : String) -> String {
+pub fn completion_json(model : String, tokens : Array[Int], stream : Bool, scope : String, ms : Int64, bpt : Int64) -> String {
   let mut arr = "["
   for i in 0..<tokens.length() {
     if i > 0 { arr = arr + "," }
@@ -215,7 +268,8 @@ pub fn completion_json(model : String, tokens : Array[Int], stream : Bool, scope
   ",\"finish_reason\":\"stop\"}]," +
   "\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":" + tokens.length().to_string() + "}," +
   "\"engine_scope\":\"" + scope + "\",\"stream\":" +
-  (if stream { "true" } else { "false" }) + "}"
+  (if stream { "true" } else { "false" }) +
+  ",\"metrics\":" + metrics_json(tokens.length(), ms, bpt, scope) + "}"
 }
 
 ///| Build one SSE `data:` frame for a token.

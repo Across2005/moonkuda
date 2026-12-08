@@ -223,6 +223,40 @@ HTTP 层已补齐 CORS 响应头与 OPTIONS 预检，并同时接受 `/v1/...` �
 
 目录里的 GIDX 索引通过索引内记录的 GGUF 路径与 catalog 条目关联（路径分隔符会归一化），因此 `hy-mt3.gidx` 与 `qwen4-exp.gidx` 会自动挂到对应模型上，`/v1/models` 的 `gidx_ready` 字段即为真。
 
+
+## 质量状态与度量
+
+服务的生成路径已接到**真实完整层**（`engine_scope=full-stack`）：真实权重、真实词表 LM head、增量 KV，不再是早期 16 词表代理头。响应携带 `metrics`：`ttft_ms`、`tpot_ms`、`tokens_per_s`、`bytes_per_token`。
+
+```bash
+# 单模型生成度量（引擎侧）
+./_build/native/debug/build/src/src.exe bench docs/evidence/moonkuda/weights/qwen08b-full.bin --tokens 8 --rounds 1
+# 全量分层验收：53 个模型 L1 元数据 + 可加载模型 L2/L3 + nvidia-smi 采样
+pwsh tools/bench_models.ps1
+```
+
+本机实测（RTX 5060 Laptop 8GB）：
+
+| 模型 | ms/token | tokens/s | 每 token 权重字节 | 有效带宽 |
+| --- | --- | --- | --- | --- |
+| Qwen3.8 0.8B | 4.89 s | 0.205 | 3.01 GB | 0.62 GB/s |
+| Qwen3.5 2B | 11.38 s | 0.088 | 7.53 GB | 0.66 GB/s |
+
+采样期 GPU 峰值显存 1066 MiB、平均 GPU 利用率 6%、显存带宽利用率 1%：引擎仍是 host 侧 FP32 编排，权重驻留 host 内存，GPU 只跑 elementwise/rope/rmsnorm 小核。有效带宽远低于设备峰值是当前架构的实测事实。
+
+**已知缺口**：回复可读性尚未达标——输出已是合法且非恒定重复的 token，但文本仍不可读（例如 "The capital of France is" 得到 "意的ABLuela6" 而非 " Paris"）。已按 llama.cpp / ggml 源码修复十处布局与语义缺陷（详见 `docs/evidence/quality-fixes-2026-12-08.log`），剩余差距需要逐层 oracle 比对。
+
+### 本轮修复的十处缺陷
+
+1. `moonku_emb_token` 与 `moonku_emb_dot` 的权重布局：GGUF 的 `[dim, vocab]` 是 dim 最快维，原实现按 vocab-major 读取，嵌入与 LM head 全部取错元素。
+2. `stack.mbt` / `ssm.mbt` 的 gemv：原为 `w[o + i*out_dim]`（转置），应为 GGML 的 `w[i + o*in_dim]`。
+3. `ssm.mbt` 的 conv1d 窗口顺序：ggml 的窗口是 [最旧..最新]，核索引与窗口索引一一对应。
+4. `ssm.mbt` 的 SSM 张量名：Qwen3.8 用融合式 `attn_qkv_gate`/`ssm_beta_alpha`，Qwen3.5 用拆分式，两种都要支持。
+5. `stack.mbt` 此前所有注意力层共用一个 KV 缓冲，现改为每层独立。
+6. `stack.mbt` 此前完全没有 RoPE，现按 `qwen35.rope` 元数据补齐（n_rot=64，base=1e7）。
+7. `stack.mbt` 的 Q+gate 解包：融合 Q 投影按 head 交错排布，原实现当成两段。
+8. `tokenizer.mbt` 词表按 UTF-8 正确解码，并实现 GPT-2 字节↔Unicode 双向映射（此前空格被整体丢弃、中文变乱码）。
+
 ## CLI 验收入口
 
 下表中的 `moonkuda` 指 `./_build/native/debug/build/src/src.exe` 或 `./moonrun.sh`。
@@ -239,6 +273,7 @@ HTTP 层已补齐 CORS 响应头与 OPTIONS 预检，并同时接受 `/v1/...` �
 | `serve --catalog <path> --host <addr> --port <n> --idle-unload <sec>` | 零预加载 HTTP 服务；按请求唤醒模型，空闲释放 |
 | `full <snapshot> <prompt> <tokenizer>` | MKW1 全量快照完整层前向 |
 | `wbscan --roots <a;b> --depth <n> --timeout <ms> --cache <file>` | 全盘模型检索：多盘符、限深、限时、结果落缓存 |
+| `bench <snapshot.bin\|gidx> --tokens <n> --rounds <r>` | 完整层生成度量：tokens/s、每 token 权重字节、有效带宽 |
 
 ## 自洽性契约
 

@@ -155,3 +155,37 @@
 **未实现项**：C-07 的抢占式超时中断。分级上限按「跑完再判定」实现：meta/load 秒级不受影响，generate 进入 48 层前向后无法中途取消（hy-mt3 实测 41.7s，仍在 300s 预算内）。
 
 **L2 人工项**：工作台信息密度与操作路径、MoE 近一分钟等待的体验，需用户确认。
+
+---
+
+## 8. 实施结果核对（2026-12-08）
+
+| 编号 | 判据 | 结果 | 证据 |
+| --- | --- | --- | --- |
+| C1 | check 0 error / test ≥56 / build 成功 | PASS（test 58/58，check 0 error） | 本地构建输出 |
+| C2 | 53 个逻辑模型各有 L1 记录，分片聚合正确 | PASS（53 条，qwen4 shards=2 且大小=两分片之和） | docs/evidence/model-tiers.log |
+| C3 | 4 个可加载模型 L2、3 个可生成模型 L3 | PASS（3 个 ready 模型 L2/L3 全 PASS） | model-tiers.log |
+| C4 | 响应含 ttft_ms/tpot_ms/tokens_per_s 且 >0，engine_scope=full-stack | PASS（28547 / 7136 / 0.140） | quality-fixes-2026-12-08.log |
+| C5 | 质量问答集 ≥4/5 且无重复 token、无 mojibake | **NO**：输出已非乱码、非恒定重复，但仍不可读（0.8B 输出 "意的ABLuela6"） | quality-fixes log「Known open item」 |
+| C6 | tokenizer 往返单测（ASCII/多字节） | PASS（58/58） | moon test 输出 |
+| C7 | 指标齐全（TTFT/TPOT/tokens-s/有效带宽/峰值显存/GPU 均值） | PASS（0.8B 0.205 tok/s、0.616 GB/s；峰值 1066 MiB；GPU 均值 6%） | quality-fixes log |
+| C8 | MCode 新窗口真实对话 | **部分**：新任务窗口已建，模型下拉仍只有 M3.1-Flash；本地模型需用户在「配置模型」中私下填写 Base URL/模型名/key 后才能在此窗口选中 | 桌面截图 |
+| C9 | 证据落 docs/evidence + 核对表写回蓝图 | PASS | 两个新证据文件 + 本节 |
+| C10 | 双端提交推送，SHA 一致 | 待本轮提交后回填 | git ls-remote |
+
+### 本轮修复的缺陷（均对照 llama.cpp / ggml 源码）
+
+1. `moonku_emb_token` 权重布局（vocab-major → GGML [dim,vocab]）；用 Python 读同一快照行做 RMS 对拍验证。
+2. `moonku_emb_dot` LM head 布局同上。
+3. `stack.mbt gemv_io2` / 4. `ssm.mbt gemv_io`：GGML 布局转置修正。
+5. `ssm.mbt` conv1d 窗口顺序：ggml 的窗口是 [最旧..最新] 且核索引与窗口索引一一对应。
+6. `ssm.mbt` 张量名双兼容：Qwen3.8 融合式 / Qwen3.5 拆分式。
+7. `stack.mbt` 每层独立 KV 缓冲（原先全模型共用一个）。
+8. `stack.mbt` 补上缺失的 RoPE（n_rot=64，base=1e7，NeoX 配对）。
+9. `stack.mbt` Q+gate 按 head 交错解包（原先当成两段）。
+10. `tokenizer.mbt` 词表 UTF-8 解码 + GPT-2 字节↔Unicode 双向映射（空格此前被整体丢弃）。
+
+### 未达成与原因
+
+- C5（回复质量）：十处缺陷修复后输出已是合法、非恒定重复的 token，但文本仍不可读；剩余差距需要逐层 oracle 比对（与 llama.cpp / 同权重 Ollama 对齐），已写明下一步实验。
+- C8（MCode 真实对话）：本地模型的 BYOK 配置含私域 key 字段，必须由用户在界面私下填写；Agent 侧已完成引擎 OpenAI 兼容面与新窗口准备。

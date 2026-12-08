@@ -7,6 +7,7 @@ pub struct StackState {
   ssm_states : Array[SsmState]
   kv_cache : Array[Array[Float]]   // per full-attn layer: [2, n_kv, seq, head_dim]
   kv_len : Int
+  norms : Array[Float]             // per-layer hidden RMS (diagnostics)
 }
 
 pub fn StackState::new(snap : LazySnapshot) -> StackState {
@@ -25,17 +26,55 @@ pub fn StackState::new(snap : LazySnapshot) -> StackState {
       states.push(SsmState::new(layer, conv_dim, snap.ssm_dt_rank, snap.ssm_state))
     }
   }
-  { ssm_states: states, kv_cache: [], kv_len: 0 }
+  let kv_cache : Array[Array[Float]] = []
+  for _ in 0..<snap.layers { kv_cache.push([]) }
+  { ssm_states: states, kv_cache, kv_len: 0, norms: [] }
 }
 
 fn sigmoidf(x : Float) -> Float { Float::from_int(1) / (Float::from_int(1) + @math.expf(-x)) }
 
+///| Matrix-vector product in GGML layout: a 2D weight is [in, out] with
+///| `in` fastest-varying, so element(i, o) = w[i + o*in_dim].
 fn gemv_io2(w : FixedArray[Float], x : Array[Float], y : Array[Float],
             in_dim : Int, out_dim : Int) -> Unit {
   for o in 0..<out_dim {
     let mut acc : Float = 0.0
-    for i in 0..<in_dim { acc = acc + x[i] * w[o + i * out_dim] }
+    let base = o * in_dim
+    for i in 0..<in_dim { acc = acc + x[i] * w[base + i] }
     y[o] = acc
+  }
+}
+
+///| Rotary dimension count for the qwen35 family.
+///| Source: GGUF metadata qwen35.rope.dimension_count (both local qwen35
+///| models share 64; head_dim is 256, so only the first 64 dims rotate).
+fn rope_n_rot() -> Int { 64 }
+
+///| Rotary base for the qwen35 family.
+///| Source: GGUF metadata qwen35.rope.freq_base = 10000000.0.
+fn rope_freq_base() -> Float { 10000000.0 }
+
+///| Partial NeoX rotary embedding over the first `n_rot` dims of each head.
+///| Pair p is (p, p + n_rot/2) and rotates by theta_p = pos * base^(-2p/n_rot),
+///| matching ggml's GGML_ROPE_TYPE_MROPE path for text-only positions.
+fn apply_rope(v : Array[Float], pos : Int, head_dim : Int, n_heads : Int) -> Unit {
+  let n_rot = rope_n_rot()
+  if n_rot <= 0 || n_rot > head_dim { return }
+  let half = n_rot / 2
+  let theta_scale = @math.powf(rope_freq_base(), -2.0 / Float::from_int(n_rot))
+  for h in 0..<n_heads {
+    let mut theta = Float::from_int(pos)
+    for p in 0..<half {
+      let c = @math.cosf(theta)
+      let s = @math.sinf(theta)
+      let i0 = h * head_dim + p
+      let i1 = i0 + half
+      let x0 = v[i0]
+      let x1 = v[i1]
+      v[i0] = x0 * c - x1 * s
+      v[i1] = x0 * s + x1 * c
+      theta = theta * theta_scale
+    }
   }
 }
 
@@ -73,8 +112,12 @@ fn attention_step(
   let wq = match lazy_tensor(snap, pre + "attn_q.weight") { Some(w) => w; None => return hidden }
   let qfull = Array::make(2 * qdim, (0.0 : Float))
   gemv_io2(wq, x, qfull, dim, 2 * qdim)
+  // The fused Q projection is interleaved per head: [q_h0, gate_h0, q_h1,
+  // gate_h1, ...] with a stride of 2*head_dim, not [all q | all gate].
   let q = Array::make(qdim, (0.0 : Float))
-  for i in 0..<qdim { q[i] = qfull[i] }
+  for h in 0..<nh {
+    for d in 0..<hd { q[h * hd + d] = qfull[h * 2 * hd + d] }
+  }
 
   let wk = match lazy_tensor(snap, pre + "attn_k.weight") { Some(w) => w; None => return hidden }
   let wv = match lazy_tensor(snap, pre + "attn_v.weight") { Some(w) => w; None => return hidden }
@@ -100,6 +143,10 @@ fn attention_step(
     rmsnorm2(seg, knw, ns, snap.eps)
     for d in 0..<hd { k[h * hd + d] = ns[d] }
   }
+
+  // Rotary embedding on Q and K (after per-head norm, before attention).
+  apply_rope(q, pos, hd, nh)
+  apply_rope(k, pos, hd, nkv)
 
   // store K,V at pos into kv buffer
   let kbase = 0
@@ -131,8 +178,12 @@ fn attention_step(
     }
   }
 
-  // output gate (sigmoid of q gate half) then wo projection
-  for i in 0..<qdim { attn[i] = attn[i] * sigmoidf(qfull[qdim + i]) }
+  // output gate (sigmoid of the per-head gate half) then wo projection
+  for h in 0..<nh {
+    for d in 0..<hd {
+      attn[h * hd + d] = attn[h * hd + d] * sigmoidf(qfull[h * 2 * hd + hd + d])
+    }
+  }
   let wo = match lazy_tensor(snap, pre + "attn_output.weight") { Some(w) => w; None => return hidden }
   let proj = Array::make(dim, (0.0 : Float))
   gemv_io2(wo, attn, proj, qdim, dim)
@@ -171,17 +222,23 @@ pub fn forward_token(snap : LazySnapshot, state : StackState,
                      hidden : Array[Float], pos : Int, seq_cap : Int) -> Array[Float] {
   let mut h = hidden
   for layer in 0..<snap.layers {
+    let mut ss : Float = 0.0
+    for vv in h { ss = ss + vv * vv }
+    state.norms.push(@math.powf(ss / Float::from_int(h.length()), (0.5 : Float)))
     if is_ssm_layer(snap, layer) {
       h = ssm_step(snap, layer, h, state.ssm_states[layer], pos)
     } else {
-      // allocate KV buffer lazily on first attention layer
-      if state.kv_cache.length() == 0 {
+      // every attention layer owns its own KV buffer
+      if state.kv_cache[layer].length() == 0 {
         let kvdim = snap.n_kv * snap.head_dim
-        state.kv_cache.push(Array::make(2 * seq_cap * kvdim, (0.0 : Float)))
+        state.kv_cache[layer] = Array::make(2 * seq_cap * kvdim, (0.0 : Float))
       }
-      h = attention_step(snap, layer, h, pos, state.kv_cache[0], seq_cap)
+      h = attention_step(snap, layer, h, pos, state.kv_cache[layer], seq_cap)
     }
   }
+  let mut ss2 : Float = 0.0
+  for vv in h { ss2 = ss2 + vv * vv }
+  state.norms.push(@math.powf(ss2 / Float::from_int(h.length()), (0.5 : Float)))
   // final output norm
   let on = match lazy_tensor(snap, "output_norm.weight") { Some(w) => w; None => return h }
   let out = Array::make(snap.dim, (0.0 : Float))

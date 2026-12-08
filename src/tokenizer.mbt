@@ -28,10 +28,13 @@ fn rd_u64(b : FixedArray[Byte], p : Int) -> Int {
   v
 }
 
+///| Decode a byte range as UTF-8 text. The vocab and merge strings are
+///| UTF-8 encoded; treating every byte as its own code point would corrupt
+///| multi-byte characters such as the space marker.
 fn bytes_to_str(b : FixedArray[Byte], p : Int, n : Int) -> String {
-  let mut s = ""
-  for i in 0..<n { s = s + Char::from_int(b[p + i].to_int()).to_string() }
-  s
+  let bytes : Array[Int] = []
+  for i in 0..<n { bytes.push(b[p + i].to_int() & 0xFF) }
+  tk_utf8_string(bytes)
 }
 
 ///| Load an MKT1 file. Returns ok=false tokenizer on any format error.
@@ -89,18 +92,12 @@ fn merge_key(a : String, b : String) -> String { a + " " + b }
 pub fn encode(tk : Tokenizer, text : String) -> Array[Int] {
   let out : Array[Int] = []
   if !tk.ok { return out }
-  // start from byte-level tokens (ASCII fast path; UTF-8 bytes map to tokens)
+  // start from byte-level tokens: the vocab stores raw UTF-8 bytes, so the
+  // text must be encoded to UTF-8 bytes first (one vocab entry per byte).
   let mut pieces : Array[String] = []
-  for i in 0..<text.length() {
-    let code = text[i].to_int()
-    let ch = Char::from_int(code).to_string()
-    if tk.token_ids.contains(ch) {
-      pieces.push(ch)
-    } else {
-      // emit raw byte as a token string if present
-      let b = Char::from_int(code & 0xFF).to_string()
-      if tk.token_ids.contains(b) { pieces.push(b) }
-    }
+  for b in tk_utf8_bytes(text) {
+    let ch = Char::from_int(tk_byte_to_unicode(b)).to_string()
+    if tk.token_ids.contains(ch) { pieces.push(ch) }
   }
   // greedily merge adjacent pairs using the lowest merge rank
   while pieces.length() > 1 {
@@ -137,11 +134,130 @@ pub fn encode(tk : Tokenizer, text : String) -> Array[Int] {
   out
 }
 
-///| Decode token ids back to text.
-pub fn decode(tk : Tokenizer, ids : Array[Int]) -> String {
-  let mut out = ""
-  for id in ids {
-    if id >= 0 && id < tk.tokens.length() { out = out + tk.tokens[id] }
+///| GPT-2 byte-to-unicode mapping used by GGUF vocabularies: printable
+///| ASCII maps to itself, every other byte maps to U+0100 + index.
+fn tk_byte_to_unicode(b : Int) -> Int {
+  if b >= 33 && b <= 126 { return b }
+  if b >= 161 && b <= 172 { return b }
+  if b >= 174 && b <= 255 { return b }
+  if b <= 32 { return 256 + b }
+  256 + 33 + (b - 127)
+}
+
+///| Inverse of tk_byte_to_unicode. Returns -1 for unknown code points.
+fn tk_unicode_to_byte(u : Int) -> Int {
+  if u >= 33 && u <= 126 { return u }
+  if u >= 161 && u <= 172 { return u }
+  if u >= 174 && u <= 255 { return u }
+  if u >= 256 && u <= 288 { return u - 256 }
+  if u >= 289 && u <= 417 { return 127 + (u - 289) }
+  -1
+}
+
+///| UTF-8 encode a MoonBit string into bytes.
+///| Handles surrogate pairs so astral characters survive the round trip.
+fn tk_utf8_bytes(s : String) -> Array[Int] {
+  let out : Array[Int] = []
+  let mut i = 0
+  while i < s.length() {
+    let cp = s[i].to_int()
+    if cp >= 0xD800 && cp <= 0xDBFF && i + 1 < s.length() {
+      let lo = s[i + 1].to_int()
+      if lo >= 0xDC00 && lo <= 0xDFFF {
+        let full = 0x10000 + ((cp - 0xD800) * 0x400) + (lo - 0xDC00)
+        out.push(0xF0 | (full >> 18))
+        out.push(0x80 | ((full >> 12) & 0x3F))
+        out.push(0x80 | ((full >> 6) & 0x3F))
+        out.push(0x80 | (full & 0x3F))
+        i = i + 2
+        continue
+      }
+    }
+    if cp < 0x80 {
+      out.push(cp)
+    } else if cp < 0x800 {
+      out.push(0xC0 | (cp >> 6))
+      out.push(0x80 | (cp & 0x3F))
+    } else if cp < 0x10000 {
+      out.push(0xE0 | (cp >> 12))
+      out.push(0x80 | ((cp >> 6) & 0x3F))
+      out.push(0x80 | (cp & 0x3F))
+    } else {
+      out.push(0xF0 | (cp >> 18))
+      out.push(0x80 | ((cp >> 12) & 0x3F))
+      out.push(0x80 | ((cp >> 6) & 0x3F))
+      out.push(0x80 | (cp & 0x3F))
+    }
+    i = i + 1
   }
   out
+}
+
+///| UTF-8 decode bytes into a MoonBit string.
+///| Malformed sequences become U+FFFD instead of corrupting the text.
+fn tk_utf8_string(bytes : Array[Int]) -> String {
+  let mut out = ""
+  let mut i = 0
+  while i < bytes.length() {
+    let b0 = bytes[i]
+    if b0 < 0x80 {
+      out = out + Char::from_int(b0).to_string()
+      i = i + 1
+    } else if b0 >= 0xC0 && b0 < 0xE0 && i + 1 < bytes.length() {
+      let cp = ((b0 & 0x1F) << 6) | (bytes[i + 1] & 0x3F)
+      out = out + Char::from_int(cp).to_string()
+      i = i + 2
+    } else if b0 >= 0xE0 && b0 < 0xF0 && i + 2 < bytes.length() {
+      let cp = ((b0 & 0x0F) << 12) | ((bytes[i + 1] & 0x3F) << 6) | (bytes[i + 2] & 0x3F)
+      out = out + Char::from_int(cp).to_string()
+      i = i + 3
+    } else if b0 >= 0xF0 && i + 3 < bytes.length() {
+      let cp = ((b0 & 0x07) << 18) | ((bytes[i + 1] & 0x3F) << 12) |
+        ((bytes[i + 2] & 0x3F) << 6) | (bytes[i + 3] & 0x3F)
+      out = out + Char::from_int(cp).to_string()
+      i = i + 4
+    } else {
+      out = out + "\u{FFFD}"
+      i = i + 1
+    }
+  }
+  out
+}
+
+///| Decode token ids back to text.
+///| Every vocab entry holds raw UTF-8 bytes (one byte per code unit), so the
+///| bytes are concatenated first and decoded as UTF-8 afterwards. Concatenating
+///| the code units directly would mojibake every multi-byte character.
+pub fn decode(tk : Tokenizer, ids : Array[Int]) -> String {
+  let bytes : Array[Int] = []
+  for id in ids {
+    if id >= 0 && id < tk.tokens.length() {
+      let tok = tk.tokens[id]
+      for i in 0..<tok.length() {
+        let b = tk_unicode_to_byte(tok[i].to_int())
+        if b >= 0 { bytes.push(b) }
+      }
+    }
+  }
+  tk_utf8_string(bytes)
+}
+
+test "tokenizer byte round trip keeps ASCII intact" {
+  let tk = load_tokenizer("E:/model/_snapshots/.moonkuda/qwen3-8-0-8b-distill-qwen3-8-0-8b-distill-q8-0-gguf.mkt1", 400000000)
+  assert_eq(tk.ok, true)
+  let text = "The capital of France is Paris."
+  let ids = encode(tk, text)
+  assert_true(ids.length() > 0)
+  assert_eq(decode(tk, ids), text)
+}
+
+test "tokenizer byte round trip keeps multibyte text intact" {
+  let tk = load_tokenizer("E:/model/_snapshots/.moonkuda/qwen3-8-0-8b-distill-qwen3-8-0-8b-distill-q8-0-gguf.mkt1", 400000000)
+  assert_eq(tk.ok, true)
+  let text = "\u{4f60}\u{597d}\u{4e16}\u{754c}"
+  let ids = encode(tk, text)
+  assert_true(ids.length() > 0)
+  let back = decode(tk, ids)
+  assert_eq(back, text)
+  assert_false(back.contains("\u{c3}"))
 }

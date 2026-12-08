@@ -24,11 +24,14 @@ fn softplus(x : Float) -> Float {
   if x > 20.0 { x } else { @math.ln_1pf(@math.expf(x)) }
 }
 
+///| Matrix-vector product in GGML layout: a 2D weight is [in, out] with
+///| `in` fastest-varying, so element(i, o) = w[i + o*in_dim].
 fn gemv_io(w : FixedArray[Float], x : Array[Float], y : Array[Float],
            in_dim : Int, out_dim : Int) -> Unit {
   for o in 0..<out_dim {
     let mut acc : Float = 0.0
-    for i in 0..<in_dim { acc = acc + x[i] * w[o + i * out_dim] }
+    let base = o * in_dim
+    for i in 0..<in_dim { acc = acc + x[i] * w[base + i] }
     y[o] = acc
   }
 }
@@ -72,17 +75,28 @@ pub fn ssm_step(
   let x = ssm_zeros(dim)
   rmsnorm(hidden, norm_w, x, snap.eps)
 
-  let wqkv = match lazy_tensor(snap, pre + "attn_qkv_gate.weight") {
-    Some(w) => w
-    None => return hidden
-  }
+  // qkv projection and z gate: qwen35 GGUF stores them either fused
+  // (attn_qkv_gate.weight = [dim, conv_dim + n_z], as in Qwen3.8) or split
+  // (attn_qkv.weight + attn_gate.weight, as in Qwen3.5). Support both.
   let qkv = ssm_zeros(conv_dim)
-  gemv_io(wqkv, x, qkv, dim, conv_dim)
   let z = ssm_zeros(inner)
-  for o in 0..<inner {
-    let mut acc : Float = 0.0
-    for i in 0..<dim { acc = acc + x[i] * wqkv[(conv_dim + o) + i * (conv_dim + inner)] }
-    z[o] = acc
+  let split_qkv = lazy_tensor(snap, pre + "attn_qkv.weight")
+  if split_qkv is Some(_) {
+    let wq = match split_qkv { Some(w) => w; None => return hidden }
+    gemv_io(wq, x, qkv, dim, conv_dim)
+    match lazy_tensor(snap, pre + "attn_gate.weight") {
+      Some(wg) => gemv_io(wg, x, z, dim, inner)
+      None => return hidden
+    }
+  } else {
+    let wz = match lazy_tensor(snap, pre + "attn_qkv_gate.weight") {
+      Some(w) => w
+      None => return hidden
+    }
+    let all = ssm_zeros(conv_dim + inner)
+    gemv_io(wz, x, all, dim, conv_dim + inner)
+    for i in 0..<conv_dim { qkv[i] = all[i] }
+    for i in 0..<inner { z[i] = all[conv_dim + i] }
   }
 
   for c in 0..<conv_dim { st.conv[st.conv_pos[0] * conv_dim + c] = qkv[c] }
@@ -94,8 +108,12 @@ pub fn ssm_step(
   for c in 0..<conv_dim {
     let mut acc : Float = 0.0
     for t in 0..<4 {
-      let idx = (st.conv_pos[0] + 1 + t) % 4
-      acc = acc + st.conv[idx * conv_dim + c] * conv_w[t * conv_dim + c]
+      // ggml slides the window as [oldest ... newest] and pairs the kernel
+      // index with the same index, so weight t multiplies the sample that is
+      // (3 - t) steps old. The kernel dim is ne0 of the GGUF tensor, so
+      // element(k, c) = conv_w[k + c*kernel].
+      let idx = (st.conv_pos[0] + t) % 4
+      acc = acc + st.conv[idx * conv_dim + c] * conv_w[t + c * 4]
     }
     conv_out[c] = acc
   }
@@ -132,12 +150,28 @@ pub fn ssm_step(
     }
   }
 
-  let ba = match lazy_tensor(snap, pre + "ssm_beta_alpha.weight") {
-    Some(w) => w
-    None => return hidden
+  // beta and alpha: fused (ssm_beta_alpha.weight = [dim, 2*hv]) in Qwen3.8,
+  // split (ssm_beta.weight / ssm_alpha.weight) in Qwen3.5.
+  let beta_vec = ssm_zeros(hv)
+  let alpha_vec = ssm_zeros(hv)
+  let fused_ba = lazy_tensor(snap, pre + "ssm_beta_alpha.weight")
+  if fused_ba is Some(_) {
+    let w = match fused_ba { Some(v) => v; None => return hidden }
+    let all = ssm_zeros(2 * hv)
+    gemv_io(w, x, all, dim, 2 * hv)
+    for i in 0..<hv { beta_vec[i] = all[i]; alpha_vec[i] = all[hv + i] }
+  } else {
+    let wb = match lazy_tensor(snap, pre + "ssm_beta.weight") {
+      Some(v) => v
+      None => return hidden
+    }
+    let wa = match lazy_tensor(snap, pre + "ssm_alpha.weight") {
+      Some(v) => v
+      None => return hidden
+    }
+    gemv_io(wb, x, beta_vec, dim, hv)
+    gemv_io(wa, x, alpha_vec, dim, hv)
   }
-  let ba_vec = ssm_zeros(2 * hv)
-  gemv_io(ba, x, ba_vec, dim, 2 * hv)
   let dt = match lazy_tensor(snap, pre + "ssm_dt.bias") {
     Some(w) => w
     None => return hidden
@@ -149,8 +183,8 @@ pub fn ssm_step(
   let gate = ssm_zeros(hv)
   let beta = ssm_zeros(hv)
   for h in 0..<hv {
-    beta[h] = sigmoid(ba_vec[h])
-    gate[h] = softplus(ba_vec[hv + h] + dt[h]) * a_log[h]
+    beta[h] = sigmoid(beta_vec[h])
+    gate[h] = softplus(alpha_vec[h] + dt[h]) * a_log[h]
   }
 
   let scale = Float::from_int(1) / @math.powf(Float::from_int(ss_dim), (0.5 : Float))

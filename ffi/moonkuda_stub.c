@@ -665,8 +665,11 @@ int moonku_emb_token(const uint8_t *path, int path_len, int64_t data_off,
     FILE *f = fopen(p, "rb");
     free(p);
     if (!f) return -2;
+    // GGML layout for [dim, vocab]: element(d, v) = w[d + v*dim]. The token
+    // row is contiguous, so the row start is token*dim (not i*vocab+token).
+    const int64_t row_off = (int64_t)token * (int64_t)dim;
     for (int i = 0; i < dim; i++) {
-        int64_t idx = (int64_t)i * vocab + token;
+        int64_t idx = row_off + i;
         if (_fseeki64(f, data_off + idx * 4, SEEK_SET) != 0) { fclose(f); return -3; }
         float v = 0.0f;
         if (fread(&v, sizeof(float), 1, f) != 1) { fclose(f); return -4; }
@@ -690,7 +693,8 @@ int moonku_emb_dot(const uint8_t *path, int path_len, int64_t data_off,
     float *buf = (float *)malloc((size_t)dim * sizeof(float));
     if (!buf) { fclose(f); return -1; }
     for (int v = v_start; v < v_end; v++) {
-        if (_fseeki64(f, data_off + (int64_t)v * 4, SEEK_SET) != 0) { free(buf); fclose(f); return -3; }
+        // GGML layout: vocab row v starts at element v*dim, contiguous.
+        if (_fseeki64(f, data_off + (int64_t)v * (int64_t)dim * 4, SEEK_SET) != 0) { free(buf); fclose(f); return -3; }
         if (fread(buf, sizeof(float), (size_t)dim, f) != (size_t)dim) { free(buf); fclose(f); return -4; }
         double acc = 0.0;
         for (int i = 0; i < dim; i++) acc += (double)hidden[i] * buf[i];

@@ -1,8 +1,12 @@
 ///| Full-model forward harness: complete layer stack with real GGUF weights.
 ///| Embedding is accessed via strided C atoms so no >1GB MoonBit array exists.
 
+///| Load a full-forward snapshot: MKW1 snapshot first, GIDX index as fallback.
 pub fn load_full_snapshot(path : String) -> LazySnapshot? {
-  load_lazy(path)
+  match load_lazy(path) {
+    Some(s) => Some(s)
+    None => load_gguf_direct(path)
+  }
 }
 
 pub fn full_argmax(v : Array[Float]) -> Int {
@@ -189,11 +193,35 @@ pub fn run_full_text(snap_path : String, tk_path : String, text : String) -> Boo
   let mut hidden : Array[Float] = []
   for pos in 0..<prompt.length() {
     let e = match emb_token(snap, prompt[pos]) { Some(v) => v; None => return false }
+    if pos == 0 {
+      let mut ss : Float = 0.0
+      for x in e { ss = ss + x * x }
+      println("EMB RMS: \{@math.powf(ss / Float::from_int(e.length()), (0.5 : Float))}")
+    }
     hidden = forward_token(snap, state, e, pos, seq_cap)
   }
+  println("LAYER RMS: \{state.norms}")
   let toks : Array[Int] = []
   for _step in 0..<4 {
     let logits = full_lm_head(snap, hidden)
+    if _step == 0 {
+      // top-5 diagnostic: a sharp distribution means the forward is sound
+      let top = Array::make(5, 0)
+      let tv = Array::make(5, (-1000000000.0 : Float))
+      for v in 0..<logits.length() {
+        if logits[v] > tv[0] {
+          var i = 0
+          while i < 4 {
+            tv[i] = tv[i + 1]
+            top[i] = top[i + 1]
+            i = i + 1
+          }
+          tv[4] = logits[v]
+          top[4] = v
+        }
+      }
+      println("TOP5: ids=\{top} vals=\{tv}")
+    }
     let tok = full_argmax(logits)
     toks.push(tok)
     let e = match emb_token(snap, tok) { Some(v) => v; None => return false }
@@ -426,4 +454,69 @@ pub fn inspect_gidx(gidx_path : String) -> Bool {
           "vocab=\{s.vocab} tensors=\{s.tensors.length()} version=\{s.version} " +
           "moe_ext=\{s.moe_ext}")
   true
+}
+
+///| Generate token ids with the full layer stack (real weights, real vocab).
+///| The prompt is fed once; each new token continues from the same state,
+///| so decoding is incremental. Greedy sampling (argmax).
+pub fn full_generate_ids(snap_path : String, prompt : Array[Int], n : Int) -> Array[Int] {
+  let out : Array[Int] = []
+  let snap_opt = load_full_snapshot(snap_path)
+  guard snap_opt is Some(snap) else { return out }
+  let state = StackState::new(snap)
+  let seq_cap = prompt.length() + n + 8
+  let mut hidden : Array[Float] = []
+  for pos in 0..<prompt.length() {
+    let e = match emb_token(snap, prompt[pos]) { Some(v) => v; None => return out }
+    hidden = forward_token(snap, state, e, pos, seq_cap)
+  }
+  for step in 0..<n {
+    let logits = full_lm_head(snap, hidden)
+    if logits.length() == 0 { break }
+    let tok = full_argmax(logits)
+    out.push(tok)
+    let e = match emb_token(snap, tok) { Some(v) => v; None => break }
+    hidden = forward_token(snap, state, e, prompt.length() + step, seq_cap)
+  }
+  out
+}
+
+///| Measure one full-stack generation: total time, per-token time, tokens/s
+///| and the weight bytes each token touches (the whole snapshot is read
+///| once per token in the host-side FP32 path).
+pub fn full_bench(snap_path : String, prompt : Array[Int], n : Int) -> String {
+  let t0 = @ffi.moonku_time_ms()
+  let toks = full_generate_ids(snap_path, prompt, n)
+  let ms = @ffi.moonku_time_ms() - t0
+  let count = toks.length()
+  let snap_opt = load_full_snapshot(snap_path)
+  let bytes = match snap_opt {
+    Some(s) => @ffi.moonku_file_size(lw_path_bytes(s.path), s.path.length())
+    None => 0L
+  }
+  let per_token = if count > 0 { ms / count.to_int64() } else { 0L }
+  let tps = if ms > 0 { Float::from_int(count) * 1000.0 / Float::from_int(ms.to_int()) } else { 0.0 }
+  let bpt = if count > 0 { bytes } else { 0L }
+  // Int64 bytes can exceed Int32 range: split into GB and remainder first.
+  let gb = (bpt / 1000000000L).to_int()
+  let rem = (bpt % 1000000000L).to_int()
+  let bytes_f = Float::from_int(gb) + Float::from_int(rem) / 1000000000.0
+  let bw = if ms > 0 { bytes_f * tps } else { 0.0 }
+  "{\"tokens\":" + count.to_string() +
+  ",\"ms\":" + ms.to_string() +
+  ",\"ms_per_token\":" + per_token.to_string() +
+  ",\"tokens_per_s\":" + tps.to_string() +
+  ",\"bytes_per_token\":" + bpt.to_string() +
+  ",\"bandwidth_gbps\":" + bw.to_string() +
+  ",\"first_token_ids\":[" + wb_first_ids_str(toks) + "]}"
+}
+
+fn wb_first_ids_str(toks : Array[Int]) -> String {
+  let mut out = ""
+  let n = if toks.length() < 5 { toks.length() } else { 5 }
+  for i in 0..<n {
+    if i > 0 { out = out + "," }
+    out = out + toks[i].to_string()
+  }
+  out
 }

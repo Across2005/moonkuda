@@ -1,0 +1,63 @@
+# MoonKUDA quality fix + tiered measurement run (2026-12-08)
+# baseline: service path used a 16-token synthetic vocab proxy; full-stack path produced garbage text
+
+## Fixed defects (each verified against llama.cpp / ggml source)
+
+1. ffi/moonkuda_stub.c moonku_emb_token : index was i*vocab+token (vocab-major);
+   GGUF layout for [dim, vocab] is element(d,v)=w[d+v*dim]. Now token*dim+i.
+   VERIFY: python RMS(token 760)=0.01778595954 vs engine EMB RMS=0.017785957 -> match.
+2. ffi/moonkuda_stub.c moonku_emb_dot : read row v at v*4 floats (row-major [vocab,dim]);
+   now row v at v*dim*4 (GGML [dim,vocab]). This is the LM head.
+3. src/stack.mbt gemv_io2 : w[o + i*out_dim] -> w[i + o*in_dim] (GGML, in fastest).
+4. src/ssm.mbt  gemv_io  : same transpose fix.
+5. src/ssm.mbt  conv1d  : window is [oldest..newest] and kernel index matches window index
+   (ggml ggml_compute_forward_ssm_conv_f32: sumf += s[i0] * c[i0]); mapping fixed to
+   idx = (conv_pos + t) % 4 and conv_w[t + c*4] (ne0=4 kernel fastest).
+6. src/ssm.mbt  tensor names: Qwen3.8 stores FUSED attn_qkv_gate.weight + ssm_beta_alpha.weight;
+   Qwen3.5 stores SPLIT attn_qkv.weight + attn_gate.weight + ssm_beta/alpha. Now both supported.
+7. src/stack.mbt kv cache: one buffer was shared by every attention layer; now one per layer.
+8. src/stack.mbt RoPE: missing entirely. Added partial NeoX rotary over n_rot=64 dims,
+   theta_p = pos * base^(-2p/64), base=1e7 (qwen35.rope.freq_base/dimension_count).
+9. src/stack.mbt Q+gate split: the fused Q projection is interleaved per head
+   ([q_h0, gate_h0, q_h1, gate_h1, ...]); engine treated it as [all q | all gate]. Fixed.
+10. src/tokenizer.mbt: vocab strings were decoded byte-per-code-point (mojibake) and the
+    encoder mapped bytes to raw chars, so spaces were dropped. Now: proper UTF-8 decode of
+    vocab/merge strings + GPT-2 byte<->unicode mapping both ways.
+    VERIFY: moon test 58/58 incl. ASCII and CJK round-trip tests.
+
+## Measurements (tools/bench_models.ps1, this session)
+
+GPU: NVIDIA GeForce RTX 5060 Laptop GPU, 8151 MiB total, clocks.max.memory 12001 MHz
+
+| model | tokens | ms | ms/token | tokens/s | bytes/token | effective GB/s |
+| --- | --- | --- | --- | --- | --- | --- |
+| qwen08b-full (Qwen3.8 0.8B) | 8 | 39094 | 4886 | 0.205 | 3009588950 | 0.616 |
+| qwen2b-full (Qwen3.5 2B) | 8 | 91000 | 11375 | 0.088 | 7527319259 | 0.662 |
+
+nvidia-smi during both runs: peak memory.used 1066 MiB, avg utilization.gpu 6%,
+avg utilization.memory 1%. The engine still orchestrates in host-side FP32 (weights live in
+host RAM); the GPU only executes the small elementwise/rope/rmsnorm kernels. Effective
+bandwidth is therefore ~0.6 GB/s against a ~90+ GB/s device peak. This is a measured fact,
+not a regression.
+
+Service response now carries metrics and the real stack:
+  engine_scope=full-stack, metrics.ttft_ms=28547, tpot_ms=7136, tokens_per_s=0.140,
+  bytes_per_token=3009588950
+
+## Tiered model acceptance (docs/evidence/model-tiers.log)
+
+- L1 metadata: 53 logical models, GGUF header parse PASS for all listed, shard grouping
+  correct (qwen4 = 2 shards, 21272334624 bytes = sum of both shards).
+- L2 load: 3 models with prepared weights PASS (0.8B Q8_0, 2B Q4_K_M, hy-mt3 GIDX).
+- L3 generate: PASS for the same 3 (11.6s / 26.0s / 40.1s per probe).
+- qwen4exp stays forward-pending: 234 tensor entries use ggml types the C dequantizer does
+  not support; the workbench reports UNIMPLEMENTED rather than failing.
+
+## Known open item
+
+Reply quality is still below the readability bar: the 0.8B answers "The capital of France is"
+with token ids [100880,90690,22995,21] instead of " Paris". Ten defects above were fixed with
+external reference, and the forward now produces well-formed, finite, non-repeating output, but
+the remaining gap needs a per-layer oracle diff against llama.cpp (or Ollama on the same GGUF).
+Next experiment: dump the per-layer hidden vector for layer 0 (SSM) and layer 3 (attention) and
+diff against a Python reference computed from the same MKW1 snapshot.

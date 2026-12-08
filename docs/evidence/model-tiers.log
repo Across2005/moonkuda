@@ -1,0 +1,134 @@
+# MoonKUDA tiered model acceptance
+date: 2026-12-08 11:16:26
+base: http://127.0.0.1:8642
+
+=== L1 metadata (all models on disk) ===
+models=53
+
+group                              shards        size arch           quant       state
+-----                              ------        ---- ----           -----       -----
+qwen4-35b-a3b-iq1s                      2 21272334624 qwen4exp       F32         forward-pending
+gemma-4-26B-A4B-it-QAT-Q4_0             1 14439363264 gemma4         F32         forward-pending
+ggml-vocab-mpt                          4     7085585 mpt            F32         meta-only
+ggml-vocab-nomic-bert-moe               3    20465631 nomic-bert-moe F16         meta-only
+ggml-vocab-phi-3                        3     2178057 phi3           F16         meta-only
+ggml-vocab-qwen2                        3    17786043 qwen2          F16         meta-only
+ggml-vocab-qwen35                       3    17786046 qwen2          F16         meta-only
+ggml-vocab-refact                       4     6882796 refact         F16         meta-only
+ggml-vocab-starcoder                    4     6877319 starcoder2     F16         meta-only
+Bonsai-27B-Q1_0                         1  3803452576 qwen35         F32         meta-only
+mmproj-Bonsai-27B-BF16                  1   931145888 clip           UNKNOWN(32) meta-only
+DeepSeek-R1-0528-Qwen3-8B-Q4_K_M        1  5027782720 qwen3          F32         meta-only
+mmproj-gemma-4-12B-it-QAT-BF16          1   175115328 clip           UNKNOWN(32) meta-only
+ggml-vocab-llama                        1      723676 llama          F32         meta-only
+mmproj-gemma-4-26B-A4B-it-QAT-BF16      1  1194827840 clip           UNKNOWN(32) meta-only
+GLM-4.6V-Flash-Q4_K_M                   1  6166577888 glm4           F32         meta-only
+mmproj-GLM-4.6V-Flash-F16               1  1786959488 clip           F16         meta-only
+NVIDIA-Nemotron-3-Nano-4B-Q4_K_M        1  2837072896 nemotron_h     F32         meta-only
+Qwen3.8-9B-Q5_K_M                       1  6642543936 qwen35         F32         meta-only
+Spark-X2.5-4B                           1  8229920352 spark2_5       UNKNOWN(32) meta-only
+Qwen3.8-0.8B-Distill-F16                1  1516742880 qwen35         F16         meta-only
+Qwen3.8-0.8B-Distill-Q8_0-ollama40      1   811843840 qwen35         Q8_1        meta-only
+gemma-4-12B-it-QAT-Q4_0                 1  6975879008 gemma4         F32         meta-only
+ggml-vocab-llama-spm                    3     2171607 llama          F16         meta-only
+ggml-vocab-stablelm-3b-4e1t             1     1768581 stablelm       F32         meta-only
+ggml-vocab-gpt-neox                     4     7085724 gptneox        F32         meta-only
+$RG9MJR6                                1  1107457856 spark2_5       F32         meta-only
+minicpm5-1b-bf16-yarn1m                 1  2166552192 llama          UNKNOWN(32) meta-only
+minicpm5-1b-bf16                        1  2166553248 llama          UNKNOWN(32) meta-only
+minicpm5-1b-Q4_K_M-yarn1m               1   688066176 llama          F32         meta-only
+minicpm5-1b-Q4_K_M                      1   688067232 llama          F32         meta-only
+nemotron-4b-Q4_0                        1  2453082240 nemotron_h     F32         meta-only
+Qwen3-0.6B-Q8_0                         1   639446688 qwen3          F32         meta-only
+Qwen3.5-0.8B-Q4_K_M                     1   532517120 qwen35         F32         meta-only
+qwen35-4.2b-IQ4_XS                      1  2529026880 qwen35         F32         meta-only
+ggml-vocab-llama-bpe                    3    23454420 llama          F16         meta-only
+qwen35-4.2b-Q4_0                        1  2543895360 qwen35         F32         meta-only
+qwen35-4.2b-Q3_K_M                      1  2262059840 qwen35         F32         meta-only
+qwen9b-Q4_K_M                           1  5780090176 qwen35         F32         meta-only
+ggml-vocab-aquila                       4    19302704 llama          F32         meta-only
+ggml-vocab-baichuan                     4     5363992 baichuan       F32         meta-only
+ggml-vocab-bert-bge                     3     1882647 bert           F16         meta-only
+ggml-vocab-command-r                    3    32623635 command-r      F16         meta-only
+ggml-vocab-deepseek-coder               3     3468201 llama          F16         meta-only
+ggml-vocab-deepseek-llm                 3    11910501 llama          F16         meta-only
+ggml-vocab-falcon                       4     9410966 falcon         F16         meta-only
+ggml-vocab-gemma-4                      3    47329401 gemma4         F16         meta-only
+ggml-vocab-gpt-2                        3     5300421 gpt2           F16         meta-only
+qwen9b-Q4_0                             1  5450280256 qwen35         F32         meta-only
+Qwen3.8-0.8B-Distill-Q8_0               1   811841760 qwen35         Q8_1        ready
+Qwen3.5-2B-Q4_K_M                       1  1280835840 qwen35         F32         ready
+hy-mt3-30b-a3b-q4km                     1 19502694048 hy_v3          F32         ready
+$IG9MJR6                                1         182                            unreadable
+
+
+
+=== L1/L2/L3 per model ===
+
+group                              shards        size arch           state           meta load generate    ms
+-----                              ------        ---- ----           -----           ---- ---- --------    --
+$IG9MJR6                                1         182                unreadable      FAIL SKIP SKIP         0
+$RG9MJR6                                1  1107457856 spark2_5       meta-only       PASS SKIP SKIP         0
+minicpm5-1b-bf16-yarn1m                 1  2166552192 llama          meta-only       PASS SKIP SKIP         0
+minicpm5-1b-bf16                        1  2166553248 llama          meta-only       PASS SKIP SKIP         0
+minicpm5-1b-Q4_K_M-yarn1m               1   688066176 llama          meta-only       PASS SKIP SKIP         0
+minicpm5-1b-Q4_K_M                      1   688067232 llama          meta-only       PASS SKIP SKIP         0
+nemotron-4b-Q4_0                        1  2453082240 nemotron_h     meta-only       PASS SKIP SKIP         0
+Qwen3-0.6B-Q8_0                         1   639446688 qwen3          meta-only       PASS SKIP SKIP         0
+Qwen3.5-0.8B-Q4_K_M                     1   532517120 qwen35         meta-only       PASS SKIP SKIP         0
+qwen35-4.2b-IQ4_XS                      1  2529026880 qwen35         meta-only       PASS SKIP SKIP         0
+qwen35-4.2b-Q3_K_M                      1  2262059840 qwen35         meta-only       PASS SKIP SKIP         0
+qwen35-4.2b-Q4_0                        1  2543895360 qwen35         meta-only       PASS SKIP SKIP         0
+qwen9b-Q4_0                             1  5450280256 qwen35         meta-only       PASS SKIP SKIP         0
+qwen9b-Q4_K_M                           1  5780090176 qwen35         meta-only       PASS SKIP SKIP         0
+ggml-vocab-aquila                       4    19302704 llama          meta-only       PASS SKIP SKIP         0
+ggml-vocab-baichuan                     4     5363992 baichuan       meta-only       PASS SKIP SKIP         0
+ggml-vocab-bert-bge                     3     1882647 bert           meta-only       PASS SKIP SKIP         0
+ggml-vocab-command-r                    3    32623635 command-r      meta-only       PASS SKIP SKIP         0
+ggml-vocab-deepseek-coder               3     3468201 llama          meta-only       PASS SKIP SKIP         0
+ggml-vocab-deepseek-llm                 3    11910501 llama          meta-only       PASS SKIP SKIP         0
+ggml-vocab-falcon                       4     9410966 falcon         meta-only       PASS SKIP SKIP         0
+ggml-vocab-gemma-4                      3    47329401 gemma4         meta-only       PASS SKIP SKIP         0
+ggml-vocab-gpt-2                        3     5300421 gpt2           meta-only       PASS SKIP SKIP         0
+ggml-vocab-gpt-neox                     4     7085724 gptneox        meta-only       PASS SKIP SKIP         0
+ggml-vocab-llama-bpe                    3    23454420 llama          meta-only       PASS SKIP SKIP         0
+ggml-vocab-llama-spm                    3     2171607 llama          meta-only       PASS SKIP SKIP         0
+ggml-vocab-mpt                          4     7085585 mpt            meta-only       PASS SKIP SKIP         0
+ggml-vocab-nomic-bert-moe               3    20465631 nomic-bert-moe meta-only       PASS SKIP SKIP         0
+ggml-vocab-phi-3                        3     2178057 phi3           meta-only       PASS SKIP SKIP         0
+ggml-vocab-qwen2                        3    17786043 qwen2          meta-only       PASS SKIP SKIP         0
+ggml-vocab-qwen35                       3    17786046 qwen2          meta-only       PASS SKIP SKIP         0
+ggml-vocab-refact                       4     6882796 refact         meta-only       PASS SKIP SKIP         0
+ggml-vocab-starcoder                    4     6877319 starcoder2     meta-only       PASS SKIP SKIP         0
+Bonsai-27B-Q1_0                         1  3803452576 qwen35         meta-only       PASS SKIP SKIP         0
+mmproj-Bonsai-27B-BF16                  1   931145888 clip           meta-only       PASS SKIP SKIP         0
+DeepSeek-R1-0528-Qwen3-8B-Q4_K_M        1  5027782720 qwen3          meta-only       PASS SKIP SKIP         0
+gemma-4-12B-it-QAT-Q4_0                 1  6975879008 gemma4         meta-only       PASS SKIP SKIP         0
+mmproj-gemma-4-12B-it-QAT-BF16          1   175115328 clip           meta-only       PASS SKIP SKIP         0
+gemma-4-26B-A4B-it-QAT-Q4_0             1 14439363264 gemma4         forward-pending PASS SKIP SKIP         0
+mmproj-gemma-4-26B-A4B-it-QAT-BF16      1  1194827840 clip           meta-only       PASS SKIP SKIP         0
+GLM-4.6V-Flash-Q4_K_M                   1  6166577888 glm4           meta-only       PASS SKIP SKIP         0
+mmproj-GLM-4.6V-Flash-F16               1  1786959488 clip           meta-only       PASS SKIP SKIP         0
+NVIDIA-Nemotron-3-Nano-4B-Q4_K_M        1  2837072896 nemotron_h     meta-only       PASS SKIP SKIP         0
+Qwen3.8-9B-Q5_K_M                       1  6642543936 qwen35         meta-only       PASS SKIP SKIP         0
+Spark-X2.5-4B                           1  8229920352 spark2_5       meta-only       PASS SKIP SKIP         0
+Qwen3.8-0.8B-Distill-F16                1  1516742880 qwen35         meta-only       PASS SKIP SKIP         0
+Qwen3.8-0.8B-Distill-Q8_0-ollama40      1   811843840 qwen35         meta-only       PASS SKIP SKIP         0
+Qwen3.8-0.8B-Distill-Q8_0               1   811841760 qwen35         ready           PASS PASS PASS     11609
+Qwen3.5-2B-Q4_K_M                       1  1280835840 qwen35         ready           PASS PASS PASS     25969
+hy-mt3-30b-a3b-q4km                     1 19502694048 hy_v3          ready           PASS PASS PASS     40078
+qwen4-35b-a3b-iq1s                      2 21272334624 qwen4exp       forward-pending PASS SKIP SKIP         0
+ggml-vocab-llama                        1      723676 llama          meta-only       PASS SKIP SKIP         0
+ggml-vocab-stablelm-3b-4e1t             1     1768581 stablelm       meta-only       PASS SKIP SKIP         0
+
+
+
+=== L3 engine-side bench + GPU sampling ===
+gpu: NVIDIA GeForce RTX 5060 Laptop GPU, 8151 MiB, 1066 MiB, 6 %, 1 %, 12001 MHz
+bench qwen08b-full.bin : BENCH: round=0 {"tokens":8,"ms":39094,"ms_per_token":4886,"tokens_per_s":0.20463498,"bytes_per_token":3009588950,"bandwidth_gbps":0.6158672,"first_token_ids":[22803,16212,93900,72,92870]}
+gpu_samples=12 peak_mem_mb=1066 avg_util_gpu=5.9 avg_util_mem=1
+bench qwen2b-full.bin : BENCH: round=0 {"tokens":8,"ms":91000,"ms_per_token":11375,"tokens_per_s":0.08791209,"bytes_per_token":7527319259,"bandwidth_gbps":0.6617424,"first_token_ids":[45,83055,21559,55,100498]}
+gpu_samples=12 peak_mem_mb=1066 avg_util_gpu=6 avg_util_mem=1
+
+=== done ===
+

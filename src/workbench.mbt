@@ -582,7 +582,8 @@ fn wb_generate_snapshot(path : String, models : Array[ModelEntry], t0 : Int64) -
         }
         Some(b) => {
           let prompt : Array[Int] = [1]
-          let toks = run_completion(b, prompt, 2, 0.0, 1.0, b.entry.eos)
+          // use the same path as the service: the real full layer stack
+          let toks = run_completion_timed(b, prompt, 2, 0.0, 1.0, b.entry.eos).tokens
           if toks.length() == 0 {
             return wb_result("generate", "FAIL", @ffi.moonku_time_ms() - t0, "generation produced no token")
           }

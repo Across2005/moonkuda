@@ -186,11 +186,15 @@ fn health_json(models : Array[ModelEntry], active : BoundModel?) -> String {
 fn srv_completion_reply(b : BoundModel, model : String, prompt : Array[Int],
                         max_tokens : Int, temperature : Float, top_p : Float,
                         eos : Int, stream : Bool) -> String {
-  let tokens = if b.gidx.length() > 0 {
-    gidx_single_token(b.gidx, prompt)
+  let gen = if b.gidx.length() > 0 {
+    let t0 = @ffi.moonku_time_ms()
+    let toks = gidx_single_token(b.gidx, prompt)
+    let ms = @ffi.moonku_time_ms() - t0
+    { tokens: toks, ms, bytes_per_token: 0L, scope: "gidx-single-token" }
   } else {
-    run_completion(b, prompt, max_tokens, temperature, top_p, eos)
+    run_completion_timed(b, prompt, max_tokens, temperature, top_p, eos)
   }
+  let tokens = gen.tokens
   if stream {
     let mut sse = ""
     for t in tokens { sse = sse + sse_token_frame(model, t, false) }
@@ -200,8 +204,8 @@ fn srv_completion_reply(b : BoundModel, model : String, prompt : Array[Int],
       "Cache-Control: no-cache\r\nConnection: close\r\n" +
       "Content-Length: " + utf8_len(sse).to_string() + "\r\n\r\n" + sse
   }
-  let scope = if b.gidx.length() > 0 { "gidx-single-token" } else { "single-full-attention-layer" }
-  http_response("200 OK", "application/json", completion_json(model, tokens, stream, scope))
+  http_response("200 OK", "application/json",
+    completion_json(model, tokens, stream, gen.scope, gen.ms, gen.bytes_per_token))
 }
 
 ///| GIDX-backed models run a single-token forward: cross-token KV is not
@@ -267,7 +271,7 @@ pub fn handle_connection(sock : UInt64, models : Array[ModelEntry], bound : Boun
           resp = http_response("400 Bad Request", "application/json",
             "{\"error\":{\"message\":\"tokenizer produced no tokens\",\"type\":\"invalid_request\"}}")
         } else {
-          let toks = run_completion(b, prompt, max_tokens, 0.0, 1.0, b.entry.eos)
+          let toks = run_completion_timed(b, prompt, max_tokens, 0.0, 1.0, b.entry.eos).tokens
           let decoded = decode(b.tokenizer, toks)
           if stream {
             let mut sse = ""

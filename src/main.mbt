@@ -559,6 +559,33 @@ fn main {
     let catalog_path = if out_path.length() > 0 { out_path } else { join_path(roots[0], "catalog.json") }
     let rc = @ffi.moonku_write_file(cat_path_bytes(catalog_path), catalog_path.length(), jb, json.length())
     println("CATALOG: models=\{models.length()} bytes=\{json.length()} write_rc=\{rc} path=\{catalog_path}")
+  } else if cmd == "bench" {
+    let mut snap = ""
+    var bench_tokens = 16
+    var bench_rounds = 1
+    var i = 2
+    while i < args.length() {
+      if args[i] == "--tokens" && i + 1 < args.length() {
+        bench_tokens = parse_int_arg(args[i + 1])
+        i = i + 2
+      } else if args[i] == "--rounds" && i + 1 < args.length() {
+        bench_rounds = parse_int_arg(args[i + 1])
+        i = i + 2
+      } else if snap.length() == 0 {
+        snap = args[i]
+        i = i + 1
+      } else {
+        i = i + 1
+      }
+    }
+    if snap.length() == 0 {
+      println("BENCH: usage: moonkuda bench <snapshot.bin|gidx> [--tokens N] [--rounds R]")
+    } else {
+      let prompt : Array[Int] = [1, 2, 3]
+      for r in 0..<bench_rounds {
+        println("BENCH: round=\{r} " + full_bench(snap, prompt, bench_tokens))
+      }
+    }
   } else if cmd == "wbscan" {
     var roots : Array[String] = []
     var depth = 6

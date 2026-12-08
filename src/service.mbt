@@ -172,6 +172,23 @@ pub fn parse_completion(body : String) -> (String, Array[Int], Int, Float, Float
   Some((model, prompt, max_tokens, temperature, top_p, eos, stream))
 }
 
+///| Parse an OpenAI-style completion request that carries a text prompt.
+///| Returns (model, prompt text, max_tokens, temperature, top_p, eos, stream).
+pub fn parse_completion_text(body : String) -> (String, String, Int, Float, Float, Int, Bool)? {
+  let parsed = @json.parse(body) catch {
+    (_ : @json.ParseError) => return None
+  }
+  let prompt = json_str_field(parsed, "prompt")
+  guard prompt.length() > 0 else { return None }
+  let model = json_str_field(parsed, "model")
+  let max_tokens = json_int_field(parsed, "max_tokens", 8)
+  let temperature = json_float_field(parsed, "temperature", 0.0)
+  let top_p = json_float_field(parsed, "top_p", 1.0)
+  let eos = json_int_field(parsed, "eos_token_id", -1)
+  let stream = json_bool_field(parsed, "stream")
+  Some((model, prompt, max_tokens, temperature, top_p, eos, stream))
+}
+
 ///| Run one generation and return token ids. Empty array means rejected input.
 pub fn run_completion(bound : BoundModel, prompt : Array[Int],
                       max_tokens : Int, temperature : Float,

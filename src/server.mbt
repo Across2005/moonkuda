@@ -182,6 +182,28 @@ fn health_json(models : Array[ModelEntry], active : BoundModel?) -> String {
   ",\"backend\":\"" + (if using_sim() { "sim" } else { "gpu" }) + "\"}"
 }
 
+///| Build the full HTTP response for one completion request (JSON or SSE).
+fn srv_completion_reply(b : BoundModel, model : String, prompt : Array[Int],
+                        max_tokens : Int, temperature : Float, top_p : Float,
+                        eos : Int, stream : Bool) -> String {
+  let tokens = if b.gidx.length() > 0 {
+    gidx_single_token(b.gidx, prompt)
+  } else {
+    run_completion(b, prompt, max_tokens, temperature, top_p, eos)
+  }
+  if stream {
+    let mut sse = ""
+    for t in tokens { sse = sse + sse_token_frame(model, t, false) }
+    sse = sse + sse_token_frame(model, 0, true) + sse_done_frame()
+    return "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n" +
+      cors_headers() +
+      "Cache-Control: no-cache\r\nConnection: close\r\n" +
+      "Content-Length: " + utf8_len(sse).to_string() + "\r\n\r\n" + sse
+  }
+  let scope = if b.gidx.length() > 0 { "gidx-single-token" } else { "single-full-attention-layer" }
+  http_response("200 OK", "application/json", completion_json(model, tokens, stream, scope))
+}
+
 ///| GIDX-backed models run a single-token forward: cross-token KV is not
 ///| carried yet, so only the top token is returned.
 fn gidx_single_token(gidx : String, prompt : Array[Int]) -> Array[Int] {
@@ -269,8 +291,30 @@ pub fn handle_connection(sock : UInt64, models : Array[ModelEntry], bound : Boun
   } else if (path == "/v1/completions" || path == "/completions") && req.method == "POST" {
     match parse_completion(req.body) {
       None => {
-        resp = http_response("400 Bad Request", "application/json",
-          "{\"error\":{\"message\":\"invalid completion body\",\"type\":\"invalid_request\"}}")
+        // OpenAI clients often send a text prompt; accept that shape too.
+        match parse_completion_text(req.body) {
+          None => {
+            resp = http_response("400 Bad Request", "application/json",
+              "{\"error\":{\"message\":\"invalid completion body\",\"type\":\"invalid_request\"}}")
+          }
+          Some(textp) => {
+            guard active is Some(b) else {
+              let resp_no_model = http_response("503 Service Unavailable", "application/json",
+                "{\"error\":{\"message\":\"model not ready or unknown\",\"type\":\"server_error\"}}")
+              let ok = send_all(sock, resp_no_model)
+              ignore(@ffi.moonku_sock_close(sock))
+              return (ok, active)
+            }
+            let (model, ptext, max_tokens, temperature, top_p, eos, stream) = textp
+            let prompt = encode(b.tokenizer, ptext)
+            if prompt.length() == 0 {
+              resp = http_response("400 Bad Request", "application/json",
+                "{\"error\":{\"message\":\"tokenizer produced no tokens\",\"type\":\"invalid_request\"}}")
+            } else {
+              resp = srv_completion_reply(b, model, prompt, max_tokens, temperature, top_p, eos, stream)
+            }
+          }
+        }
       }
       Some(reqp) => {
         guard active is Some(b) else {
@@ -281,25 +325,7 @@ pub fn handle_connection(sock : UInt64, models : Array[ModelEntry], bound : Boun
           return (ok, active)
         }
         let (model, prompt, max_tokens, temperature, top_p, eos, stream) = reqp
-        let tokens = if b.gidx.length() > 0 {
-          gidx_single_token(b.gidx, prompt)
-        } else {
-          run_completion(b, prompt, max_tokens, temperature, top_p, eos)
-        }
-        if stream {
-          let mut sse = ""
-          for t in tokens { sse = sse + sse_token_frame(model, t, false) }
-          sse = sse + sse_token_frame(model, 0, true) + sse_done_frame()
-          let h = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n" +
-            cors_headers() +
-            "Cache-Control: no-cache\r\nConnection: close\r\n" +
-            "Content-Length: " + utf8_len(sse).to_string() + "\r\n\r\n"
-          let ok = send_all(sock, h + sse)
-          ignore(@ffi.moonku_sock_close(sock))
-          return (ok, active)
-        }
-        let scope = if b.gidx.length() > 0 { "gidx-single-token" } else { "single-full-attention-layer" }
-        resp = http_response("200 OK", "application/json", completion_json(model, tokens, stream, scope))
+        resp = srv_completion_reply(b, model, prompt, max_tokens, temperature, top_p, eos, stream)
       }
     }
   } else if path == "/api/workbench/models" && req.method == "GET" {

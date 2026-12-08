@@ -1,5 +1,36 @@
-"""Export real GGUF quantized tensors to a FP32 weight snapshot for MoonKUDA.
-
+# MoonKUDA - GGUF weight exporter.
+#
+# Portions of this file are derived from ggml (MIT License,
+# Copyright (c) 2023-2024 The ggml authors). The dequantization helpers below
+# mirror the dequantize_row_* routines of ggml/src/ggml-quants.c and the
+# fp16 conversion of ggml_fp16_to_fp32. The upstream copyright notice and
+# permission notice are reproduced below as required by the MIT license, and
+# the same text is kept in LICENSE.ggml in the repository root.
+#
+# MIT License
+#
+# Copyright (c) 2023-2024 The ggml authors
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+#
+# --- original module docstring follows ---
+"""Export real GGUF quantized tensors to a FP32 weight snapshot for MoonKUDA.
 Pure standard library for reading/dequantizing. The optional ggml.dll
 round-trip check uses ctypes to call ggml_quantize_chunk (quantize known FP32,
 then dequantize with our implementation) — this is only a verification oracle,

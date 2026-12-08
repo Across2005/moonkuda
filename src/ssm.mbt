@@ -1,6 +1,7 @@
 ///| Gated Delta Net (qwen35 linear attention) forward, pure MoonBit.
 ///| Follows llama.cpp src/models/delta-net-base.cpp build_delta_net_autoregressive
-///| and src/models/qwen35.cpp build_layer_attn_linear (Apache-2.0 reference).
+///| and src/models/qwen35.cpp build_layer_attn_linear (MIT licensed upstream;
+///| see LICENSE.ggml for the upstream copyright and permission notice).
 ///| State layout per layer: conv [4, conv_dim] ring buffer + ssm [H_v, S_v, S_v].
 ///| All tensors are fetched on demand from a lazy v2 snapshot.
 

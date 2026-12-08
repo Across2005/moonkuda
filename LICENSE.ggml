@@ -1,0 +1,56 @@
+# ggml / llama.cpp upstream license
+
+MoonKUDA itself is MIT licensed (see `LICENSE` in the repository root).
+
+This file carries the **upstream** license of the third-party projects from
+which parts of MoonKUDA are derived or translated:
+
+- **ggml** (https://github.com/ggml-org/ggml) — MIT.
+- **llama.cpp** (https://github.com/ggml-org/llama.cpp) — MIT, (c) The ggml authors.
+
+## What is derived from ggml
+
+- `ffi/moonkuda_stub.c`: the IQ1_S lookup table `ku_iq1s_grid[2048*8]` is taken
+  from `ggml/src/ggml-common.h`; the block dequantization routines for Q4_0,
+  Q8_0, Q4_K, Q6_K, BF16 and IQ1_S follow the structure and the exact block
+  geometry of `ggml/src/ggml-quants.c`.
+- `tools/export_gguf_weights.py`: the `dequant_*` helpers mirror the
+  `dequantize_row_*` routines of `ggml/src/ggml-quants.c` and the fp16
+  conversion of `ggml_fp16_to_fp32`.
+
+## What is derived from llama.cpp
+
+- The forward-pass algorithms implemented in `src/ssm.mbt`, `src/stack.mbt`,
+  `src/moe.mbt`, `src/gemma4.mbt` and `src/hy_v3.mbt` follow the architecture
+  and the tensor semantics documented in `src/models/qwen35.cpp`,
+  `src/models/delta-net-base.cpp`, `src/llama-graph.cpp` and
+  `src/models/gemma4.cpp` (Gated Delta Net recurrence, RoPE configuration,
+  GQA scaling, SwiGLU gating, MoE routing). These are independent MoonBit
+  implementations written against that public specification; no llama.cpp
+  source file is vendored into this repository.
+
+## Upstream license text
+
+```
+MIT License
+
+Copyright (c) 2023-2024 The ggml authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

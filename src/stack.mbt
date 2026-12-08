@@ -1,5 +1,6 @@
 ///| Full layer stack forward: interleave SSM (linear attention) layers and
 ///| full-attention layers per qwen35 layer_types, with real GGUF weights.
+///| Third-party reference: llama.cpp (MIT License, Copyright (c) 2023-2024 The ggml authors).\n///| See LICENSE.ggml in the repository root for the upstream license text.\n
 ///| Pure host-side FP32 orchestration; backend-agnostic and deterministic.
 
 ///| Per-layer recurrent state collection for the whole model.

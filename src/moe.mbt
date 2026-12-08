@@ -1,4 +1,5 @@
 ///| MoE FFN: router (softmax top-k) + routed experts + shared expert.
+///| Third-party reference: llama.cpp (MIT License, Copyright (c) 2023-2024 The ggml authors).\n///| See LICENSE.ggml in the repository root for the upstream license text.\n
 ///| Reference: llama.cpp src/llama-graph.cpp build_moe_ffn with
 ///| LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX and gemma4.cpp build_arch_graph.
 ///| Single-device path keeps all E experts addressable; top-k only selects

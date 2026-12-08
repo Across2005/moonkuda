@@ -349,6 +349,18 @@ bash tools/run_batch_tests.sh \
 | Qwen4 批次 D | `docs/evidence/qwen4-batch-d.md` |
 | 验收日志 | `docs/evidence/selfcheck.log`、`docs/evidence/batch-hy-mt3.log` |
 
+## 第三方许可与致谢
+
+MoonKUDA 自有代码采用 MIT 许可（见仓库根目录 `LICENSE`）。以下第三方项目与本仓库的关系一并声明，其上游版权与许可文本保存在 `LICENSE.ggml`：
+
+| 上游 | 许可 | 关系 |
+| --- | --- | --- |
+| [ggml](https://github.com/ggml-org/ggml) | MIT，(c) 2023-2024 The ggml authors | `ffi/moonkuda_stub.c` 的 IQ1_S 查表 `ku_iq1s_grid[2048*8]` 取自 `ggml/src/ggml-common.h`；Q4_0 / Q8_0 / Q4_K / Q6_K / BF16 / IQ1_S 的块反量化实现遵循 `ggml/src/ggml-quants.c` 的块几何与结构；`tools/export_gguf_weights.py` 的 `dequant_*` 与 fp16 转换对齐 `dequantize_row_*` 与 `ggml_fp16_to_fp32` |
+| [llama.cpp](https://github.com/ggml-org/llama.cpp) | MIT，(c) 2023-2024 The ggml authors | `src/ssm.mbt`、`src/stack.mbt`、`src/moe.mbt`、`src/gemma4.mbt`、`src/hy_v3.mbt` 的前向算法（Gated Delta Net 递推、RoPE 配置、GQA 缩放、SwiGLU 门控、MoE 路由）按上游公开规范独立实现，**未内嵌任何 llama.cpp 源文件** |
+| [ewokos](https://github.com/MisaZhu/ewokos) | Apache-2.0 | 仅作 KUDA 句柄式 API 风格与 CPU 仿真并置分层的**设计参考**，仓库内不含其源码 |
+
+上游 MIT 条款要求「版权声明与许可声明应包含在软件的所有副本或实质性部分中」，因此 `tools/export_gguf_weights.py` 与 `ffi/moonkuda_stub.c` 的文件头均已附上 ggml 的完整版权与许可声明，`LICENSE.ggml` 亦保留了同一份文本。
+
 ## 许可
 
 MIT，详见 `LICENSE`。上游 KUDA / EwokOS 为 Apache-2.0；本项目仅参考其设计思想，不包含其代码。

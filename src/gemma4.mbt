@@ -1,4 +1,5 @@
 ///| gemma4 full-attention + MoE layer forward.
+///| Third-party reference: llama.cpp (MIT License, Copyright (c) 2023-2024 The ggml authors).\n///| See LICENSE.ggml in the repository root for the upstream license text.\n
 ///| Reference: llama.cpp src/models/gemma4.cpp build_arch_graph.
 ///| Differences from qwen35 stack: no fused q-gate, V uses RMSNorm,
 ///| partial RoPE from an external rope_freqs table, and MoE FFN with

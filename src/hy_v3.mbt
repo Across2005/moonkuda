@@ -1,4 +1,5 @@
 ///| Hy-V3 (Hunyuan translation MoE) forward path.
+///| Third-party reference: llama.cpp (MIT License, Copyright (c) 2023-2024 The ggml authors).\n///| See LICENSE.ggml in the repository root for the upstream license text.\n
 ///| Architecture: 48 layers, layer0 dense, layers 1-47 MoE.
 ///| Router: sigmoid(gate_inp @ x + exp_probs_b), top-8, weights normalized by
 ///| their sum then multiplied by expert_weights_scale (2.826).

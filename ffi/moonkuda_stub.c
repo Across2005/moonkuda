@@ -1,5 +1,37 @@
 /* MoonKUDA C stub: thin ABI adapter for nvcuda.dll (CUDA Driver API).
  *
+ * THIRD-PARTY NOTICE: parts of this file are derived from ggml
+ * (https://github.com/ggml-org/ggml, MIT License,
+ * Copyright (c) 2023-2024 The ggml authors). Specifically: the IQ1_S lookup
+ * table ku_iq1s_grid[2048*8] is taken from ggml/src/ggml-common.h, and the
+ * block dequantization routines for Q4_0, Q8_0, Q4_K, Q6_K, BF16 and IQ1_S
+ * follow the structure and block geometry of ggml/src/ggml-quants.c.
+ * The upstream copyright notice and permission notice are reproduced below as
+ * required by the MIT license, and the same text is kept in LICENSE.ggml in
+ * the repository root.
+ *
+ * MIT License
+ *
+ * Copyright (c) 2023-2024 The ggml authors
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ *
  * DESIGN RULE: this file contains NO management logic. No handle tables, no
  * lifetime tracking, no parameter packing, no launch validation. All of that
  * lives in MoonBit (moonkuda/*.mbt). This stub only:

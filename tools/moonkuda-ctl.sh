@@ -26,8 +26,9 @@ start() {
   if [ ! -x "$BIN" ]; then
     (cd "$ROOT" && moon build --target native) || return 1
   fi
+  WIN_BIN="$(cygpath -w "${BIN}" 2>/dev/null || echo "${BIN}")"
   powershell -NoProfile -Command \
-    "\$p = Start-Process -FilePath '${BIN}' -WindowStyle Hidden -PassThru \
+    "\$p = Start-Process -FilePath '${WIN_BIN}' -WindowStyle Hidden -PassThru \
       -ArgumentList @('serve','--catalog','${CATALOG}','--host','${HOST}', \
                      '--port','${PORT}','--idle-unload','${IDLE}'); \$p.Id" >/dev/null
   local i

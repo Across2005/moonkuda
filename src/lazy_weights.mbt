@@ -221,7 +221,11 @@ pub fn load_gguf_direct(gidx_path : String) -> LazySnapshot? {
   if @ffi.moonku_read_file(pp, gidx_path.length(), pb, plen + 256) < plen + 256 { return None }
   // GGUF path starts at offset 12
   let mut gguf = ""
-  for i in 0..<plen { gguf = gguf + Char::from_int(pb[12 + i].to_int()).to_string() }
+  for i in 0..<plen {
+    let b = pb[12 + i].to_int()
+    if b == 0 { continue }
+    gguf = gguf + Char::from_int(b).to_string()
+  }
   let hp = 12 + plen
   let dim = lw_rd_u32(pb, hp)
   let ffn = lw_rd_u32(pb, hp + 4)

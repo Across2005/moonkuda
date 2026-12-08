@@ -6,12 +6,15 @@ pub struct BoundModel {
   cfg : ModelConfig
   runtime : RuntimeConfig
   tokenizer : Tokenizer
+  gidx : String
 }
 
 ///| Find a ready catalog entry by model id.
 pub fn find_entry(models : Array[ModelEntry], key : String) -> ModelEntry? {
   for e in models {
-    if e.key == key && e.snapshot_ready && e.snapshot.length() > 0 { return Some(e) }
+    if e.key == key && ((e.snapshot_ready && e.snapshot.length() > 0) || e.gidx.length() > 0) {
+      return Some(e)
+    }
   }
   None
 }
@@ -19,6 +22,9 @@ pub fn find_entry(models : Array[ModelEntry], key : String) -> ModelEntry? {
 ///| Wake one ready catalog entry. Called on demand by the HTTP layer,
 ///| never during engine startup.
 pub fn bind_entry(e : ModelEntry) -> BoundModel? {
+  if e.gidx.length() > 0 && (!e.snapshot_ready || e.snapshot.length() == 0) {
+    return bind_gidx_entry(e)
+  }
   if !e.snapshot_ready || e.snapshot.length() == 0 { return None }
   @env.set_env_var("MOONKUDA_WEIGHTS", e.snapshot)
   @env.set_env_var("MOONKUDA_MODEL", e.key)
@@ -31,7 +37,22 @@ pub fn bind_entry(e : ModelEntry) -> BoundModel? {
   } else { "" }
   let tokenizer = load_tokenizer(tk_path, 400000000)
   println("MODEL: wake key=\{e.key} snapshot=\{e.snapshot} tokenizer.ok=\{tokenizer.ok}")
-  Some({ entry: e, cfg, runtime, tokenizer })
+  Some({ entry: e, cfg, runtime, tokenizer, gidx: "" })
+}
+
+///| Wake a GIDX-backed model: weights stay in the original GGUF and are read
+///| on demand. No MKW1 snapshot is materialized.
+pub fn bind_gidx_entry(e : ModelEntry) -> BoundModel? {
+  if e.gidx.length() == 0 { return None }
+  @env.set_env_var("MOONKUDA_GIDX", e.gidx)
+  @env.set_env_var("MOONKUDA_MODEL", e.key)
+  reset_active_snapshot()
+  let cfg = make_config(e.key, e.label, e.arch, e.dim, e.ffn,
+    e.n_heads, e.n_kv_heads, e.head_dim, e.layers, e.full_attn, 0.000001)
+  let runtime = service_runtime(32, e.eos, 12345UL)
+  let tokenizer = load_tokenizer("", 0)
+  println("MODEL: wake key=\{e.key} gidx=\{e.gidx} layers=\{e.layers}")
+  Some({ entry: e, cfg, runtime, tokenizer, gidx: e.gidx })
 }
 
 ///| Bind the first ready model. Kept for CLI compatibility only.
@@ -43,7 +64,9 @@ pub fn bind_first(models : Array[ModelEntry]) -> BoundModel? {
 pub fn bind_key(models : Array[ModelEntry], key : String) -> BoundModel? {
   if key.length() == 0 {
     for e in models {
-      if e.snapshot_ready && e.snapshot.length() > 0 { return bind_entry(e) }
+      if (e.snapshot_ready && e.snapshot.length() > 0) || e.gidx.length() > 0 {
+        return bind_entry(e)
+      }
     }
     return None
   }
@@ -162,7 +185,7 @@ pub fn run_completion(bound : BoundModel, prompt : Array[Int],
 
 ///| Build an OpenAI-shaped completion response. Tokens are carried as
 ///| a JSON array string in `text`; `engine_scope` marks the limited coverage.
-pub fn completion_json(model : String, tokens : Array[Int], stream : Bool) -> String {
+pub fn completion_json(model : String, tokens : Array[Int], stream : Bool, scope : String) -> String {
   let mut arr = "["
   for i in 0..<tokens.length() {
     if i > 0 { arr = arr + "," }
@@ -174,7 +197,7 @@ pub fn completion_json(model : String, tokens : Array[Int], stream : Bool) -> St
   "\"choices\":[{\"index\":0,\"text\":" + arr +
   ",\"finish_reason\":\"stop\"}]," +
   "\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":" + tokens.length().to_string() + "}," +
-  "\"engine_scope\":\"single-full-attention-layer\",\"stream\":" +
+  "\"engine_scope\":\"" + scope + "\",\"stream\":" +
   (if stream { "true" } else { "false" }) + "}"
 }
 

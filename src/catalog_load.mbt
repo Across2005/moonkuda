@@ -40,6 +40,7 @@ pub fn load_catalog(path : String) -> Array[ModelEntry] {
       is_moe: json_bool(item, "is_moe"),
       snapshot: json_str(item, "snapshot"),
       snapshot_ready: json_bool(item, "snapshot_ready"),
+      gidx: json_str(item, "gidx"),
     })
   }
   out

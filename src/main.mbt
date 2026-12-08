@@ -465,6 +465,10 @@ fn main {
     var catalog_path = "E:/model/_snapshots/catalog.json"
     var idle_unload = 300
     var idle_exit = 0
+    var gidx_dir = "E:/A3.8/release/moonkuda/docs/evidence/moonkuda/weights"
+    var wb_cache = ""
+    var scan_depth = 6
+    var scan_timeout = 120000
     var i = 2
     while i < args.length() {
       if args[i] == "--port" && i + 1 < args.length() {
@@ -485,6 +489,18 @@ fn main {
       } else if args[i] == "--model" && i + 1 < args.length() {
         println("SERVE: --model ignored in lazy-load mode; harness selects via request.model")
         i = i + 2
+      } else if args[i] == "--gidx-dir" && i + 1 < args.length() {
+        gidx_dir = args[i + 1]
+        i = i + 2
+      } else if args[i] == "--workbench-cache" && i + 1 < args.length() {
+        wb_cache = args[i + 1]
+        i = i + 2
+      } else if args[i] == "--scan-depth" && i + 1 < args.length() {
+        scan_depth = parse_int_arg(args[i + 1])
+        i = i + 2
+      } else if args[i] == "--scan-timeout" && i + 1 < args.length() {
+        scan_timeout = parse_int_arg(args[i + 1])
+        i = i + 2
       } else {
         i = i + 1
       }
@@ -492,42 +508,122 @@ fn main {
     check("ku_init", ku_init())
     check("ku_ctx_create", ku_ctx_create())
     let models = load_catalog(catalog_path)
-    println("SERVE: catalog=\{catalog_path} models=\{models.length()} preload=off")
-    ignore(serve(port, host, models, idle_unload, idle_exit))
+    let cache_path = if wb_cache.length() > 0 { wb_cache } else { join_path(dir_of(catalog_path), "workbench-index.json") }
+    let wb = wb_config(cache_path, scan_depth, scan_timeout, models, gidx_dir)
+    println("SERVE: catalog=\{catalog_path} models=\{models.length()} preload=off gidx_dir=\{gidx_dir} wb_cache=\{cache_path} preps=\{wb.preps.length()}")
+    ignore(serve(port, host, models, idle_unload, idle_exit, wb))
   } else if cmd == "discover" {
-    let mut root = "E:/model/_snapshots"
+    let roots : Array[String] = []
+    var gidx_dir = "E:/A3.8/release/moonkuda/docs/evidence/moonkuda/weights"
+    var out_path = ""
     var i = 2
     while i < args.length() {
       if args[i] == "--root" && i + 1 < args.length() {
-        root = args[i + 1]
+        roots.push(args[i + 1])
+        i = i + 2
+      } else if args[i] == "--roots" && i + 1 < args.length() {
+        for seg in split_semis(args[i + 1]) { roots.push(seg) }
+        i = i + 2
+      } else if args[i] == "--gidx-dir" && i + 1 < args.length() {
+        gidx_dir = args[i + 1]
+        i = i + 2
+      } else if args[i] == "--out" && i + 1 < args.length() {
+        out_path = args[i + 1]
         i = i + 2
       } else {
         i = i + 1
       }
     }
-    let files : Array[String] = []
-    scan_root(root, 4, files)
-    println("DIAG: files=\{files.length()}")
-    let snap_root = join_path(root, ".moonkuda")
+    if roots.length() == 0 { roots.push("E:/model/_snapshots") }
+    let snap_root = join_path(roots[0], ".moonkuda")
     let models : Array[ModelEntry] = []
-    let roots : Array[String] = [root]
-    for f in files {
-      match inspect_model(f, snap_root) {
-        Some(e) => {
-          models.push(e)
-          let moe = if e.is_moe { " moe=\{e.expert_count}/\{e.expert_used} ffn_exp=\{e.ffn_exp}" } else { "" }
-          println("DISCOVER: \{e.key} arch=\{e.arch} quant=\{e.quant} dim=\{e.dim} ffn=\{e.ffn} heads=\{e.n_heads}/\{e.n_kv_heads} hd=\{e.head_dim} layers=\{e.layers} full_attn=\{e.full_attn} tok=\{e.tok_count} merges=\{e.merge_count} eos=\{e.eos} snap=\{if e.snapshot_ready { "ready" } else { "missing" }}\{moe}")
+    for root in roots {
+      let files : Array[String] = []
+      scan_root(root, 4, files)
+      println("DIAG: root=\{root} files=\{files.length()}")
+      for f in files {
+        match inspect_model(f, snap_root) {
+          Some(e) => {
+            models.push(e)
+            let moe = if e.is_moe { " moe=\{e.expert_count}/\{e.expert_used} ffn_exp=\{e.ffn_exp}" } else { "" }
+            println("DISCOVER: \{e.key} arch=\{e.arch} quant=\{e.quant} dim=\{e.dim} ffn=\{e.ffn} heads=\{e.n_heads}/\{e.n_kv_heads} hd=\{e.head_dim} layers=\{e.layers} full_attn=\{e.full_attn} tok=\{e.tok_count} merges=\{e.merge_count} eos=\{e.eos} snap=\{if e.snapshot_ready { "ready" } else { "missing" }}\{moe}")
+          }
+          None => println("DISCOVER: skipped \{f}")
         }
-        None => println("DISCOVER: skipped \{f}")
       }
     }
-    let json = catalog_json(roots, models)
+    let with_gidx = apply_gidx(models, gidx_dir)
+    let json = catalog_json(roots, with_gidx)
     let jb = FixedArray::make(json.length() + 1, b'\x00')
     for i in 0..<json.length() { jb[i] = (json[i].to_uint() & 0xFF).to_byte() }
-    let catalog_path = join_path(root, "catalog.json")
+    let catalog_path = if out_path.length() > 0 { out_path } else { join_path(roots[0], "catalog.json") }
     let rc = @ffi.moonku_write_file(cat_path_bytes(catalog_path), catalog_path.length(), jb, json.length())
     println("CATALOG: models=\{models.length()} bytes=\{json.length()} write_rc=\{rc} path=\{catalog_path}")
+  } else if cmd == "wbscan" {
+    var roots : Array[String] = []
+    var depth = 6
+    var timeout_ms = 120000
+    var cache = "E:/model/_snapshots/workbench-index.json"
+    var i = 2
+    while i < args.length() {
+      if args[i] == "--roots" && i + 1 < args.length() {
+        for seg in split_semis(args[i + 1]) { roots.push(seg) }
+        i = i + 2
+      } else if args[i] == "--depth" && i + 1 < args.length() {
+        depth = parse_int_arg(args[i + 1])
+        i = i + 2
+      } else if args[i] == "--timeout" && i + 1 < args.length() {
+        timeout_ms = parse_int_arg(args[i + 1])
+        i = i + 2
+      } else if args[i] == "--cache" && i + 1 < args.length() {
+        cache = args[i + 1]
+        i = i + 2
+      } else {
+        i = i + 1
+      }
+    }
+    if roots.length() == 0 { roots = wb_drives() }
+    let wb = wb_config(cache, depth, timeout_ms, [], "")
+    ignore(wb_start_scan(wb, roots, depth, timeout_ms))
+    while true {
+      wb_scan_step(wb.scans, 200)
+      if wb.scans[0].status != "running" { break }
+    }
+    let groups = wb_groups(wb.scans)
+    ignore(wb_cache_write(cache, groups))
+    println("WBSCAN: status=\{wb.scans[0].status} dirs=\{wb.scans[0].dirs} files=\{wb.scans[0].files} models=\{groups.length()} cache=\{cache}")
+    println(wb_groups_json(groups, []))
   } else {
     run_engine_harness()
   }
+}
+
+///| Split a semicolon-separated list into its parts.
+fn split_semis(v : String) -> Array[String] {
+  let out : Array[String] = []
+  let mut cur = ""
+  for i in 0..<v.length() {
+    let c = v[i].to_int()
+    if c == 59 {
+      if cur.length() > 0 { out.push(cur) }
+      cur = ""
+    } else {
+      cur = cur + Char::from_int(c).to_string()
+    }
+  }
+  if cur.length() > 0 { out.push(cur) }
+  out
+}
+
+///| Directory part of a path, without the trailing separator.
+fn dir_of(path : String) -> String {
+  let mut last = -1
+  for i in 0..<path.length() {
+    let c = path[i].to_int()
+    if c == 47 || c == 92 { last = i }
+  }
+  if last <= 0 { return "." }
+  let mut out = ""
+  for i in 0..<last { out = out + Char::from_int(path[i].to_int()).to_string() }
+  out
 }

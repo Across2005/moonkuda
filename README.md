@@ -73,6 +73,7 @@ MoonBit 控制层
 | 完整层 | Qwen3.8-0.8B 25 层（19 SSM + 6 全注意力）、Qwen3.5-2B 24 层真实权重前向 |
 | MoE | softmax / sigmoid 路由、top-k、偏置与权重归一化、共享专家 + 路由专家双路径；gemma4 30 层、hy_v3 48 层 |
 | 服务 | 本地 GGUF 发现、catalog 持久化、loopback HTTP `/health`、`/v1/models`、`/v1/completions`、`/v1/chat/completions` |
+| 工作台 | `/ui` 桌面工作台：全盘模型检索、可用性分级、三级连通性探测（meta / load / generate） |
 
 ## 目录结构
 
@@ -185,6 +186,43 @@ qwen3-5-2b-qwen3-5-2b-q4-k-m-gguf
 
 HTTP 层已补齐 CORS 响应头与 OPTIONS 预检，并同时接受 `/v1/...` 与无前缀的 `/models`、`/completions`、`/chat/completions`，便于 harness 按不同 base_url 约定接入。
 
+
+## 桌面工作台
+
+控制台 `/ui` 现在是引擎自带的桌面工作台，分三块：
+
+1. **全盘检索**：点“检索全盘模型”才启动后台扫描（页面初始化不扫描）。扫描覆盖所有固定盘与可移动盘，递归限深、单盘限时，扫描在服务循环的间隙推进，`/health` 始终毫秒级响应。
+2. **模型清单**：路径、大小、架构、量化、分片数与可用性徽标。分片文件（`-00001-of-00002`）聚合为一个逻辑模型并显示分片数与合计大小。
+3. **连通性测试**：每个模型三级可点 —— `meta`（GGUF 头可解析）、`load`（GIDX 或 MKW1 快照可加载）、`generate`（真生成 token）。结果显示每级结论与耗时。
+
+对应 HTTP 接口（均带 CORS，OPTIONS 预检返回 200）：
+
+| 端点 | 方法 | 作用 |
+| --- | --- | --- |
+| `/api/workbench/models` | GET | 全盘模型清单（无扫描结果时读缓存） |
+| `/api/workbench/scan?roots=<a;b>&depth=<n>&timeout_ms=<ms>` | POST | 启动后台扫描，返回 scan id |
+| `/api/workbench/scan/<id>` | GET | 扫描进度：已扫目录数、已发现文件数、状态 |
+| `/api/workbench/connect` | POST | 三级连通性探测，body `{"path":"...","level":"meta\|load\|generate"}` |
+
+可用性分级：`ready` 可生成、`meta-only` 仅元数据、`forward-pending` 元数据可用但该架构/量化尚无前向实现、`unreadable` 头部不可读。
+
+离线扫描（不启服务）：
+
+```bash
+./_build/native/debug/build/src/src.exe wbscan --roots "E:/model;E:/A3.8/release/moonkuda/models/moe" --depth 6 --timeout 60000 --cache E:/model/_snapshots/workbench-index.json
+```
+
+把 MoE 模型并入服务清单：
+
+```bash
+./_build/native/debug/build/src/src.exe discover \
+  --roots "E:/model/_snapshots;E:/A3.8/release/moonkuda/models/moe" \
+  --gidx-dir E:/A3.8/release/moonkuda/docs/evidence/moonkuda/weights \
+  --out E:/model/_snapshots/catalog.json
+```
+
+目录里的 GIDX 索引通过索引内记录的 GGUF 路径与 catalog 条目关联（路径分隔符会归一化），因此 `hy-mt3.gidx` 与 `qwen4-exp.gidx` 会自动挂到对应模型上，`/v1/models` 的 `gidx_ready` 字段即为真。
+
 ## CLI 验收入口
 
 下表中的 `moonkuda` 指 `./_build/native/debug/build/src/src.exe` 或 `./moonrun.sh`。
@@ -197,9 +235,10 @@ HTTP 层已补齐 CORS 响应头与 OPTIONS 预检，并同时接受 `/v1/...` �
 | `gfull <gidx> <token>` | gemma4 30 层完整前向 |
 | `hyfull <gidx> <token>` | hy_v3 48 层完整前向 |
 | `selfcheck <gidx>` | 一次运行 C1-C5 自洽性契约 |
-| `discover --root <dir>` | 扫描 GGUF 目录并生成 catalog |
+| `discover --roots <a;b> --gidx-dir <dir> --out <file>` | 扫描多个根目录的 GGUF，关联 GIDX 索引，写出 catalog |
 | `serve --catalog <path> --host <addr> --port <n> --idle-unload <sec>` | 零预加载 HTTP 服务；按请求唤醒模型，空闲释放 |
 | `full <snapshot> <prompt> <tokenizer>` | MKW1 全量快照完整层前向 |
+| `wbscan --roots <a;b> --depth <n> --timeout <ms> --cache <file>` | 全盘模型检索：多盘符、限深、限时、结果落缓存 |
 
 ## 自洽性契约
 
@@ -228,6 +267,7 @@ SKIPPED 表示该架构的对应契约尚未定义；引擎不对其下结论，
 | gemma4 完整前向 | 30 层 RMS 0.98 → 4.85，无爆炸；top-10 随 token 变化 | `docs/evidence/gemma4-full-forward.log` |
 | hy-mt3 A/B/C | 大小精确匹配；路由有区分度；48 层前向跑通；`selfcheck` 全项 PASS | `docs/evidence/hy-mt3-batch-tests.md` |
 | qwen4exp 批次 D | 两分片 20.48 GB 匹配；GIDX、IQ1_S 切片、F32 路由与元数据 PASS | `docs/evidence/qwen4-batch-d.md` |
+| 工作台与 MoE 接入 | 全盘检索 99 个 GGUF / 53 个逻辑模型；hy-mt3 三级探测全 PASS 且服务生成 token；qwen4exp 元数据 PASS、端到端标未实现 | `docs/evidence/workbench-and-moe.log` |
 
 hy-mt3 Q4_K_M 为 19,502,694,048 字节。48 层前向单次约 48 s（层）+ 9 s（LM head），层 RMS 0.05 → 2.0 平滑无爆炸，两次不同 token 的 top-10 完全不同。批量复跑：
 

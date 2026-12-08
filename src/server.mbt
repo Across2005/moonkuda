@@ -163,7 +163,8 @@ fn models_json(models : Array[ModelEntry]) -> String {
       "\",\"quant\":\"" + srv_json_escape(m.quant) +
       "\",\"dim\":" + m.dim.to_string() +
       ",\"ctx\":" + m.ctx.to_string() +
-      ",\"snapshot_ready\":" + (if m.snapshot_ready { "true" } else { "false" }) + "}"
+      ",\"snapshot_ready\":" + (if m.snapshot_ready { "true" } else { "false" }) +
+      ",\"gidx_ready\":" + (if m.gidx.length() > 0 { "true" } else { "false" }) + "}"
   }
   out + "]}"
 }
@@ -181,10 +182,21 @@ fn health_json(models : Array[ModelEntry], active : BoundModel?) -> String {
   ",\"backend\":\"" + (if using_sim() { "sim" } else { "gpu" }) + "\"}"
 }
 
+///| GIDX-backed models run a single-token forward: cross-token KV is not
+///| carried yet, so only the top token is returned.
+fn gidx_single_token(gidx : String, prompt : Array[Int]) -> Array[Int] {
+  let out : Array[Int] = []
+  if prompt.length() == 0 { return out }
+  let toks = hyv3_top_tokens(gidx, prompt[0], 4)
+  if toks.length() > 0 { out.push(toks[0]) }
+  out
+}
+
 ///| Handle one request and write the response.
 ///| Returns (socket_ok, active_model) so the serve loop can keep the woken
 ///| model and release it after the dialog goes idle.
-pub fn handle_connection(sock : UInt64, models : Array[ModelEntry], bound : BoundModel?) -> (Bool, BoundModel?) {
+pub fn handle_connection(sock : UInt64, models : Array[ModelEntry], bound : BoundModel?,
+                         wb : WorkbenchConfig) -> (Bool, BoundModel?) {
   let buf = FixedArray::make(65536, b'\x00')
   let n = @ffi.moonku_sock_recv(sock, buf, buf.length())
   if n <= 0 { ignore(@ffi.moonku_sock_close(sock)); return (false, bound) }
@@ -197,7 +209,7 @@ pub fn handle_connection(sock : UInt64, models : Array[ModelEntry], bound : Boun
     return (ok, bound)
   }
   let active = ensure_bound(models, bound, request_model(req.body))
-  let path = req.path
+  let (path, params) = srv_split_query(req.path)
   if req.method == "OPTIONS" {
     let ok = send_all(sock, http_response("200 OK", "text/plain", ""))
     ignore(@ffi.moonku_sock_close(sock))
@@ -269,7 +281,11 @@ pub fn handle_connection(sock : UInt64, models : Array[ModelEntry], bound : Boun
           return (ok, active)
         }
         let (model, prompt, max_tokens, temperature, top_p, eos, stream) = reqp
-        let tokens = run_completion(b, prompt, max_tokens, temperature, top_p, eos)
+        let tokens = if b.gidx.length() > 0 {
+          gidx_single_token(b.gidx, prompt)
+        } else {
+          run_completion(b, prompt, max_tokens, temperature, top_p, eos)
+        }
         if stream {
           let mut sse = ""
           for t in tokens { sse = sse + sse_token_frame(model, t, false) }
@@ -282,7 +298,41 @@ pub fn handle_connection(sock : UInt64, models : Array[ModelEntry], bound : Boun
           ignore(@ffi.moonku_sock_close(sock))
           return (ok, active)
         }
-        resp = http_response("200 OK", "application/json", completion_json(model, tokens, stream))
+        let scope = if b.gidx.length() > 0 { "gidx-single-token" } else { "single-full-attention-layer" }
+        resp = http_response("200 OK", "application/json", completion_json(model, tokens, stream, scope))
+      }
+    }
+  } else if path == "/api/workbench/models" && req.method == "GET" {
+    let groups = wb_inventory(wb)
+    resp = http_response("200 OK", "application/json", wb_groups_json(groups, wb.preps))
+  } else if path == "/api/workbench/scan" && req.method == "POST" {
+    let roots = srv_param_roots(params)
+    let depth = srv_param_int(params, "depth", 0)
+    let timeout_ms = srv_param_int(params, "timeout_ms", 0)
+    let id = wb_start_scan(wb, roots, depth, timeout_ms)
+    resp = http_response("200 OK", "application/json",
+      "{\"id\":\"" + id + "\",\"status\":\"running\",\"roots\":" +
+      srv_string_array_json(roots) + "}")
+  } else if path.starts_with("/api/workbench/scan/") && req.method == "GET" {
+    let id = slice_str(path, "/api/workbench/scan/".length(), path.length())
+    resp = http_response("200 OK", "application/json", wb_scan_json(wb.scans, id))
+  } else if path == "/api/workbench/connect" && req.method == "POST" {
+    let target = srv_body_str(req.body, "path")
+    let level = srv_body_str(req.body, "level")
+    if target.length() == 0 {
+      resp = http_response("400 Bad Request", "application/json",
+        "{\"error\":{\"message\":\"connect needs a path field\",\"type\":\"invalid_request\"}}")
+    } else {
+      let t0 = @ffi.moonku_time_ms()
+      let raw = wb_connect(target, level, wb.preps, models)
+      let limit = if level == "meta" { 5 } else if level == "load" { 60 } else { 300 }
+      let elapsed = @ffi.moonku_time_ms() - t0
+      if elapsed > limit.to_int64() * 1000L {
+        resp = http_response("200 OK", "application/json",
+          "{\"level\":\"" + level + "\",\"status\":\"TIMEOUT\",\"ms\":" +
+          elapsed.to_string() + ",\"detail\":\"exceeded " + limit.to_string() + "s budget\"}")
+      } else {
+        resp = http_response("200 OK", "application/json", raw)
       }
     }
   } else {
@@ -303,7 +353,7 @@ fn host_bytes(host : String) -> FixedArray[Byte] {
 ///| Start the accept loop. Models are woken by requests and released when idle.
 ///| idle_exit_sec > 0 terminates the process after that many idle seconds.
 pub fn serve(port : Int, host : String, models : Array[ModelEntry],
-             idle_unload_sec : Int, idle_exit_sec : Int) -> Int {
+             idle_unload_sec : Int, idle_exit_sec : Int, wb : WorkbenchConfig) -> Int {
   let handles = FixedArray::make(1, 0UL)
   let hb = host_bytes(host)
   let rc = @ffi.moonku_sock_listen_at(handles, hb, host.length(), port, 16)
@@ -332,6 +382,7 @@ pub fn serve(port : Int, host : String, models : Array[ModelEntry],
       }
       None => ()
     }
+    wb_pump(wb)
     let clients = FixedArray::make(1, 0UL)
     let arc = @ffi.moonku_sock_accept_timeout(listener, clients, 1000)
     if arc == -3 { continue }
@@ -339,7 +390,7 @@ pub fn serve(port : Int, host : String, models : Array[ModelEntry],
       println("SERVE: accept error \{arc}")
       continue
     }
-    let (ok, next) = handle_connection(clients[0], models, active)
+    let (ok, next) = handle_connection(clients[0], models, active, wb)
     ignore(ok)
     active = next
     match active {
@@ -348,4 +399,116 @@ pub fn serve(port : Int, host : String, models : Array[ModelEntry],
     }
   }
   0
+}
+
+///| Split a request path into its path and decoded query parameters.
+fn srv_split_query(path : String) -> (String, Array[(String, String)]) {
+  let params : Array[(String, String)] = []
+  let q = find_char(path, 63)
+  if q < 0 { return (path, params) }
+  let base = slice_str(path, 0, q)
+  let query = slice_str(path, q + 1, path.length())
+  let mut start = 0
+  while start <= query.length() {
+    let rest = slice_str(query, start, query.length())
+    let amp = find_char(rest, 38)
+    let seg = if amp < 0 { rest } else { slice_str(rest, 0, amp) }
+    let eq = find_char(seg, 61)
+    if eq >= 0 {
+      params.push((srv_url_decode(slice_str(seg, 0, eq)), srv_url_decode(slice_str(seg, eq + 1, seg.length()))))
+    }
+    if amp < 0 { break }
+    start = start + amp + 1
+  }
+  (base, params)
+}
+
+///| Minimal percent-decoding for query and path values.
+fn srv_url_decode(s : String) -> String {
+  let mut out = ""
+  let mut i = 0
+  while i < s.length() {
+    let c = s[i].to_int()
+    if c == 37 && i + 2 < s.length() {
+      let h = srv_hex(s[i + 1].to_int())
+      let l = srv_hex(s[i + 2].to_int())
+      if h >= 0 && l >= 0 {
+        out = out + Char::from_int(h * 16 + l).to_string()
+        i = i + 3
+        continue
+      }
+    }
+    out = out + Char::from_int(c).to_string()
+    i = i + 1
+  }
+  out
+}
+
+fn srv_hex(code : Int) -> Int {
+  let v = code
+  if v >= 48 && v <= 57 { return v - 48 }
+  if v >= 65 && v <= 70 { return v - 55 }
+  if v >= 97 && v <= 102 { return v - 87 }
+  -1
+}
+
+fn srv_parse_int(s : String, fallback : Int) -> Int {
+  let t = s.trim()
+  if t.length() == 0 { return fallback }
+  let mut n = 0
+  let mut ok = false
+  for i in 0..<t.length() {
+    let c = t[i].to_int()
+    if c < 48 || c > 57 { return fallback }
+    n = n * 10 + (c - 48)
+    ok = true
+  }
+  if ok { n } else { fallback }
+}
+
+fn srv_param_int(params : Array[(String, String)], key : String, fallback : Int) -> Int {
+  for p in params {
+    if p.0 == key { return srv_parse_int(p.1, fallback) }
+  }
+  fallback
+}
+
+///| Scan roots: the roots parameter, or every fixed and removable drive.
+fn srv_param_roots(params : Array[(String, String)]) -> Array[String] {
+  let out : Array[String] = []
+  for p in params {
+    if p.0 != "roots" { continue }
+    let mut start = 0
+    let v = p.1
+    while start <= v.length() {
+      let rest = slice_str(v, start, v.length())
+      let sep = find_char(rest, 59)
+      let seg = if sep < 0 { rest } else { slice_str(rest, 0, sep) }
+      if seg.length() > 0 { out.push(seg) }
+      if sep < 0 { break }
+      start = start + sep + 1
+    }
+  }
+  if out.length() == 0 { return wb_drives() }
+  out
+}
+
+fn srv_string_array_json(items : Array[String]) -> String {
+  let mut out = "["
+  for i in 0..<items.length() {
+    if i > 0 { out = out + "," }
+    out = out + "\"" + srv_json_escape(items[i]) + "\""
+  }
+  out + "]"
+}
+
+///| Read one string field from a JSON request body.
+fn srv_body_str(body : String, key : String) -> String {
+  let parsed = @json.parse(body) catch {
+    (_ : @json.ParseError) => return ""
+  }
+  match parsed.value(key) {
+    Some(v) => match v { String(s) => s; _ => "" }
+    None => ""
+  }
 }

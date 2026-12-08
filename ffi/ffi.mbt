@@ -83,6 +83,14 @@ pub extern "C" fn moonku_read_file(path : FixedArray[Byte], path_len : Int,
 #borrow(path)
 pub extern "C" fn moonku_file_size(path : FixedArray[Byte], path_len : Int) -> Int64 = "moonku_file_size"
 
+///| Atomic file modification time (Unix epoch seconds).
+#borrow(path)
+pub extern "C" fn moonku_file_mtime(path : FixedArray[Byte], path_len : Int) -> Int64 = "moonku_file_mtime"
+
+///| Atomic drive-root enumeration. Writes "C:\;D:\" into out.
+#borrow(out)
+pub extern "C" fn moonku_list_drives(out : FixedArray[Byte], cap : Int) -> Int = "moonku_list_drives"
+
 ///| Atomic directory enumeration. Handles are UInt64 values, no policy in C.
 #borrow(out, path)
 pub extern "C" fn moonku_dir_open(out : FixedArray[UInt64], path : FixedArray[Byte], path_len : Int) -> Int = "moonku_dir_open"

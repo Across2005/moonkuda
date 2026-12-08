@@ -1,0 +1,72 @@
+# MoonKUDA workbench + MoE acceptance run
+date: 2026-12-08 10:01:21
+base: http://127.0.0.1:8642
+
+
+=== health ===
+{"status":"ok","models":7,"ready":2,"active_model":"hy-mt3-30b-a3b-hy-mt3-30b-a3b-q4km-gguf","backend":"gpu"}
+
+=== catalog models (gidx_ready) ===
+
+id                                                           arch     gidx_ready snapshot_ready
+--                                                           ----     ---------- --------------
+qwen3-8-0-8b-distill-qwen3-8-0-8b-distill-f16-gguf           qwen35        False          False
+qwen3-8-0-8b-distill-qwen3-8-0-8b-distill-q8-0-ollama40-gguf qwen35        False          False
+qwen3-8-0-8b-distill-qwen3-8-0-8b-distill-q8-0-gguf          qwen35        False           True
+qwen3-5-2b-qwen3-5-2b-q4-k-m-gguf                            qwen35        False           True
+hy-mt3-30b-a3b-hy-mt3-30b-a3b-q4km-gguf                      hy_v3          True          False
+qwen4-35b-a3b-qwen4-35b-a3b-iq1s-00001-of-00002-gguf         qwen4exp       True          False
+qwen4-35b-a3b-iq1s-00002-of-00002-gguf                                     False          False
+
+
+
+=== workbench inventory (cache) ===
+cached_read_ms=54 count=53
+
+group                              shards        size state           arch
+-----                              ------        ---- -----           ----
+gemma-4-26B-A4B-it-QAT-Q4_0             1 14439363264 forward-pending gemma4
+mmproj-gemma-4-26B-A4B-it-QAT-BF16      1  1194827840 meta-only       clip
+hy-mt3-30b-a3b-q4km                     1 19502694048 ready           hy_v3
+qwen4-35b-a3b-iq1s                      2 21272334624 forward-pending qwen4exp
+
+
+
+=== workbench scan (all drives, background) ===
+{"id":"scan-2","status":"running","roots":["C:\\","D:\\","E:\\"]}
+{"id":"scan-2","status":"running","dirs":301,"files":0,"found":0,"timed_out":false,"max_depth":6,"timeout_ms":120000,"roots":["C:\\","D:\\","E:\\"]}
+
+=== connectivity: hy-mt3 ===
+{"level":"meta","status":"PASS","ms":312,"detail":"arch=hy_v3 quant=F32 layers=48 moe=no"}
+{"level":"load","status":"PASS","ms":0,"detail":"gidx tensors=766 arch=hy_v3 layers=48"}
+{"level":"generate","status":"PASS","ms":41656,"detail":"tokens=[27978,7832,10461,8375,63765,61076,114271,29876,9831,32908]"}
+
+=== connectivity: qwen4exp (shard 1) ===
+{"level":"meta","status":"PASS","ms":343,"detail":"arch=qwen4exp quant=F32 layers=41 moe=no"}
+{"level":"generate","status":"UNIMPLEMENTED","ms":0,"detail":"unsupported ggml types in 234 tensor entries"}
+
+=== service: small model completion ===
+{"id":"cmpl-moonkuda","object":"text_completion","created":0,"model":"qwen3-8-0-8b-distill-qwen3-8-0-8b-distill-q8-0-gguf","choices":[{"index":0,"text":[9,5,6,15],"finish_reason":"stop"}],"usage":{"prompt_tokens":0,"completion_tokens":4},"engine_scope":"single-full-attention-layer","stream":false}
+
+=== service: hy-mt3 GIDX completion ===
+{"id":"cmpl-moonkuda","object":"text_completion","created":0,"model":"hy-mt3-30b-a3b-hy-mt3-30b-a3b-q4km-gguf","choices":[{"index":0,"text":[27978],"finish_reason":"stop"}],"usage":{"prompt_tokens":0,"completion_tokens":1},"engine_scope":"gidx-single-token","stream":false}
+{"status":"ok","models":7,"ready":2,"active_model":"hy-mt3-30b-a3b-hy-mt3-30b-a3b-q4km-gguf","backend":"gpu"}
+
+=== http semantics ===
+unknown_path_status=404
+ERR: 响应状态代码未指示成功: 503 (Service Unavailable)。
+options_status=200 cors=*
+
+=== console page ===
+ui_bytes=7395
+/api/workbench/models -> True
+/api/workbench/scan -> True
+/api/workbench/connect -> True
+全盘模型检索 -> True
+连通性 -> True
+可用性 -> True
+元数据可用·端到端未实现 -> True
+hardcoded_model_id=False
+
+=== done ===
+

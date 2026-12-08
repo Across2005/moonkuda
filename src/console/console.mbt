@@ -107,7 +107,85 @@ fn script() -> String {
   "setLog(id+' | HTTP '+r.status+' | '+(Date.now()-t)+'ms | '+JSON.stringify(j));load();" +
   "}catch(e){setLog(id+' | 失败: '+e)}" +
   "}" +
+  script_extra() +
   "load();setInterval(load,5000);"
+}
+
+fn script_extra() -> String {
+  let s =
+    #| async function scanDisk(){
+    #|   const btn=document.getElementById('wbscan');
+    #|   btn.disabled=true; btn.textContent='扫描中...';
+    #|   try{
+    #|     const r=await fetch('/api/workbench/scan',{method:'POST'});
+    #|     const j=await r.json();
+    #|     setLog('全盘扫描已启动: '+j.id+' 根目录 '+j.roots.join(', ')) ;
+    #|     pollScan(j.id);
+    #|   }catch(e){ setLog('扫描启动失败: '+e); }
+    #| }
+    #| async function pollScan(id){
+    #|   try{
+    #|     const r=await fetch('/api/workbench/scan/'+id);
+    #|     const j=await r.json();
+    #|     document.getElementById('wbprog').textContent='状态 '+j.status+' · 已扫目录 '+j.dirs+' · 扫描文件 '+j.files+' · 命中 '+j.found;
+    #|     if(j.status==='running'){ setTimeout(function(){pollScan(id);},1000); return; }
+    #|     const b=document.getElementById('wbscan'); b.disabled=false; b.textContent='检索全盘模型';
+    #|     loadDisk();
+    #|   }catch(e){ setLog('扫描状态读取失败: '+e); }
+    #| }
+    #| function humanSize(n){
+    #|   const u=['B','KB','MB','GB','TB']; let i=0; let v=Number(n);
+    #|   while(v>=1024 && i<u.length-1){ v=v/1024; i=i+1; }
+    #|   return v.toFixed(i===0?0:1)+' '+u[i];
+    #| }
+    #| async function loadDisk(){
+    #|   try{
+    #|     const r=await fetch('/api/workbench/models');
+    #|     const j=await r.json();
+    #|     const tb=document.getElementById('wbmodels');
+    #|     if(!j.models.length){ tb.innerHTML='<tr><td colspan="7" class="dim">尚无扫描结果，点击“检索全盘模型”开始</td></tr>'; return; }
+    #|     const rows=j.models.map(function(m){
+    #|       const cls=m.state==='ready'?'ok':(m.state==='meta-only'?'warn':(m.state==='forward-pending'?'warn':'bad'));
+    #|       const label=m.state==='ready'?'可生成':(m.state==='meta-only'?'仅元数据':(m.state==='forward-pending'?'元数据可用·端到端未实现':'不可读'));
+    #|       const shards=m.shards>1?m.shards+' 分片':'';
+    #|       const p=encodeURIComponent(m.path);
+    #|       return '<tr><td title="'+m.path+'">'+m.path+'</td><td>'+humanSize(m.size)+'</td><td>'+m.arch+'</td><td>'+m.quant+'</td><td>'+shards+'</td><td class="'+cls+'">'+label+'</td><td><button onclick="probe(decodeURIComponent(\''+p+'\'),\'meta\')">meta</button> <button onclick="probe(decodeURIComponent(\''+p+'\'),\'load\')">load</button> <button onclick="probe(decodeURIComponent(\''+p+'\'),\'generate\')">generate</button></td></tr>';
+    #|     });
+    #|     tb.innerHTML=rows.join('');
+    #|   }catch(e){ setLog('清单读取失败: '+e); }
+    #| }
+    #| async function probe(path,level){
+    #|   setLog(level+' 测试中: '+path);
+    #|   try{
+    #|     const r=await fetch('/api/workbench/connect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path:path,level:level})});
+    #|     const j=await r.json();
+    #|     setLog(level+' | '+j.status+' | '+j.ms+'ms | '+j.detail);
+    #|   }catch(e){ setLog(level+' | 失败: '+e+' | '+path); }
+    #| }
+    #| 
+    #|
+  s
+}
+
+///| Count how many times `sub` occurs in `s`.
+fn count_occurrences(s : String, sub : String) -> Int {
+  let n = sub.length()
+  if n == 0 { return 0 }
+  let mut count = 0
+  let mut i = 0
+  while i + n <= s.length() {
+    let mut hit = true
+    for j in 0..<n {
+      if s[i + j].to_int() != sub[j].to_int() { hit = false }
+    }
+    if hit {
+      count = count + 1
+      i = i + n
+    } else {
+      i = i + 1
+    }
+  }
+  count
 }
 
 fn head_cell(name : String) -> Html {
@@ -153,6 +231,23 @@ pub fn page() -> String {
       ]),
     ]),
   ])
+  let wb_card = el("div", [("class", "card")], [
+    el("div", [("class", "row")], [
+      el("h3", [], [txt("全盘模型检索")]),
+      el("button", [("id", "wbscan"), ("onclick", "scanDisk()")], [txt("检索全盘模型")]),
+    ]),
+    el("div", [("class", "dim"), ("id", "wbprog")], [txt("尚未扫描")]),
+    el("table", [], [
+      el("thead", [], [el("tr", [], [
+        head_cell("路径"), head_cell("大小"), head_cell("架构"), head_cell("量化"),
+        head_cell("分片"), head_cell("可用性"), head_cell("连通性"),
+      ])]),
+      el("tbody", [("id", "wbmodels")], [
+        el("tr", [], [el("td", [("colspan", "7"), ("class", "dim")],
+          [txt("尚无扫描结果，点击“检索全盘模型”开始")])]),
+      ]),
+    ]),
+  ])
   let log_card = el("div", [("class", "card")], [
     el("h3", [], [txt("最近检测")]),
     el("pre", [("id", "log")], [txt("点击模型右侧按钮进行唤醒测试")]),
@@ -162,7 +257,7 @@ pub fn page() -> String {
       el("h1", [], [txt("MoonKUDA Console")]),
       el("small", [], [txt("零预加载 / 请求唤醒 / 空闲释放 / MoonBit 内置")]),
     ]),
-    el("main", [], [status_card, models_card, log_card]),
+    el("main", [], [status_card, models_card, wb_card, log_card]),
     el("script", [], [raw(script())]),
   ])
   "<!doctype html>" + render(el("html", [("lang", "zh-CN")], [head, body]))
@@ -176,3 +271,45 @@ test "console is a MoonBit package with manual model scan" {
   assert_eq(p.contains("qwen3-8-0-8b"), false)
   assert_eq(p.contains("尚未检索"), true)
 }
+
+test "console exposes the workbench scan endpoint" {
+  let p = page()
+  assert_eq(p.contains("/api/workbench/scan"), true)
+  assert_eq(p.contains("scanDisk"), true)
+  assert_eq(p.contains("检索全盘模型"), true)
+}
+
+test "console exposes the workbench model list endpoint" {
+  let p = page()
+  assert_eq(p.contains("/api/workbench/models"), true)
+  assert_eq(p.contains("loadDisk"), true)
+  assert_eq(p.contains("id='wbmodels'"), true)
+}
+
+test "console exposes the three-level connectivity probes" {
+  let p = page()
+  assert_eq(p.contains("/api/workbench/connect"), true)
+  assert_eq(p.contains("probe("), true)
+  assert_eq(p.contains("meta"), true)
+  assert_eq(p.contains("load"), true)
+  assert_eq(p.contains("generate"), true)
+}
+
+test "console workbench table shows path size arch quant and state" {
+  let p = page()
+  assert_eq(p.contains("路径"), true)
+  assert_eq(p.contains("大小"), true)
+  assert_eq(p.contains("架构"), true)
+  assert_eq(p.contains("量化"), true)
+  assert_eq(p.contains("可用性"), true)
+  assert_eq(p.contains("连通性"), true)
+}
+
+test "console does not trigger a disk scan on page load" {
+  let p = page()
+  assert_eq(p.contains("load();setInterval(load,5000);"), true)
+  // scanDisk appears twice: the function definition and the button handler.
+  assert_eq(count_occurrences(p, "scanDisk"), 2)
+  assert_eq(count_occurrences(p, "loadDisk"), 2)
+}
+

@@ -364,6 +364,50 @@ int64_t moonku_file_size(const uint8_t *path, int path_len) {
     return (int64_t)n;
 }
 
+/* Atomic file modification time (Unix epoch seconds).
+ * Returns -1 on bad args, -2 when the file cannot be stat-ed. */
+int64_t moonku_file_mtime(const uint8_t *path, int path_len) {
+    if (!path || path_len <= 0 || path_len >= 32768) return -1;
+    char *p = (char *)malloc((size_t)path_len + 1);
+    if (!p) return -1;
+    memcpy(p, path, (size_t)path_len);
+    p[path_len] = '\0';
+    WIN32_FILE_ATTRIBUTE_DATA fd;
+    BOOL ok = GetFileAttributesExA(p, GetFileExInfoStandard, &fd);
+    free(p);
+    if (!ok) return -2;
+    ULARGE_INTEGER ull;
+    ull.LowPart = fd.ftLastWriteTime.dwLowDateTime;
+    ull.HighPart = fd.ftLastWriteTime.dwHighDateTime;
+    /* FILETIME counts 100ns ticks since 1601-01-01. */
+    return (int64_t)ull.QuadPart / 10000000LL - 11644473600LL;
+}
+
+/* Enumerate fixed and removable drive roots into out as "C:\;D:\".
+ * Returns byte count written, or negative on failure. */
+int moonku_list_drives(uint8_t *out, int cap) {
+    if (!out || cap <= 0) return -1;
+    char buf[1024];
+    DWORD n = GetLogicalDriveStringsA(sizeof(buf) - 1, buf);
+    if (n == 0 || n >= sizeof(buf)) return -2;
+    int used = 0;
+    char *p = buf;
+    while (*p) {
+        UINT type = GetDriveTypeA(p);
+        if (type == DRIVE_FIXED || type == DRIVE_REMOVABLE) {
+            int len = (int)strlen(p);
+            if (used + len + 1 > cap) break;
+            memcpy(out + used, p, (size_t)len);
+            used += len;
+            out[used++] = ';';
+        }
+        p += strlen(p) + 1;
+    }
+    if (used > 0) used -= 1;
+    out[used] = '\0';
+    return used;
+}
+
 /* ---- atomic directory enumeration ----
  * No filtering, no recursion, no policy — MoonBit decides what to keep.
  * Returns -1 on bad args, -2 when the directory cannot be opened. */

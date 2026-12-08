@@ -469,20 +469,13 @@ fn hv_lm_head(snap : LazySnapshot, hidden : Array[Float], top_n : Int) -> Array[
   out
 }
 
-///| Full 48-layer hy_v3 forward on raw GGUF weights, then top-k logits.
-pub fn run_hyv3_full_forward(gidx_path : String, tok : Int) -> Bool {
-  println("=== MoonKUDA hy_v3 full forward (direct GGUF, 48 layers) ===")
-  let so = load_gguf_direct(gidx_path)
-  guard so is Some(snap) else { println("HYFULL: cannot load GIDX"); return false }
-  println("MODEL: arch=\{snap.arch} layers=\{snap.layers} dim=\{snap.dim} " +
-          "heads=\{snap.n_heads}/\{snap.n_kv} hd=\{snap.head_dim} " +
-          "experts=\{snap.expert_count}/\{snap.expert_used} vocab=\{snap.vocab}")
-
+///| Run the whole hy_v3 stack for one token over direct GGUF weights.
+///| Returns (final hidden after output_norm, per-layer RMS samples).
+fn hyv3_forward(snap : LazySnapshot, tok : Int) -> (Array[Float], Array[Float])? {
   let h0 = gguf_emb_token(snap, tok)
-  guard h0 is Some(e0) else { println("HYFULL: cannot read embedding"); return false }
+  guard h0 is Some(e0) else { return None }
   let mut h = e0
   let kv = Array::make(2 * snap.n_kv * snap.head_dim * 8, (0.0 : Float))
-  let t0 = @ffi.moonku_time_ms()
   let norms : Array[Float] = []
   for layer in 0..<snap.layers {
     let ao = hv_attention_step(snap, layer, h, 0, kv, 8)
@@ -493,16 +486,41 @@ pub fn run_hyv3_full_forward(gidx_path : String, tok : Int) -> Bool {
       norms.push(@math.powf(ss / Float::from_int(h.length()), (0.5 : Float)))
     }
   }
-  let t1 = @ffi.moonku_time_ms()
-  println("LAYER RMS (every 6): \{norms}")
-  println("LAYERS: \{snap.layers} done in \{t1 - t0} ms")
-
-  let onw = match lazy_tensor(snap, "output_norm.weight") { Some(w) => w; None => return false }
+  let onw = match lazy_tensor(snap, "output_norm.weight") { Some(w) => w; None => return None }
   let fin = hv_zeros(snap.dim)
   let mut ss : Float = 0.0
   for i in 0..<snap.dim { ss = ss + h[i] * h[i] }
   let inv = Float::from_int(1) / @math.powf(ss / Float::from_int(snap.dim) + snap.eps, (0.5 : Float))
   for i in 0..<snap.dim { fin[i] = h[i] * inv * onw[i] }
+  Some((fin, norms))
+}
+
+///| Generate top tokens for one prompt token over direct GGUF weights.
+///| Used by the workbench connectivity probe and by GIDX model serving.
+pub fn hyv3_top_tokens(gidx_path : String, tok : Int, n : Int) -> Array[Int] {
+  let so = load_gguf_direct(gidx_path)
+  guard so is Some(snap) else { return [] }
+  let fo = hyv3_forward(snap, tok)
+  guard fo is Some((fin, _)) else { return [] }
+  hv_lm_head(snap, fin, n)
+}
+
+///| Full 48-layer hy_v3 forward on raw GGUF weights, then top-k logits.
+pub fn run_hyv3_full_forward(gidx_path : String, tok : Int) -> Bool {
+  println("=== MoonKUDA hy_v3 full forward (direct GGUF, 48 layers) ===")
+  let so = load_gguf_direct(gidx_path)
+  guard so is Some(snap) else { println("HYFULL: cannot load GIDX"); return false }
+  println("MODEL: arch=\{snap.arch} layers=\{snap.layers} dim=\{snap.dim} " +
+          "heads=\{snap.n_heads}/\{snap.n_kv} hd=\{snap.head_dim} " +
+          "experts=\{snap.expert_count}/\{snap.expert_used} vocab=\{snap.vocab}")
+
+  let t0 = @ffi.moonku_time_ms()
+  let fo = hyv3_forward(snap, tok)
+  guard fo is Some((fin, norms)) else { println("HYFULL: forward failed"); return false }
+  let t1 = @ffi.moonku_time_ms()
+  println("LAYER RMS (every 6): \{norms}")
+  println("LAYERS: \{snap.layers} done in \{t1 - t0} ms")
+
   let mut mn = fin[0]
   let mut mx = fin[0]
   var finite = true

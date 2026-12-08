@@ -26,6 +26,7 @@ pub struct ModelEntry {
   is_moe : Bool
   snapshot : String
   snapshot_ready : Bool
+  gidx : String
 }
 
 fn cat_path_bytes(path : String) -> FixedArray[Byte] {
@@ -186,7 +187,7 @@ pub fn inspect_model(path : String, snapshot_root : String) -> ModelEntry? {
     eos: info.eos, bos: info.bos,
     expert_count: info.expert_count, expert_used: info.expert_used,
     ffn_exp: info.ffn_exp, is_moe: info.is_moe,
-    snapshot: snap, snapshot_ready: snap_size > 0,
+    snapshot: snap, snapshot_ready: snap_size > 0, gidx: "",
   })
 }
 
@@ -237,7 +238,41 @@ fn entry_json(e : ModelEntry) -> String {
   ",\"ffn_exp\":" + e.ffn_exp.to_string() +
   ",\"is_moe\":" + (if e.is_moe { "true" } else { "false" }) +
   ",\"snapshot\":\"" + json_escape(e.snapshot) +
-  "\",\"snapshot_ready\":" + (if e.snapshot_ready { "true" } else { "false" }) + "}"
+  "\",\"snapshot_ready\":" + (if e.snapshot_ready { "true" } else { "false" }) +
+  ",\"gidx\":\"" + json_escape(e.gidx) + "\"}"
+}
+
+///| Attach GIDX indexes to the catalog entries whose GGUF they point at.
+///| A GIDX records its own GGUF path, so matching is by path, not by name.
+pub fn apply_gidx(models : Array[ModelEntry], gidx_dir : String) -> Array[ModelEntry] {
+  if gidx_dir.length() == 0 { return models }
+  let files : Array[String] = []
+  scan_ext(gidx_dir, 2, ".gidx", files)
+  let out : Array[ModelEntry] = []
+  for e in models { out.push(e) }
+  for f in files {
+    if !f.to_lower().ends_with(".gidx") { continue }
+    match load_gguf_direct(f) {
+      None => ()
+      Some(s) => {
+        for i in 0..<out.length() {
+          if wb_norm_path(out[i].gguf) == wb_norm_path(s.path) {
+            let e = out[i]
+            out[i] = {
+              key: e.key, label: e.label, gguf: e.gguf, arch: e.arch, quant: e.quant,
+              dim: e.dim, ffn: e.ffn, n_heads: e.n_heads, n_kv_heads: e.n_kv_heads,
+              head_dim: e.head_dim, layers: e.layers, full_attn: e.full_attn, eps: e.eps,
+              ctx: e.ctx, tok_count: e.tok_count, merge_count: e.merge_count,
+              eos: e.eos, bos: e.bos, expert_count: e.expert_count,
+              expert_used: e.expert_used, ffn_exp: e.ffn_exp, is_moe: e.is_moe,
+              snapshot: e.snapshot, snapshot_ready: e.snapshot_ready, gidx: f,
+            }
+          }
+        }
+      }
+    }
+  }
+  out
 }
 
 ///| Serialize the catalog. `roots` is the list of scanned directories.
@@ -253,4 +288,49 @@ pub fn catalog_json(roots : Array[String], models : Array[ModelEntry]) -> String
     out = out + entry_json(models[i])
   }
   out + "]}"
+}
+
+///| True when `name` ends with `ext` (case-insensitive).
+fn ends_with_ext(name : String, ext : String) -> Bool {
+  let n = name.length()
+  let m = ext.length()
+  if m == 0 || n < m { return false }
+  let l = name.to_lower()
+  let e = ext.to_lower()
+  for i in 0..<m {
+    if l[n - m + i].to_int() != e[i].to_int() { return false }
+  }
+  true
+}
+
+///| Recursively collect files whose name ends with `ext` (for example
+///| ".gidx"). `scan_root` only collects .gguf files, so indexes need
+///| their own traversal.
+pub fn scan_ext(root : String, max_depth : Int, ext : String, out : Array[String]) -> Unit {
+  scan_dir_ext(root, max_depth, ext, out)
+}
+
+fn scan_dir_ext(dir : String, depth : Int, ext : String, out : Array[String]) -> Unit {
+  if depth < 0 { return }
+  let handles = FixedArray::make(1, 0UL)
+  let rc = @ffi.moonku_dir_open(handles, cat_path_bytes(dir), dir.length())
+  if rc != 0 { return }
+  let h = handles[0]
+  let namebuf = FixedArray::make(512, b'\x00')
+  let isdir = FixedArray::make(1, 0)
+  while true {
+    let n = @ffi.moonku_dir_next(h, namebuf, namebuf.length(), isdir)
+    if n <= 0 { break }
+    let mut name = ""
+    for i in 0..<n { name = name + Char::from_int(namebuf[i].to_int()).to_string() }
+    if name == "." || name == ".." { continue }
+    if name.length() > 0 && name[0].to_int() == 46 { continue }
+    let full = join_path(dir, name)
+    if isdir[0] == 1 {
+      scan_dir_ext(full, depth - 1, ext, out)
+    } else if ends_with_ext(name, ext) {
+      out.push(full)
+    }
+  }
+  ignore(@ffi.moonku_dir_close(h))
 }

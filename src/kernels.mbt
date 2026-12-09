@@ -249,11 +249,11 @@ pub const PTX_GEMV : String =
 ///| Compute grid size for a 1D kernel with 256 threads per block.
 pub fn grid_1d(n : Int, block : Int) -> UInt {
   let blocks = (n + block - 1) / block
-  blocks.to_uint()
+  blocks.reinterpret_as_uint()
 }
 
 ///| Kernel kind enum for catalog lookup.
-#derive(Show, Eq)
+#derive(Debug, Eq)
 pub enum KernelKind {
   VecAdd
   VecMul

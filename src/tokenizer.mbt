@@ -42,24 +42,24 @@ pub fn load_tokenizer(path : String, cap : Int) -> Tokenizer {
   let p = tk_path_bytes(path)
   let sz = @ffi.moonku_file_size(p, path.length())
   if sz <= 0 || sz > cap.to_int64() {
-    return { tokens: [], token_ids: Map::new(), merge_ranks: Map::new(),
+    return { tokens: [], token_ids: Map([], capacity=8), merge_ranks: Map([], capacity=8),
       bos: 0, eos: 0, ok: false, note: "file missing or too large" }
   }
   let buf = FixedArray::make(sz.to_int(), b'\x00')
   if @ffi.moonku_read_file(p, path.length(), buf, sz.to_int()) != sz.to_int() {
-    return { tokens: [], token_ids: Map::new(), merge_ranks: Map::new(),
+    return { tokens: [], token_ids: Map([], capacity=8), merge_ranks: Map([], capacity=8),
       bos: 0, eos: 0, ok: false, note: "read failed" }
   }
   if sz.to_int() < 24 || buf[0].to_int() != 77 || buf[1].to_int() != 75 ||
      buf[2].to_int() != 84 || buf[3].to_int() != 49 {
-    return { tokens: [], token_ids: Map::new(), merge_ranks: Map::new(),
+    return { tokens: [], token_ids: Map([], capacity=8), merge_ranks: Map([], capacity=8),
       bos: 0, eos: 0, ok: false, note: "bad magic" }
   }
-  var pos = 8
+  let mut pos = 8
   let n_tokens = rd_u64(buf, pos)
   pos = pos + 8
   let tokens : Array[String] = []
-  let ids : Map[String, Int] = Map::new()
+  let ids : Map[String, Int] = Map([], capacity=8)
   for _ in 0..<n_tokens {
     let len = tk_rd_u32(buf, pos)
     pos = pos + 4
@@ -70,7 +70,7 @@ pub fn load_tokenizer(path : String, cap : Int) -> Tokenizer {
   }
   let n_merges = rd_u64(buf, pos)
   pos = pos + 8
-  let ranks : Map[String, Int] = Map::new()
+  let ranks : Map[String, Int] = Map([], capacity=8)
   for i in 0..<n_merges {
     let len = tk_rd_u32(buf, pos)
     pos = pos + 4
@@ -96,7 +96,7 @@ pub fn encode(tk : Tokenizer, text : String) -> Array[Int] {
   // text must be encoded to UTF-8 bytes first (one vocab entry per byte).
   let mut pieces : Array[String] = []
   for b in tk_utf8_bytes(text) {
-    let ch = Char::from_int(tk_byte_to_unicode(b)).to_string()
+    let ch = (tk_byte_to_unicode(b)).unsafe_to_char().to_string()
     if tk.token_ids.contains(ch) { pieces.push(ch) }
   }
   // greedily merge adjacent pairs using the lowest merge rank
@@ -201,20 +201,20 @@ fn tk_utf8_string(bytes : Array[Int]) -> String {
   while i < bytes.length() {
     let b0 = bytes[i]
     if b0 < 0x80 {
-      out = out + Char::from_int(b0).to_string()
+      out = out + (b0).unsafe_to_char().to_string()
       i = i + 1
     } else if b0 >= 0xC0 && b0 < 0xE0 && i + 1 < bytes.length() {
       let cp = ((b0 & 0x1F) << 6) | (bytes[i + 1] & 0x3F)
-      out = out + Char::from_int(cp).to_string()
+      out = out + (cp).unsafe_to_char().to_string()
       i = i + 2
     } else if b0 >= 0xE0 && b0 < 0xF0 && i + 2 < bytes.length() {
       let cp = ((b0 & 0x0F) << 12) | ((bytes[i + 1] & 0x3F) << 6) | (bytes[i + 2] & 0x3F)
-      out = out + Char::from_int(cp).to_string()
+      out = out + (cp).unsafe_to_char().to_string()
       i = i + 3
     } else if b0 >= 0xF0 && i + 3 < bytes.length() {
       let cp = ((b0 & 0x07) << 18) | ((bytes[i + 1] & 0x3F) << 12) |
         ((bytes[i + 2] & 0x3F) << 6) | (bytes[i + 3] & 0x3F)
-      out = out + Char::from_int(cp).to_string()
+      out = out + (cp).unsafe_to_char().to_string()
       i = i + 4
     } else {
       out = out + "\u{FFFD}"

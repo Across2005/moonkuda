@@ -2,7 +2,7 @@
 ///| the C stub only provides accept/recv/send/close atoms.
 
 pub struct HttpRequest {
-  method : String
+  http_method : String
   path : String
   body : String
   ok : Bool
@@ -10,7 +10,7 @@ pub struct HttpRequest {
 
 fn bytes_to_string(buf : FixedArray[Byte], n : Int) -> String {
   let mut s = ""
-  for i in 0..<n { s = s + Char::from_int(buf[i].to_int()).to_string() }
+  for i in 0..<n { s = s + (buf[i].to_int()).unsafe_to_char().to_string() }
   s
 }
 
@@ -57,7 +57,7 @@ pub fn parse_request(buf : FixedArray[Byte], n : Int) -> HttpRequest {
   let text = bytes_to_string(buf, n)
   let split = find_sub(text, "\r\n\r\n")
   if split < 0 {
-    return { method: "", path: "", body: "", ok: false }
+    return { http_method: "", path: "", body: "", ok: false }
   }
   let head = slice_str(text, 0, split)
   let body = slice_str(text, split + 4, n)
@@ -66,14 +66,14 @@ pub fn parse_request(buf : FixedArray[Byte], n : Int) -> HttpRequest {
   let trimmed = trim_str(first)
   let sp = find_char(trimmed, 32)
   if sp < 0 {
-    return { method: "", path: "", body: "", ok: false }
+    return { http_method: "", path: "", body: "", ok: false }
   }
-  let method = slice_str(trimmed, 0, sp)
+  let http_method = slice_str(trimmed, 0, sp)
   let rest = slice_str(trimmed, sp + 1, trimmed.length())
   let sp2 = find_char(rest, 32)
   let path = if sp2 < 0 { rest } else { slice_str(rest, 0, sp2) }
   {
-    method: trim_str(method), path: trim_str(path),
+    http_method: trim_str(http_method), path: trim_str(path),
     body, ok: true,
   }
 }
@@ -81,7 +81,7 @@ pub fn parse_request(buf : FixedArray[Byte], n : Int) -> HttpRequest {
 fn slice_str(s : String, from : Int, to : Int) -> String {
   let mut out = ""
   let end = if to < s.length() { to } else { s.length() }
-  for i in from..<end { out = out + Char::from_int(s[i].to_int()).to_string() }
+  for i in from..<end { out = out + (s[i].to_int()).unsafe_to_char().to_string() }
   out
 }
 
@@ -125,7 +125,7 @@ fn srv_json_escape(s : String) -> String {
     } else if c == 10 {
       out = out + "\\n"
     } else {
-      out = out + Char::from_int(c).to_string()
+      out = out + (c).unsafe_to_char().to_string()
     }
   }
   out
@@ -170,7 +170,7 @@ fn models_json(models : Array[ModelEntry]) -> String {
 }
 
 fn health_json(models : Array[ModelEntry], active : BoundModel?) -> String {
-  var ready = 0
+  let mut ready = 0
   for m in models { if m.snapshot_ready { ready = ready + 1 } }
   let active_key = match active {
     Some(b) => b.entry.key
@@ -188,9 +188,11 @@ fn srv_completion_reply(b : BoundModel, model : String, prompt : Array[Int],
                         eos : Int, stream : Bool) -> String {
   let gen = if b.gidx.length() > 0 {
     let t0 = @ffi.moonku_time_ms()
-    let toks = gidx_single_token(b.gidx, prompt)
+    // Cross-token KV is carried now: the whole prompt is prefilled and each
+    // sampled token is fed back as the next position.
+    let toks = hyv3_generate(b.gidx, prompt, max_tokens)
     let ms = @ffi.moonku_time_ms() - t0
-    { tokens: toks, ms, bytes_per_token: 0L, scope: "gidx-single-token" }
+    { tokens: toks, ms, bytes_per_token: 0L, scope: "gidx-multi-token" }
   } else {
     run_completion_timed(b, prompt, max_tokens, temperature, top_p, eos)
   }
@@ -206,16 +208,6 @@ fn srv_completion_reply(b : BoundModel, model : String, prompt : Array[Int],
   }
   http_response("200 OK", "application/json",
     completion_json(model, tokens, stream, gen.scope, gen.ms, gen.bytes_per_token))
-}
-
-///| GIDX-backed models run a single-token forward: cross-token KV is not
-///| carried yet, so only the top token is returned.
-fn gidx_single_token(gidx : String, prompt : Array[Int]) -> Array[Int] {
-  let out : Array[Int] = []
-  if prompt.length() == 0 { return out }
-  let toks = hyv3_top_tokens(gidx, prompt[0], 4)
-  if toks.length() > 0 { out.push(toks[0]) }
-  out
 }
 
 ///| Handle one request and write the response.
@@ -236,7 +228,7 @@ pub fn handle_connection(sock : UInt64, models : Array[ModelEntry], bound : Boun
   }
   let active = ensure_bound(models, bound, request_model(req.body))
   let (path, params) = srv_split_query(req.path)
-  if req.method == "OPTIONS" {
+  if req.http_method == "OPTIONS" {
     let ok = send_all(sock, http_response("200 OK", "text/plain", ""))
     ignore(@ffi.moonku_sock_close(sock))
     return (ok, active)
@@ -244,14 +236,14 @@ pub fn handle_connection(sock : UInt64, models : Array[ModelEntry], bound : Boun
   let mut resp = ""
   if path == "/ui" || path == "/" {
     resp = http_response("200 OK", "text/html; charset=utf-8", @console.page())
-  } else if path == "/health" && req.method == "GET" {
+  } else if path == "/health" && req.http_method == "GET" {
     resp = http_response("200 OK", "application/json", health_json(models, active))
-  } else if (path == "/v1/models" || path == "/models") && req.method == "GET" {
+  } else if (path == "/v1/models" || path == "/models") && req.http_method == "GET" {
     resp = http_response("200 OK", "application/json", models_json(models))
   } else if path == "/v1/models" || path == "/models" {
     resp = http_response("405 Method Not Allowed", "application/json",
-      "{\"error\":{\"message\":\"method not allowed\",\"type\":\"invalid_request\"}}")
-  } else if (path == "/v1/chat/completions" || path == "/chat/completions") && req.method == "POST" {
+      "{\"error\":{\"message\":\"http_method not allowed\",\"type\":\"invalid_request\"}}")
+  } else if (path == "/v1/chat/completions" || path == "/chat/completions") && req.http_method == "POST" {
     match parse_chat(req.body) {
       None => {
         resp = http_response("400 Bad Request", "application/json",
@@ -292,7 +284,7 @@ pub fn handle_connection(sock : UInt64, models : Array[ModelEntry], bound : Boun
         }
       }
     }
-  } else if (path == "/v1/completions" || path == "/completions") && req.method == "POST" {
+  } else if (path == "/v1/completions" || path == "/completions") && req.http_method == "POST" {
     match parse_completion(req.body) {
       None => {
         // OpenAI clients often send a text prompt; accept that shape too.
@@ -332,10 +324,10 @@ pub fn handle_connection(sock : UInt64, models : Array[ModelEntry], bound : Boun
         resp = srv_completion_reply(b, model, prompt, max_tokens, temperature, top_p, eos, stream)
       }
     }
-  } else if path == "/api/workbench/models" && req.method == "GET" {
+  } else if path == "/api/workbench/models" && req.http_method == "GET" {
     let groups = wb_inventory(wb)
     resp = http_response("200 OK", "application/json", wb_groups_json(groups, wb.preps))
-  } else if path == "/api/workbench/scan" && req.method == "POST" {
+  } else if path == "/api/workbench/scan" && req.http_method == "POST" {
     let roots = srv_param_roots(params)
     let depth = srv_param_int(params, "depth", 0)
     let timeout_ms = srv_param_int(params, "timeout_ms", 0)
@@ -343,10 +335,10 @@ pub fn handle_connection(sock : UInt64, models : Array[ModelEntry], bound : Boun
     resp = http_response("200 OK", "application/json",
       "{\"id\":\"" + id + "\",\"status\":\"running\",\"roots\":" +
       srv_string_array_json(roots) + "}")
-  } else if path.starts_with("/api/workbench/scan/") && req.method == "GET" {
+  } else if path.has_prefix("/api/workbench/scan/") && req.http_method == "GET" {
     let id = slice_str(path, "/api/workbench/scan/".length(), path.length())
     resp = http_response("200 OK", "application/json", wb_scan_json(wb.scans, id))
-  } else if path == "/api/workbench/connect" && req.method == "POST" {
+  } else if path == "/api/workbench/connect" && req.http_method == "POST" {
     let target = srv_body_str(req.body, "path")
     let level = srv_body_str(req.body, "level")
     if target.length() == 0 {
@@ -463,12 +455,12 @@ fn srv_url_decode(s : String) -> String {
       let h = srv_hex(s[i + 1].to_int())
       let l = srv_hex(s[i + 2].to_int())
       if h >= 0 && l >= 0 {
-        out = out + Char::from_int(h * 16 + l).to_string()
+        out = out + (h * 16 + l).unsafe_to_char().to_string()
         i = i + 3
         continue
       }
     }
-    out = out + Char::from_int(c).to_string()
+    out = out + (c).unsafe_to_char().to_string()
     i = i + 1
   }
   out
@@ -537,7 +529,7 @@ fn srv_body_str(body : String, key : String) -> String {
   let parsed = @json.parse(body) catch {
     (_ : @json.ParseError) => return ""
   }
-  match parsed.value(key) {
+  match (if parsed is Object(__obj) { __obj.get(key) } else { None }) {
     Some(v) => match v { String(s) => s; _ => "" }
     None => ""
   }

@@ -1,0 +1,16 @@
+# MoonKUDA service-path MVP evidence (2026-12-10)
+# model=qwen3-8-0-8b-distill-qwen3-8-0-8b-distill-q8-0-gguf  path=POST /v1/completions (text prompt)  temperature=0  max_tokens=4
+# backend={"status":"ok","models":7,"ready":2,"active_model":"","backend":"gpu"}
+ROUND1 prompt='The capital of France is' tokens=[11751,11,321,279] engine_scope=full-stack elapsed_ms=70703
+ROUND2 prompt='The capital of France is' tokens=[11751,11,321,279] engine_scope=full-stack elapsed_ms=75908
+DETERMINISM prompt='The capital of France is' PASS (identical)
+ROUND1 prompt='The capital of Japan is' tokens=[25358,11,321,279] engine_scope=full-stack elapsed_ms=69059
+ROUND2 prompt='The capital of Japan is' tokens=[25358,11,321,279] engine_scope=full-stack elapsed_ms=69491
+DETERMINISM prompt='The capital of Japan is' PASS (identical)
+ROUND1 prompt='The capital of Germany is' tokens=[19241,13,198,760] engine_scope=full-stack elapsed_ms=69736
+ROUND2 prompt='The capital of Germany is' tokens=[19241,13,198,760] engine_scope=full-stack elapsed_ms=74398
+DETERMINISM prompt='The capital of Germany is' PASS (identical)
+ROUND1 prompt='2 + 2 =' tokens=[220,19,271,248068] engine_scope=full-stack elapsed_ms=68680
+ROUND2 prompt='2 + 2 =' tokens=[220,19,271,248068] engine_scope=full-stack elapsed_ms=73820
+DETERMINISM prompt='2 + 2 =' PASS (identical)
+RESULT fail=0

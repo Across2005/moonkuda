@@ -63,7 +63,7 @@ fn copy_fa(a : FixedArray[Float]) -> FixedArray[Float] {
   r
 }
 
-fn grid_i(n : Int) -> UInt { ((n + 255) / 256).to_uint() }
+fn grid_i(n : Int) -> UInt { ((n + 255) / 256).reinterpret_as_uint() }
 
 fn load_func(kind : KernelKind) -> UInt64 {
   let mo = FixedArray::make(1, 0UL)
@@ -208,7 +208,7 @@ fn e_gemv(e : Engine, mat : Tensor, x : Tensor, y : Tensor, k : Int) -> Unit {
   } else {
     dispatch(e.f_gemv, y,
       [ku_handle(mat.id), ku_handle(x.id), ku_handle(y.id), k.to_uint64()],
-      y.n.to_uint(), 32U)
+      y.n.reinterpret_as_uint(), 32U)
   }
 }
 
@@ -243,8 +243,8 @@ fn engine_forward(e : Engine, inp : BlockInputs, dim : Int, ffn : Int, seq : Int
   let t_wg = keep(pool, inp.wg)
   let t_wu = keep(pool, inp.wu)
   let t_wd = keep(pool, inp.wd)
-  let t_kc = keep(pool, inp.kc)
-  let t_vct = keep(pool, inp.vct)
+  ignore(keep(pool, inp.kc))
+  ignore(keep(pool, inp.vct))
   let t_cos = keep(pool, inp.cos)
   let t_sin = keep(pool, inp.sin)
 

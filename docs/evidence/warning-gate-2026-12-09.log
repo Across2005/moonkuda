@@ -1,0 +1,71 @@
+# MoonKUDA S6 警告清零 + deny-warn 门禁（2026-12-09）
+
+目标：`moon check --target native --deny-warn` 退出码 0（0 warning / 0 error），并用可复跑脚本守住。
+
+## 起始状态
+
+- `moon check --target native` = 0 error / **183 warnings**
+- 构成：deprecated 101（unsafe_to_char 33、json obj.get 17、Show→Debug 16、reinterpret_as_uint 11、Map::new 8、ends_with 5、as_array 4、is Some 4、is None 1、starts_with 2）、deprecated_syntax 50（`var` 48 + `derive(Show)` 2）、unused_value 15、reserved_keyword 9（`method` 6 + `ref` 3）、unused_field 6、unused_constructor 2
+
+## 改写规则（语义保持，逐类可判定）
+
+| 类 | 改法 | 依据 |
+| --- | --- | --- |
+| `Char::from_int(X)` | `(X).unsafe_to_char()` | 两者同为 `%char_from_int` intrinsic，字节语义一致 |
+| `Int32::to_uint()` | `.reinterpret_as_uint()` | 同为 `%i32.to_u32_reinterpret`；仅按编译器精确列位替换，UInt16/UInt64/Float 保留原调用 |
+| `.ends_with()` / `.starts_with()` | `.has_suffix()` / `.has_prefix()` | 官方弃用替代 |
+| `Json::value(k)` | `(if j is Object(o) { o.get(k) } else { None })` | 编译器给出的建议写法 |
+| `Json::as_array()` | `(if j is Array(a) { Some(a) } else { None })` | 同上 |
+| `Option.is_some()` | `x is Some(_)` | 编译器建议；`is_none()` → `x is None` |
+| `Map::new()` | `Map([], capacity=8)` | 默认容量同为 8 |
+| Show→Debug（集合插值） | `@debug.to_string(x)` | `Show for Array/Option/tuple` 已弃用；Debug 渲染输出一致 |
+| `derive(Show)` | `derive(Debug)` | 官方弃用替代 |
+| `var x =` | `let mut x =` | 官方弃用替代，保留可变语义 |
+| 保留字 `method` / `ref` | `http_method` / `ref_path` | `method`/`ref` 为 MoonBit 保留字 |
+| 未读字段 | 加 `_` 前缀（保留数据）或直接删除（死字段） | `RuntimeConfig.eos_token` 经核实为死字段（EOS 实际走 `SamplingParams.eos_token` → `Sequence.eos_token`），故删除并清理 `service_runtime` 参数 |
+| 未用常量 / 参数 | `_` 前缀 | 保留可读性与取值 |
+| 未用构造器 | 删除 `ObjKind.Stream` / `Event` | 引擎不管理 CUDA stream/event，注释已说明 |
+
+## 关键坑（本次踩到并修正）
+
+1. **行尾**：仓库为 CRLF/LF 混合；首版脚本用文本模式读写，把 6 个 CRLF 文件整体改成 LF，diff 显示全文重写。改为按字节读写 + 只改目标行，diff 从 2791 行降到 220 行。
+2. **`.to_uint()` 不是全局可替换**：只有 `Int32::to_uint` 弃用；UInt16/UInt32/UInt64/Float 各有自己的 `to_uint`。首版全局替换产生 9 个编译错误，改为按编译器诊断的精确列位替换。
+3. **批量替换会误伤同名键**：`eos_token` 同时存在于 `RuntimeConfig`（死字段）与 `SamplingParams`（活字段），批量改名导致 36 个编译错误。最终按结构体逐处判定，死字段删除、活字段保留。
+4. **`keep()` 有副作用**：block.mbt 的 `t_kc`/`t_vct` 绑定未使用，但 `keep()` 会分配显存并入池。改用 `ignore(keep(...))` 保留副作用，不删除调用。
+
+## 验收结果
+
+```
+$ pwsh tools/verify_warnings.ps1
+=== check --deny-warn (zero warnings, zero errors) ===
+GATE-OK: check --deny-warn exit=0
+=== test (all suites) ===
+Total tests: 58, passed: 58, failed: 0.
+GATE-OK: test exit=0
+=== self-test: a deliberate warning must fail the gate ===
+GATE-OK: self-test exit=1 (expected non-zero)
+=== result ===
+WARN-GATE: PASS
+```
+
+```
+$ pwsh tools/verify_all.ps1
+STAGE-OK: warning gate / build / selfcheck / bench
+VERIFY-ALL: PASS   (exit=0)
+```
+
+## 行为回归（关键：警告清理不得改变引擎数值行为）
+
+| 检查 | 清理后实测 | 历史证据（quality-fixes-2026-12-08.log） | 结论 |
+| --- | --- | --- | --- |
+| 0.8B bench first_token_ids | `[22803,16212,93900,72,92870]` | `[22803,16212,93900,72,92870]` | 一致 |
+| 2B bench first_token_ids | `[45,83055,21559,55,100498]` | `[45,83055,21559,55,100498]` | 一致 |
+| selfcheck C1–C5（hy_v3） | C1-META/C1-TENSORS/C2-DIMS/C3-REPLAY/C4-ROUTE/C5-FORWARD 全 PASS，SELF-CONTRACT: PASS | 同 | 一致 |
+| 单测 | 58/58 | 58/58 | 一致 |
+
+## 复跑方式
+
+```bash
+pwsh tools/verify_warnings.ps1     # 警告门禁（含红→绿自测）
+pwsh tools/verify_all.ps1          # 四阶段汇总回归
+```

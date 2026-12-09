@@ -8,7 +8,6 @@ struct RuntimeConfig {
   max_blocks : Int       // total KV blocks available
   temperature : Float    // default sampling temperature; 0 = greedy
   top_p : Float          // nucleus threshold; 1 = disabled
-  eos_token : Int        // stop token id
   seed : UInt64          // PRNG seed for reproducibility
 }
 
@@ -19,7 +18,6 @@ fn default_runtime() -> RuntimeConfig {
     max_blocks: 64,
     temperature: 0.0,
     top_p: 1.0,
-    eos_token: -1,
     seed: 12345UL,
   }
 }
@@ -115,12 +113,12 @@ fn Sampler::sample(self : Sampler, logits : FixedArray[Float],
   if n == 0 { return -1 }
   if p.temperature <= 0.0 { return argmax(logits) }
   let scaled : FixedArray[Float] = FixedArray::make(n, 0.0)
-  var mx : Float = logits[0]
+  let mut mx : Float = logits[0]
   for i in 1..<n { if logits[i] > mx { mx = logits[i] } }
   for i in 0..<n { scaled[i] = (logits[i] - mx) / p.temperature }
 
   let probs : FixedArray[Float] = FixedArray::make(n, 0.0)
-  var den : Float = 0.0
+  let mut den : Float = 0.0
   for i in 0..<n {
     let e = @math.expf(scaled[i])
     probs[i] = e
@@ -134,9 +132,9 @@ fn Sampler::sample(self : Sampler, logits : FixedArray[Float],
     let idx : Array[Int] = []
     for i in 0..<n { idx.push(i) }
     // insertion sort by descending probability (n is small: a vocab proxy here)
-    var a = 0
+    let mut a = 0
     while a < idx.length() {
-      var b = a + 1
+      let mut b = a + 1
       while b < idx.length() {
         if probs[idx[b]] > probs[idx[a]] {
           let t = idx[a]; idx[a] = idx[b]; idx[b] = t
@@ -145,15 +143,15 @@ fn Sampler::sample(self : Sampler, logits : FixedArray[Float],
       }
       a = a + 1
     }
-    var acc : Float = 0.0
-    var cut = idx.length()
+    let mut acc : Float = 0.0
+    let mut cut = idx.length()
     for k in 0..<idx.length() {
       acc = acc + probs[idx[k]]
       if acc >= p.top_p { cut = k + 1; break }
     }
     let valid : FixedArray[Bool] = FixedArray::make(n, false)
     for k in 0..<cut { valid[idx[k]] = true }
-    var vden : Float = 0.0
+    let mut vden : Float = 0.0
     for i in 0..<n {
       if !valid[i] { probs[i] = 0.0 } else { vden = vden + probs[i] }
     }
@@ -161,7 +159,7 @@ fn Sampler::sample(self : Sampler, logits : FixedArray[Float],
   }
 
   let r = self.rng.next_f32()
-  var cum : Float = 0.0
+  let mut cum : Float = 0.0
   for i in 0..<n {
     cum = cum + probs[i]
     if r < cum { return i }
@@ -235,12 +233,12 @@ test "validate_runtime rejects degenerate config" {
   assert_eq(validate_runtime(default_runtime()), 0)
   let bad_block : RuntimeConfig = {
     max_tokens: 8, block_size: 0, max_blocks: 4, temperature: 0.0,
-    top_p: 1.0, eos_token: -1, seed: 1UL,
+    top_p: 1.0, seed: 1UL,
   }
   assert_eq(validate_runtime(bad_block), -2)
   let bad_blocks : RuntimeConfig = {
     max_tokens: 8, block_size: 4, max_blocks: 0, temperature: 0.0,
-    top_p: 1.0, eos_token: -1, seed: 1UL,
+    top_p: 1.0, seed: 1UL,
   }
   assert_eq(validate_runtime(bad_blocks), -3)
 }
@@ -257,10 +255,10 @@ test "sampler survives empty logits and zero top_p" {
 }
 
 ///| Public constructors for the HTTP service layer.
-pub fn service_runtime(max_tokens : Int, eos_token : Int, seed : UInt64) -> RuntimeConfig {
+pub fn service_runtime(max_tokens : Int, seed : UInt64) -> RuntimeConfig {
   {
     max_tokens, block_size: 4, max_blocks: 64,
-    temperature: 0.0, top_p: 1.0, eos_token, seed,
+    temperature: 0.0, top_p: 1.0, seed,
   }
 }
 

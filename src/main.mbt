@@ -30,7 +30,7 @@ fn verify(label : String, got : FixedArray[Float], want : FixedArray[Float],
 }
 
 fn grid(n : Int) -> UInt {
-  ((n + 255) / 256).to_uint()
+  ((n + 255) / 256).reinterpret_as_uint()
 }
 
 fn cfg_grid(gx : UInt, params : FixedArray[UInt64]) -> LaunchCfg {
@@ -323,7 +323,7 @@ fn run_gemv(m : Int, k : Int, tol : Float) -> Bool {
       ku_handle(a_id[0]), ku_handle(x_id[0]), ku_handle(y_id[0]), k.to_uint64(),
     ])
     let cfg : LaunchCfg = {
-      gx: m.to_uint(), gy: 1U, gz: 1U, bx: 32U, by: 1U, bz: 1U, smem: 0U, params,
+      gx: m.reinterpret_as_uint(), gy: 1U, gz: 1U, bx: 32U, by: 1U, bz: 1U, smem: 0U, params,
     }
     check("\{label} launch", ku_launch(func_id[0], cfg))
     check("\{label} sync", ku_ctx_sync())
@@ -397,6 +397,16 @@ fn main {
     }
     return
   }
+  if cmd == "layerdump" {
+    let gidx = if args.length() > 2 { args[2] } else { "" }
+    let tok = if args.length() > 3 { parse_int_arg(args[3]) } else { 1 }
+    if gidx.length() == 0 {
+      println("LAYERDUMP: usage: moonkuda layerdump <model.gidx> [token_id]")
+    } else {
+      ignore(run_hyv3_layerdump(gidx, tok))
+    }
+    return
+  }
   if cmd == "ginfo" {
     let a = if args.length() > 2 { args[2] } else { "" }
     let ok = inspect_gidx(a)
@@ -432,11 +442,11 @@ fn main {
     }
   } else if cmd == "gcheck" {
     let gidx = if args.length() > 2 { args[2] } else { "" }
-    let ref = if args.length() > 3 { args[3] } else { "" }
-    if gidx.length() == 0 || ref.length() == 0 {
+    let ref_path = if args.length() > 3 { args[3] } else { "" }
+    if gidx.length() == 0 || ref_path.length() == 0 {
       println("GCHECK: usage: moonkuda gcheck <model.gidx> <ref-layer0.bin>")
     } else {
-      ignore(check_gguf_direct(gidx, ref))
+      ignore(check_gguf_direct(gidx, ref_path))
     }
   } else if cmd == "moe" {
     let snap_path = if args.length() > 2 { args[2] } else { "" }
@@ -460,16 +470,16 @@ fn main {
       ignore(run_full_forward(snap_path))
     }
   } else if cmd == "serve" {
-    var port = 8642
-    var host = "0.0.0.0"
-    var catalog_path = "E:/model/_snapshots/catalog.json"
-    var idle_unload = 300
-    var idle_exit = 0
-    var gidx_dir = "E:/A3.8/release/moonkuda/docs/evidence/moonkuda/weights"
-    var wb_cache = ""
-    var scan_depth = 6
-    var scan_timeout = 120000
-    var i = 2
+    let mut port = 8642
+    let mut host = "0.0.0.0"
+    let mut catalog_path = "E:/model/_snapshots/catalog.json"
+    let mut idle_unload = 300
+    let mut idle_exit = 0
+    let mut gidx_dir = "E:/A3.8/release/moonkuda/docs/evidence/moonkuda/weights"
+    let mut wb_cache = ""
+    let mut scan_depth = 6
+    let mut scan_timeout = 120000
+    let mut i = 2
     while i < args.length() {
       if args[i] == "--port" && i + 1 < args.length() {
         port = parse_int_arg(args[i + 1])
@@ -514,9 +524,9 @@ fn main {
     ignore(serve(port, host, models, idle_unload, idle_exit, wb))
   } else if cmd == "discover" {
     let roots : Array[String] = []
-    var gidx_dir = "E:/A3.8/release/moonkuda/docs/evidence/moonkuda/weights"
-    var out_path = ""
-    var i = 2
+    let mut gidx_dir = "E:/A3.8/release/moonkuda/docs/evidence/moonkuda/weights"
+    let mut out_path = ""
+    let mut i = 2
     while i < args.length() {
       if args[i] == "--root" && i + 1 < args.length() {
         roots.push(args[i + 1])
@@ -561,9 +571,9 @@ fn main {
     println("CATALOG: models=\{models.length()} bytes=\{json.length()} write_rc=\{rc} path=\{catalog_path}")
   } else if cmd == "bench" {
     let mut snap = ""
-    var bench_tokens = 16
-    var bench_rounds = 1
-    var i = 2
+    let mut bench_tokens = 16
+    let mut bench_rounds = 1
+    let mut i = 2
     while i < args.length() {
       if args[i] == "--tokens" && i + 1 < args.length() {
         bench_tokens = parse_int_arg(args[i + 1])
@@ -587,11 +597,11 @@ fn main {
       }
     }
   } else if cmd == "wbscan" {
-    var roots : Array[String] = []
-    var depth = 6
-    var timeout_ms = 120000
-    var cache = "E:/model/_snapshots/workbench-index.json"
-    var i = 2
+    let mut roots : Array[String] = []
+    let mut depth = 6
+    let mut timeout_ms = 120000
+    let mut cache = "E:/model/_snapshots/workbench-index.json"
+    let mut i = 2
     while i < args.length() {
       if args[i] == "--roots" && i + 1 < args.length() {
         for seg in split_semis(args[i + 1]) { roots.push(seg) }
@@ -635,7 +645,7 @@ fn split_semis(v : String) -> Array[String] {
       if cur.length() > 0 { out.push(cur) }
       cur = ""
     } else {
-      cur = cur + Char::from_int(c).to_string()
+      cur = cur + (c).unsafe_to_char().to_string()
     }
   }
   if cur.length() > 0 { out.push(cur) }
@@ -651,6 +661,6 @@ fn dir_of(path : String) -> String {
   }
   if last <= 0 { return "." }
   let mut out = ""
-  for i in 0..<last { out = out + Char::from_int(path[i].to_int()).to_string() }
+  for i in 0..<last { out = out + (path[i].to_int()).unsafe_to_char().to_string() }
   out
 }

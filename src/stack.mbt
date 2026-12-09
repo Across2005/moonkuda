@@ -21,10 +21,10 @@ pub fn StackState::new(snap : LazySnapshot) -> StackState {
       None => false
     }
     if is_ssm {
-      states.push(SsmState::new(layer, conv_dim, snap.ssm_dt_rank, snap.ssm_state))
+      states.push(SsmState::new(layer, conv_dim, snap.ssm_conv, snap.ssm_dt_rank, snap.ssm_state))
     } else {
       // placeholder so index == layer; never stepped for attention layers
-      states.push(SsmState::new(layer, conv_dim, snap.ssm_dt_rank, snap.ssm_state))
+      states.push(SsmState::new(layer, conv_dim, snap.ssm_conv, snap.ssm_dt_rank, snap.ssm_state))
     }
   }
   let kv_cache : Array[Array[Float]] = []
@@ -189,13 +189,16 @@ fn attention_step(
   let proj = Array::make(dim, (0.0 : Float))
   gemv_io2(wo, attn, proj, qdim, dim)
 
-  // FFN with post_attention_norm
-  let post_w = match lazy_tensor(snap, pre + "post_attention_norm.weight") { Some(w) => w; None => return proj }
+  // FFN: qwen35 applies post_attention_norm to the residual sum
+  // (cur = attn_out + inpSA), then adds the FFN output back to that sum.
+  let res = Array::make(dim, (0.0 : Float))
+  for i in 0..<dim { res[i] = hidden[i] + proj[i] }
+  let post_w = match lazy_tensor(snap, pre + "post_attention_norm.weight") { Some(w) => w; None => return res }
   let hn = Array::make(dim, (0.0 : Float))
-  rmsnorm2(proj, post_w, hn, snap.eps)
-  let wg = match lazy_tensor(snap, pre + "ffn_gate.weight") { Some(w) => w; None => return proj }
-  let wu = match lazy_tensor(snap, pre + "ffn_up.weight") { Some(w) => w; None => return proj }
-  let wd = match lazy_tensor(snap, pre + "ffn_down.weight") { Some(w) => w; None => return proj }
+  rmsnorm2(res, post_w, hn, snap.eps)
+  let wg = match lazy_tensor(snap, pre + "ffn_gate.weight") { Some(w) => w; None => return res }
+  let wu = match lazy_tensor(snap, pre + "ffn_up.weight") { Some(w) => w; None => return res }
+  let wd = match lazy_tensor(snap, pre + "ffn_down.weight") { Some(w) => w; None => return res }
   let g = Array::make(snap.ffn, (0.0 : Float))
   let u = Array::make(snap.ffn, (0.0 : Float))
   gemv_io2(wg, hn, g, dim, snap.ffn)
@@ -205,7 +208,7 @@ fn attention_step(
   gemv_io2(wd, g, fo, snap.ffn, dim)
 
   let out = Array::make(dim, (0.0 : Float))
-  for i in 0..<dim { out[i] = hidden[i] + proj[i] + fo[i] }
+  for i in 0..<dim { out[i] = res[i] + fo[i] }
   out
 }
 
@@ -227,7 +230,7 @@ pub fn forward_token(snap : LazySnapshot, state : StackState,
     for vv in h { ss = ss + vv * vv }
     state.norms.push(@math.powf(ss / Float::from_int(h.length()), (0.5 : Float)))
     if is_ssm_layer(snap, layer) {
-      h = ssm_step(snap, layer, h, state.ssm_states[layer], pos)
+      h = ssm_step(snap, layer, h, state.ssm_states[layer])
     } else {
       // every attention layer owns its own KV buffer
       if state.kv_cache[layer].length() == 0 {

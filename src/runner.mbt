@@ -10,11 +10,11 @@
 struct Scheduler {
   waiting : Array[Sequence]
   mut active : Sequence?
-  token_budget : Int
+  _token_budget : Int
 }
 
 fn Scheduler::new(budget : Int) -> Scheduler {
-  { waiting: [], active: None, token_budget: budget }
+  { waiting: [], active: None, _token_budget: budget }
 }
 
 fn Scheduler::add(self : Scheduler, s : Sequence) -> Unit { self.waiting.push(s) }
@@ -38,7 +38,7 @@ fn Scheduler::release(self : Scheduler) -> Unit { self.active = None }
 
 ///| Step result captured for observability.
 struct StepRecord {
-  step : Int
+  _step : Int
   token : Int
   finished : Bool
 }
@@ -151,7 +151,7 @@ fn seed_batch(el : EngineLoop, runtime : RuntimeConfig,
                             req.sp.eos_token, req.sp.ignore_eos)
     let full = req.prompt.length() / runtime.block_size
     let shared_len = full * runtime.block_size
-    var src = -1
+    let mut src = -1
     if shared_len > 0 {
       for k in 0..<seeded_tables.length() {
         if src == -1 && seeded_lens[k] >= shared_len &&
@@ -183,7 +183,7 @@ fn seed_batch(el : EngineLoop, runtime : RuntimeConfig,
 struct EngineLoop {
   e : Engine
   cfg : ModelConfig
-  runtime : RuntimeConfig
+  _runtime : RuntimeConfig
   sampler : Sampler
   kvs : KVStore
   vocab : Int
@@ -194,7 +194,7 @@ fn EngineLoop::new(cfg : ModelConfig, runtime : RuntimeConfig) -> EngineLoop {
   {
     e: engine_init(),
     cfg: cfg,
-    runtime: runtime,
+    _runtime: runtime,
     sampler: Sampler::new(runtime.seed),
     kvs: KVStore::new(runtime.block_size, runtime.max_blocks),
     vocab: 16, // synthetic vocab proxy; real vocab from GGUF is a boundary
@@ -211,7 +211,7 @@ fn EngineLoop::new_stub(cfg : ModelConfig, runtime : RuntimeConfig) -> EngineLoo
       f_rope: 0UL, f_rms: 0UL, f_sm: 0UL, f_gemv: 0UL,
     },
     cfg: cfg,
-    runtime: runtime,
+    _runtime: runtime,
     sampler: Sampler::new(runtime.seed),
     kvs: KVStore::new(runtime.block_size, runtime.max_blocks),
     vocab: 16,
@@ -266,7 +266,7 @@ fn EngineLoop::step_with_logits(self : EngineLoop, seq : Sequence,
   if next < 0 {
     // Empty logits or invalid vocab: stop this sequence instead of appending -1.
     seq.finish()
-    return { step: step_no, token: -1, finished: true }
+    return { _step: step_no, token: -1, finished: true }
   }
   seq.append(next)
   self.allocate_kv(seq)
@@ -277,7 +277,7 @@ fn EngineLoop::step_with_logits(self : EngineLoop, seq : Sequence,
     seq.finish()
     self.release_kv(seq)
   }
-  { step: step_no, token: next, finished: finished }
+  { _step: step_no, token: next, finished: finished }
 }
 
 ///| One decode step with an explicit sampler — used by the batch loop so each
@@ -330,7 +330,7 @@ pub fn generate_batch(cfg : ModelConfig, runtime : RuntimeConfig,
                       requests : Array[BatchRequest]) -> Array[BatchResult] {
   // Reject the whole batch on invalid config/params so callers never receive
   // a partially sampled batch with NaN logits or zero-length budgets.
-  var bad = validate_runtime(runtime) != 0
+  let mut bad = validate_runtime(runtime) != 0
   for req in requests {
     if validate_sampling(req.sp) != 0 { bad = true }
   }
@@ -383,14 +383,14 @@ pub fn run_generate(cfg : ModelConfig, label : String) -> Bool {
     max_blocks: 64,
     temperature: 0.0,
     top_p: 1.0,
-    eos_token: -1,
+    
     seed: 12345UL,
   }
   let sp = greedy_params(6)
   let prompt : Array[Int] = [1, 2, 3]
   let out1 = generate(cfg, runtime, prompt, sp)
   let out2 = generate(cfg, runtime, prompt, sp)
-  println("\{label}: tokens=\{out1}")
+  println("\{label}: tokens=\{@debug.to_string(out1)}")
   let mut ok = out1.length() == out2.length()
   for i in 0..<out1.length() {
     if out1[i] != out2[i] { ok = false }
@@ -409,7 +409,7 @@ pub fn run_generate_batch(cfg : ModelConfig, label : String) -> Bool {
     max_blocks: 64,
     temperature: 0.0,
     top_p: 1.0,
-    eos_token: -1,
+    
     seed: 12345UL,
   }
   let sp0 = greedy_params(2)
@@ -426,7 +426,7 @@ pub fn run_generate_batch(cfg : ModelConfig, label : String) -> Bool {
   for i in 0..<out1.length() {
     let a = out1[i].tokens
     let b = out2[i].tokens
-    println("\{label} req \{i}: tokens=\{a}")
+    println("\{label} req \{i}: tokens=\{@debug.to_string(a)}")
     if a.length() != b.length() {
       ok = false
     } else {
@@ -555,7 +555,7 @@ test "engine loop releases kv blocks after finish" {
     max_blocks: 64,
     temperature: 0.0,
     top_p: 1.0,
-    eos_token: -1,
+    
     seed: 1UL,
   }
   let el = EngineLoop::new_stub(cfg, runtime)
@@ -580,7 +580,7 @@ test "kv exhaustion stops generation and releases held blocks" {
     max_blocks: 1,
     temperature: 0.0,
     top_p: 1.0,
-    eos_token: -1,
+    
     seed: 1UL,
   }
   let el = EngineLoop::new_stub(cfg, runtime)
@@ -615,7 +615,7 @@ test "eos stops the main loop and ignore_eos continues" {
   let cfg = select("qwen08b")
   let runtime : RuntimeConfig = {
     max_tokens: 6, block_size: 4, max_blocks: 16,
-    temperature: 0.0, top_p: 1.0, eos_token: -1, seed: 3UL,
+    temperature: 0.0, top_p: 1.0, seed: 3UL,
   }
   let el = EngineLoop::new_stub(cfg, runtime)
   let sampler = Sampler::new(3UL)
@@ -649,7 +649,7 @@ test "batch output is invariant to request arrival order" {
   let cfg = select("qwen08b")
   let runtime : RuntimeConfig = {
     max_tokens: 6, block_size: 4, max_blocks: 32,
-    temperature: 0.0, top_p: 1.0, eos_token: -1, seed: 99UL,
+    temperature: 0.0, top_p: 1.0, seed: 99UL,
   }
   let a : BatchRequest = { id: 10, prompt: [1, 2], sp: greedy_params(2) }
   let b : BatchRequest = { id: 20, prompt: [3, 4, 5], sp: greedy_params(3) }
@@ -674,7 +674,7 @@ test "batch shares prompt prefix blocks and cows on write" {
     max_blocks: 16,
     temperature: 0.0,
     top_p: 1.0,
-    eos_token: -1,
+    
     seed: 11UL,
   }
   let el = EngineLoop::new_stub(cfg, runtime)
@@ -707,7 +707,7 @@ test "continuous batch tokens match sequential generation" {
     max_blocks: 64,
     temperature: 0.0,
     top_p: 1.0,
-    eos_token: -1,
+    
     seed: 777UL,
   }
   let r0 : BatchRequest = { id: 0, prompt: [1, 2], sp: greedy_params(2) }

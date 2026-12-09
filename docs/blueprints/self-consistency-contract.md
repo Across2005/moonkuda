@@ -36,6 +36,10 @@ SKIPPED 表示该架构的对应契约尚未定义；引擎不对其下结论，
 
 - 与 llama.cpp 逐层 hidden 数值一致：明确放弃。
 - 生成文本的语义连贯性与困惑度：需要 tokenizer 对齐与完整解码链，尚未纳入。
+  工程进展（2026-12-09）：Qwen3.8-0.8B 的 C5 症状已修复，`The capital of France is`
+  贪心输出 ` Paris, and the`，4 条提示可读且同提示可复现；根因为 SSM conv tap 顺序
+  与 post_attention_norm 残差输入两处语义错误，证据见
+  `docs/evidence/c5-root-cause-2026-12-09.log`。该结论是单模型工程验收，不改变契约条目。
 - 增量预填充、KV 分页、投机解码：未实现。
 - qwen4exp 端到端前向：新架构适配中，C1-META 可读，C2-C5 契约未定义。
 

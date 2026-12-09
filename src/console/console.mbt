@@ -35,7 +35,7 @@ fn escape(s : String) -> String {
     } else if c == 39 {
       out = out + "&#39;"
     } else {
-      out = out + Char::from_int(c).to_string()
+      out = out + (c).unsafe_to_char().to_string()
     }
   }
   out

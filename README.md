@@ -244,7 +244,7 @@ pwsh tools/bench_models.ps1
 
 采样期 GPU 峰值显存 1066 MiB、平均 GPU 利用率 6%、显存带宽利用率 1%：引擎仍是 host 侧 FP32 编排，权重驻留 host 内存，GPU 只跑 elementwise/rope/rmsnorm 小核。有效带宽远低于设备峰值是当前架构的实测事实。
 
-**已知缺口**：回复可读性尚未达标——输出已是合法且非恒定重复的 token，但文本仍不可读（例如 "The capital of France is" 得到 "意的ABLuela6" 而非 " Paris"）。已按 llama.cpp / ggml 源码修复十处布局与语义缺陷（详见 `docs/evidence/quality-fixes-2026-12-08.log`），剩余差距需要逐层 oracle 比对。
+**C5 状态（2026-12-09）**：回复可读性已恢复。`The capital of France is` 现在贪心输出 ` Paris, and the`；`Japan` / `Germany` / `2 + 2 =` 分别得到 ` Tokyo` / ` Berlin.` / ` 4`，同一提示两次运行逐位一致。根因是两处前向语义错误：SSM 卷积窗口的 kernel tap 顺序反向（`src/ssm.mbt`），以及 `post_attention_norm` 的输入漏掉 attention 残差（`src/stack.mbt`、`src/ssm.mbt`）。修复与前后证据见 `docs/evidence/c5-root-cause-2026-12-09.log`。
 
 ### 本轮修复的十处缺陷
 

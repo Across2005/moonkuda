@@ -1,0 +1,6 @@
+# hy-mt3 GIDX multi-token regression (2026-12-10)
+# model=hy-mt3-30b-a3b-hy-mt3-30b-a3b-q4km-gguf  engine_scope expected=gidx-multi-token  temperature=0  max_tokens=2
+ROUND1 tokens=[22835,22835] completion_tokens=2 engine_scope=gidx-multi-token elapsed_ms=602546
+ROUND2 tokens=[22835,22835] completion_tokens=2 engine_scope=gidx-multi-token elapsed_ms=381160
+DETERMINISM PASS (identical, count=2)
+RESULT fail=0

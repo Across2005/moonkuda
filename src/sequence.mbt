@@ -3,7 +3,7 @@
 ///| and a paged block table with copy-on-write prefix sharing.
 
 ///| Request lifecycle state.
-#derive(Show, Eq, Debug)
+#derive(Eq, Debug)
 pub enum Phase {
   Waiting
   Running

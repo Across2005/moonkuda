@@ -92,7 +92,7 @@ pub fn run_full_forward(snap_path : String) -> Bool {
     Some(_) => {
       let e0 = emb_token(snap, 0)
       match e0 {
-        Some(v) => println("TOKDIAG: off=\{emb_offset(snap)} vocab=\{emb_vocab(snap)} e0[0]=\{v[0]} e0[260]=\{v[260]}")
+        Some(v) => println("TOKDIAG: off=\{@debug.to_string(emb_offset(snap))} vocab=\{emb_vocab(snap)} e0[0]=\{v[0]} e0[260]=\{v[260]}")
         None => println("TOKDIAG: failed")
       }
     }
@@ -108,7 +108,7 @@ pub fn run_full_forward(snap_path : String) -> Bool {
     toks.push(tok)
     seq.push(tok)
   }
-  println("FULL FORWARD: tokens=\{toks}")
+  println("FULL FORWARD: tokens=\{@debug.to_string(toks)}")
   true
 }
 
@@ -154,8 +154,8 @@ pub fn run_moe_forward(snap_path : String, layer_limit : Int) -> Bool {
   for i in 1..<ra.experts.length() {
     if ra.probs[ra.experts[i]] > ra.probs[ra.experts[i - 1]] { descending = false }
   }
-  println("ROUTER A: probs_sum=\{psum} top_k=\{ra.experts.length()} descending=\{descending} experts=\{ra.experts}")
-  println("ROUTER B: experts=\{rb.experts}")
+  println("ROUTER A: probs_sum=\{psum} top_k=\{ra.experts.length()} descending=\{descending} experts=\{@debug.to_string(ra.experts)}")
+  println("ROUTER B: experts=\{@debug.to_string(rb.experts)}")
   let fa = moe_ffn_step(snap, 0, probe_a, ra)
   let fb = moe_ffn_step(snap, 0, probe_b, rb)
   let mut diff : Float = 0.0
@@ -187,7 +187,7 @@ pub fn run_full_text(snap_path : String, tk_path : String, text : String) -> Boo
   println("TOKENIZER: \{tk.note} ok=\{tk.ok}")
   if !tk.ok { return false }
   let prompt = encode(tk, text)
-  println("PROMPT: text=\{text} tokens=\{prompt}")
+  println("PROMPT: text=\{text} tokens=\{@debug.to_string(prompt)}")
   let state = StackState::new(snap)
   let seq_cap = prompt.length() + 16
   let mut hidden : Array[Float] = []
@@ -200,7 +200,7 @@ pub fn run_full_text(snap_path : String, tk_path : String, text : String) -> Boo
     }
     hidden = forward_token(snap, state, e, pos, seq_cap)
   }
-  println("LAYER RMS: \{state.norms}")
+  println("LAYER RMS: \{@debug.to_string(state.norms)}")
   let toks : Array[Int] = []
   for _step in 0..<4 {
     let logits = full_lm_head(snap, hidden)
@@ -210,7 +210,7 @@ pub fn run_full_text(snap_path : String, tk_path : String, text : String) -> Boo
       let tv = Array::make(5, (-1000000000.0 : Float))
       for v in 0..<logits.length() {
         if logits[v] > tv[0] {
-          var i = 0
+          let mut i = 0
           while i < 4 {
             tv[i] = tv[i + 1]
             top[i] = top[i + 1]
@@ -220,7 +220,7 @@ pub fn run_full_text(snap_path : String, tk_path : String, text : String) -> Boo
           top[4] = v
         }
       }
-      println("TOP5: ids=\{top} vals=\{tv}")
+      println("TOP5: ids=\{@debug.to_string(top)} vals=\{@debug.to_string(tv)}")
     }
     let tok = full_argmax(logits)
     toks.push(tok)
@@ -228,7 +228,7 @@ pub fn run_full_text(snap_path : String, tk_path : String, text : String) -> Boo
     hidden = forward_token(snap, state, e, prompt.length() + _step, seq_cap)
   }
   let out_text = decode(tk, toks)
-  println("FULL TEXT: tokens=\{toks} text=\{out_text}")
+  println("FULL TEXT: tokens=\{@debug.to_string(toks)} text=\{out_text}")
   true
 }
 
@@ -365,7 +365,7 @@ pub fn run_gguf_full_forward(gidx_path : String, tok : Int) -> Bool {
   let layer_norms : Array[Float] = []
   for layer in 0..<snap.layers {
     let ao = gemma4_attention_step(snap, layer, h, 0, kv, 8)
-    var next : Array[Float] = ao
+    let mut next : Array[Float] = ao
     if gemma4_is_moe(snap, layer) {
       let router = route_gemma4(snap, layer, ao)
       next = moe_ffn_step(snap, layer, ao, router)
@@ -380,7 +380,7 @@ pub fn run_gguf_full_forward(gidx_path : String, tok : Int) -> Bool {
       layer_norms.push(rms)
     }
   }
-  println("LAYER RMS (every 5): \{layer_norms}")
+  println("LAYER RMS (every 5): \{@debug.to_string(layer_norms)}")
   let t1 = @ffi.moonku_time_ms()
   println("LAYERS: \{snap.layers} done in \{t1 - t0} ms")
 
@@ -394,12 +394,12 @@ pub fn run_gguf_full_forward(gidx_path : String, tok : Int) -> Bool {
 
   let mut mn = fin[0]
   let mut mx = fin[0]
-  var finite = true
+  let mut finite = true
   for v in fin { if v < mn { mn = v }; if v > mx { mx = v }; if !v.is_finite() { finite = false } }
   println("FINAL HIDDEN: dim=\{fin.length()} min=\{mn} max=\{mx} finite=\{finite}")
 
   let top = gguf_lm_head(snap, fin, 10)
-  println("TOP-10 TOKENS: \{top}")
+  println("TOP-10 TOKENS: \{@debug.to_string(top)}")
   let t2 = @ffi.moonku_time_ms()
   println("LM HEAD: \{t2 - t1} ms")
   finite && top.length() == 10
@@ -438,9 +438,9 @@ pub fn check_dequant_vectors(q4k_path : String, q8_path : String, bf_path : Stri
     if (b8[i] - ref8[i]).abs() > (0.001 : Float) { ok = false }
   }
   println("DEQUANT VECTORS: q4_k=\{got4} q8_0=\{got8} bf16=\{gotb} iq1_s=\{goti} match=\{ok}")
-  println("  q4_k[0..4]=\{[b4[0], b4[1], b4[2], b4[3]]}")
-  println("  q8_0[0..4]=\{[b8[0], b8[1], b8[2], b8[3]]}")
-  println("  iq1_s[0,40,96,152,200,255]=\{[bi[0], bi[40], bi[96], bi[152], bi[200], bi[255]]}")
+  println("  q4_k[0..4]=\{@debug.to_string([b4[0], b4[1], b4[2], b4[3]])}")
+  println("  q8_0[0..4]=\{@debug.to_string([b8[0], b8[1], b8[2], b8[3]])}")
+  println("  iq1_s[0,40,96,152,200,255]=\{@debug.to_string([bi[0], bi[40], bi[96], bi[152], bi[200], bi[255]])}")
   ok
 }
 
@@ -452,7 +452,7 @@ pub fn inspect_gidx(gidx_path : String) -> Bool {
   println("GIDX: arch=\{s.arch} model=\{s.model_key} layers=\{s.layers} dim=\{s.dim} " +
           "experts=\{s.expert_count}/\{s.expert_used} ffn_exp=\{s.ffn_exp} " +
           "vocab=\{s.vocab} tensors=\{s.tensors.length()} version=\{s.version} " +
-          "moe_ext=\{s.moe_ext}")
+          "moe_ext=\{@debug.to_string(s.moe_ext)}")
   true
 }
 

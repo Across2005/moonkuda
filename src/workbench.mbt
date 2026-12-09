@@ -68,14 +68,14 @@ fn wb_join(dir : String, name : String) -> String {
 
 fn wb_tail(s : String, from : Int) -> String {
   let mut out = ""
-  for i in from..<s.length() { out = out + Char::from_int(s[i].to_int()).to_string() }
+  for i in from..<s.length() { out = out + (s[i].to_int()).unsafe_to_char().to_string() }
   out
 }
 
 fn wb_prefix(s : String, end : Int) -> String {
   let e = if end < s.length() { end } else { s.length() }
   let mut out = ""
-  for i in 0..<e { out = out + Char::from_int(s[i].to_int()).to_string() }
+  for i in 0..<e { out = out + (s[i].to_int()).unsafe_to_char().to_string() }
   out
 }
 
@@ -156,7 +156,7 @@ pub fn wb_drives() -> Array[String] {
   let n = @ffi.moonku_list_drives(buf, 1024)
   if n <= 0 { return [] }
   let mut s = ""
-  for i in 0..<n { s = s + Char::from_int(buf[i].to_int()).to_string() }
+  for i in 0..<n { s = s + (buf[i].to_int()).unsafe_to_char().to_string() }
   let out : Array[String] = []
   let mut cur = ""
   for i in 0..<s.length() {
@@ -165,7 +165,7 @@ pub fn wb_drives() -> Array[String] {
       if cur.length() > 0 { out.push(cur) }
       cur = ""
     } else {
-      cur = cur + Char::from_int(c).to_string()
+      cur = cur + (c).unsafe_to_char().to_string()
     }
   }
   if cur.length() > 0 { out.push(cur) }
@@ -235,7 +235,7 @@ pub fn wb_scan_step(scans : Array[ScanState], budget_ms : Int) -> Unit {
           let n = @ffi.moonku_dir_next(h, namebuf, namebuf.length(), isdir)
           if n <= 0 { break }
           let mut name = ""
-          for k in 0..<n { name = name + Char::from_int(namebuf[k].to_int()).to_string() }
+          for k in 0..<n { name = name + (namebuf[k].to_int()).unsafe_to_char().to_string() }
           if name == "." || name == ".." { continue }
           if name.length() > 0 && name[0].to_int() == 46 { continue }
           let full = wb_join(dir, name)
@@ -300,7 +300,7 @@ fn wb_json_escape(s : String) -> String {
     } else if code == 10 {
       out = out + "\\n"
     } else {
-      out = out + Char::from_int(code).to_string()
+      out = out + (code).unsafe_to_char().to_string()
     }
   }
   out
@@ -398,28 +398,28 @@ pub fn wb_cache_write(path : String, groups : Array[ModelGroup]) -> Int {
 }
 
 fn wb_json_str(j : Json, key : String) -> String {
-  match j.value(key) {
+  match (if j is Object(__obj) { __obj.get(key) } else { None }) {
     Some(v) => match v { String(s) => s; _ => "" }
     None => ""
   }
 }
 
 fn wb_json_int(j : Json, key : String) -> Int {
-  match j.value(key) {
+  match (if j is Object(__obj) { __obj.get(key) } else { None }) {
     Some(v) => match v { Number(n, ..) => n.to_int(); _ => 0 }
     None => 0
   }
 }
 
 fn wb_json_int64(j : Json, key : String) -> Int64 {
-  match j.value(key) {
+  match (if j is Object(__obj) { __obj.get(key) } else { None }) {
     Some(v) => match v { Number(n, ..) => n.to_int64(); _ => 0L }
     None => 0L
   }
 }
 
 fn wb_json_bool(j : Json, key : String) -> Bool {
-  match j.value(key) {
+  match (if j is Object(__obj) { __obj.get(key) } else { None }) {
     Some(v) => match v { True => true; False => false; _ => false }
     None => false
   }
@@ -434,13 +434,13 @@ pub fn wb_cache_read(path : String) -> Array[ModelGroup] {
   let buf = FixedArray::make(sz.to_int(), b'\x00')
   if @ffi.moonku_read_file(p, path.length(), buf, sz.to_int()) != sz.to_int() { return out }
   let mut text = ""
-  for i in 0..<sz.to_int() { text = text + Char::from_int(buf[i].to_int()).to_string() }
+  for i in 0..<sz.to_int() { text = text + (buf[i].to_int()).unsafe_to_char().to_string() }
   let parsed = @json.parse(text) catch {
     (_ : @json.ParseError) => return out
   }
-  let models = parsed.value("models")
+  let models = (if parsed is Object(__obj) { __obj.get("models") } else { None })
   guard models is Some(mj) else { return out }
-  let arr = mj.as_array()
+  let arr = (if mj is Array(__arr) { Some(__arr) } else { None })
   guard arr is Some(items) else { return out }
   for item in items {
     let g = wb_json_str(item, "group")
@@ -646,7 +646,7 @@ pub fn wb_build_preps(models : Array[ModelEntry], gidx_dir : String) -> Array[Pr
   let files : Array[String] = []
   scan_ext(gidx_dir, 2, ".gidx", files)
   for f in files {
-    if !f.to_lower().ends_with(".gidx") { continue }
+    if !f.to_lower().has_suffix(".gidx") { continue }
     match load_gguf_direct(f) {
       None => ()
       Some(s) => {
@@ -710,7 +710,7 @@ pub fn wb_norm_path(p : String) -> String {
   let mut out = ""
   for i in 0..<p.length() {
     let c = p[i].to_int()
-    if c == 92 { out = out + "/" } else { out = out + Char::from_int(c).to_string() }
+    if c == 92 { out = out + "/" } else { out = out + (c).unsafe_to_char().to_string() }
   }
   out
 }

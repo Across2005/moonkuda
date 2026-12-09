@@ -1,0 +1,157 @@
+# C5 回复质量根因定位与修复（2026-12-09）
+
+模型：Qwen3.8-0.8B-Distill-Q8_0（MKW1 快照 docs/evidence/moonkuda/weights/qwen08b-full.bin）
+提示：The capital of France is → 分词 [760, 6511, 314, 9338, 369]
+后端：native / 纯 FP32 主机侧前向，贪心 argmax
+
+## 0. 结论
+
+C5「合法但不读」由两个独立的前向语义错误叠加造成，均在引擎侧，均可逐层定位：
+
+- 根因 A（ssm.mbt）：SSM 卷积窗口的 kernel tap 顺序整体反向。
+- 根因 B（stack.mbt / ssm.mbt）：post_attention_norm 的输入漏掉了 attention 残差，
+  只对 attention 投影做归一化。
+
+A 单独修复后输出仍不可读（只是换了乱码 token），B 修复后输出恢复可读：
+`The capital of France is` → ` Paris, and the`。
+
+## 1. 修复前基线（可复跑）
+
+命令：
+```
+_build/native/debug/build/src/src.exe full docs/evidence/moonkuda/weights/qwen08b-full.bin "The capital of France is"
+```
+输出（docs/evidence/c5-baseline-before.log）：
+```
+PROMPT: text=The capital of France is tokens=[760, 6511, 314, 9338, 369]
+EMB RMS: 0.017785957
+TOP5: ids=[77805, 100880, 102150, 118240, 118778] vals=[10.1874075, 13.148125, 8.326213, 10.992279, 9.499858]
+FULL TEXT: tokens=[100880, 90690, 22995, 21] text=意的ABLuela6
+```
+与 2026-12-08 记录的 [100880, 90690, 22995, 21] 逐位一致，症状稳定复现。
+
+## 2. 根因 A：SSM conv1d kernel tap 反向
+
+参考实现（llama.cpp，MIT）：
+- `llm_build_delta_net_base::build_conv_state` 把 `conv_states`（d_conv-1 行历史）
+  放在前面，再把当前 token 的 qkv 接在后面，得到 `[oldest ... newest]` 窗口。
+- `ggml_compute_forward_ssm_conv_f32` 的循环是
+  `sumf += window[i0] * kernel[i0]`，即 kernel tap 0 乘最旧样本。
+
+引擎实现（修复前）：
+```
+let idx = (st.conv_pos[0] + t) % 4
+```
+`conv_pos` 指向刚写入的最新槽位，上式让 tap 0 乘最新样本、tap 3 乘最旧样本，
+与 ggml 完全反向。18 个 SSM 层（24 层中除 4 的倍数层）从第 0 层起就吃到错误的
+q/k/v，后续 attention 与 FFN 全部被污染。
+
+修复（src/ssm.mbt）：
+```
+fn conv_tap_index(conv_pos : Int, t : Int) -> Int {
+  (conv_pos + 1 + t) % 4
+}
+```
+并新增单测 `ssm conv taps read oldest-first window`：
+conv_pos=0 时窗口顺序为 [1,2,3,0]；conv_pos=3 时为 [0,1,2,3]。
+
+A 单独修复后的输出（docs/evidence/c5-baseline-after.log）：
+```
+TOP5: ids=[41197, 46175, 48593, 49186, 49743] vals=[10.169901, 8.32138, 9.121014, 10.61536, 8.141985]
+FULL TEXT: tokens=[49186, 49186, 16, 152684] text=etieti1وء
+```
+仍然不可读，但 token 已整体改变，说明 A 确实是承重缺陷之一，不是唯一根因。
+
+## 3. 根因 B：post_attention_norm 漏掉残差
+
+参考实现（llama.cpp qwen35 graph）：
+```
+cur = build_layer_attn(...);      // attention 输出，未加残差
+cur = ggml_add(cur, inpSA);       // 残差相加
+ffn_residual = cur;
+attn_post_norm = build_norm(cur); // 对「残差和」做 RMSNorm
+cur = build_layer_ffn(attn_post_norm);
+cur = ggml_add(cur, ffn_residual);
+```
+即 FFN 的输入 norm 必须包含残差。
+
+引擎实现（修复前，stack.mbt 与 ssm.mbt 同型）：
+```
+rmsnorm2(proj, post_w, hn, eps)   // 只归一化 attention 投影
+...
+out[i] = hidden[i] + proj[i] + fo[i]
+```
+`proj` 是 attention 输出，`hidden` 是层输入；归一化输入少了 `hidden`。
+所有 24 个 trunk 层都受影响；第 0 层就是 SSM 层，因此首个偏离层为 0。
+
+修复：
+```
+let res = hidden + proj
+hn = rmsnorm(res, post_w)
+out = res + fo
+```
+`post_attention_norm` 缺失时的回退也改为返回 `res`，不再丢残差。
+
+## 4. 修复后验收
+
+同一条命令（docs/evidence/c5-after-postnorm.log）：
+```
+TOP5: ids=[535, 7172, 11751, 31586, 248046] vals=[9.8986025, 14.658576, 15.574178, 14.521378, 13.771305]
+FULL TEXT: tokens=[11751, 11, 321, 279] text= Paris, and the
+```
+top-1 = 11751（" Paris"），输出可读且语义正确。
+
+确定性：同一提示第二次运行逐位相同（docs/evidence/c5-run2-france.log）：
+```
+FULL TEXT: tokens=[11751, 11, 321, 279] text= Paris, and the
+```
+
+其他提示（同一权重、同一贪心设置）：
+| 提示 | 输出 token | 文本 | 证据 |
+| --- | --- | --- | --- |
+| The capital of Japan is | [25358, 11, 321, 279] | ` Tokyo, and the` | c5-run2-japan.log |
+| The capital of Germany is | [19241, 13, 198, 760] | ` Berlin.` | c5-run3-germany.log |
+| 2 + 2 = | [220, 19, 271, 248068] | ` 4` | c5-run3-math.log |
+
+首层 hidden RMS（token 0）在修复前后的变化：
+- 修复前：0.017785957 → 0.030083638 → 0.030972688 → 0.03872542 ...
+- A 修复后、B 未修复：0.017785957 → 0.040394288 → 0.05324676 → 0.07301744 ...
+- A+B 修复后：0.017785957 → 0.040394288 → 0.05324676 → 0.07301744 ...
+  （B 的修复不改变第 0 层 attention 输出本身，改变的是 FFN 的归一化输入与残差路径，
+   因此层 0 的层间 RMS 序列与 A-only 一致，最终 token 不同。）
+
+## 5. 回归与门禁
+
+```
+moon check --target native --deny-warn   # exit=0, 0 warnings
+moon test  --target native               # Total tests: 59, passed: 59, failed: 0
+```
+新增测试 1 条（conv tap），原 58 条全部保留通过。
+
+## 6. 未完成项与限制（如实记录）
+
+- 外部 oracle 未能在本轮生成基线：llama-cli 0.7.0-dev 加载同一 GGUF 失败，
+  `check_tensor_dims: tensor 'blk.0.ssm_beta.weight' not found`。原因是该 fork 的
+  QWEN35 张量名（ssm_ba / attn_post_norm）与本 GGUF 的命名
+  （ssm_beta_alpha / post_attention_norm）不一致；失败发生在加载阶段，未进入生成，
+  因此不能据此判断权重好坏。详见 docs/evidence/c5-oracle.log。
+- 因此蓝图步骤 14 的「与 oracle 的 top-1 token 序列逐条比较」未完成；本轮以
+  「修复前后行为 + 参考源码语义 + 多条提示可读性」作为根因证据。
+- 快照头 layers=25，但 MKW1 快照没有 blk.24 的 MTP 张量；`attention_step` 在
+  attn_norm 缺失时原样返回 hidden，所以 layer 24 当前是无操作，不影响 C5 结果。
+  直接 GGUF 路径（run_gguf_full_forward）会看到 blk.24 的 MTP 张量并按普通
+  attention 层执行，这是另一个潜在缺陷，未在本轮改动。
+
+## 7. MoonBit 原生状态重构（2026-12-09 接续）
+
+按「不照搬 llama.cpp」的约束，SSM 状态改为 MoonBit 自己的建模：
+
+- 新增私有 `ConvRing` 类型：`write / tap / advance` 封装环形缓冲，
+  `SsmState` 不再暴露 `conv[idx * conv_dim + c]` 扁平下标；
+- `ConvRing` 的 `pos` 用 `mut` 字段，kernel 由 `snap.ssm_conv` 注入，
+  去掉 `SsmState::new`、`ssm_step`、`conv_tap_index` 中的硬编码 4；
+- 删除 `ssm_step` 的 `_pos` 冗余参数（conv 状态自持，pos 是 C 图残留）；
+- 单测覆盖 kernel=4、kernel=3，以及 ConvRing 连续写入的因果窗口。
+
+回归：`moon check --target native --deny-warn` exit=0；`moon test --target native`
+60/60；C5 输出保持 `[11751, 11, 321, 279]` → ` Paris, and the`。

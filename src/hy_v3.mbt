@@ -89,7 +89,7 @@ pub fn hv_route(snap : LazySnapshot, layer : Int, x : Array[Float]) ->
   let weights = hv_zeros(k)
   // moe_ext: [ffn_shexp, weights_norm, gating, scale_bits]
   let scale = if snap.moe_ext.length() >= 4 {
-    Float::reinterpret_from_uint(snap.moe_ext[3].to_uint())
+    Float::reinterpret_from_uint(snap.moe_ext[3].reinterpret_as_uint())
   } else {
     Float::from_int(1)
   }
@@ -208,7 +208,7 @@ pub fn hv_ffn_step(snap : LazySnapshot, layer : Int,
   let ffn_in = hv_zeros(dim)
   for i in 0..<dim { ffn_in[i] = attn_out[i] + residual[i] }
 
-  let is_moe = lazy_tensor_meta(snap, pre + "ffn_gate_inp.weight").is_some()
+  let is_moe = lazy_tensor_meta(snap, pre + "ffn_gate_inp.weight") is Some(_)
   let ffn_out = if is_moe {
     let (experts, weights) = hv_route(snap, layer, x)
     let acc = hv_zeros(dim)
@@ -234,8 +234,8 @@ pub fn run_hyv3_harness(gidx_path : String) -> Bool {
   guard so is Some(snap) else { println("HYV3: cannot load GIDX"); return false }
   println("MODEL: arch=\{snap.arch} layers=\{snap.layers} dim=\{snap.dim} " +
           "experts=\{snap.expert_count}/\{snap.expert_used} ffn_exp=\{snap.ffn_exp} " +
-          "moe_ext=\{snap.moe_ext}")
-  guard lazy_tensor_meta(snap, "blk.1.ffn_gate_inp.weight").is_some() else {
+          "moe_ext=\{@debug.to_string(snap.moe_ext)}")
+  guard lazy_tensor_meta(snap, "blk.1.ffn_gate_inp.weight") is Some(_) else {
     println("HYV3: layer1 router missing"); return false
   }
   // probe A and B with different patterns
@@ -247,16 +247,16 @@ pub fn run_hyv3_harness(gidx_path : String) -> Bool {
   }
   let (ea, wa) = hv_route(snap, 1, a)
   let (eb, wb) = hv_route(snap, 1, b)
-  println("ROUTER A: experts=\{ea} weights=\{wa}")
-  println("ROUTER B: experts=\{eb} weights=\{wb}")
-  var finite = true
+  println("ROUTER A: experts=\{@debug.to_string(ea)} weights=\{@debug.to_string(wa)}")
+  println("ROUTER B: experts=\{@debug.to_string(eb)} weights=\{@debug.to_string(wb)}")
+  let mut finite = true
   for w in wa { if !w.is_finite() { finite = false } }
   for w in wb { if !w.is_finite() { finite = false } }
   let mut suma : Float = 0.0
   for w in wa { suma = suma + w }
   let ok = ea.length() == snap.expert_used && eb.length() == snap.expert_used &&
            finite && ea != eb
-  let scale = if snap.moe_ext.length() >= 4 { Float::reinterpret_from_uint(snap.moe_ext[3].to_uint()) } else { Float::from_int(1) }
+  let scale = if snap.moe_ext.length() >= 4 { Float::reinterpret_from_uint(snap.moe_ext[3].reinterpret_as_uint()) } else { Float::from_int(1) }
   let normalized_sum = suma / scale
   println("HYV3 HARNESS: norm_sum=\{normalized_sum} finite=\{finite} distinct=\{ea != eb}")
   let verdict = if ok { "PASS" } else { "FAIL" }
@@ -412,7 +412,7 @@ fn hv_ffn_forward(snap : LazySnapshot, layer : Int,
   }
   let x = hv_zeros(dim)
   hv_rmsnorm(attn_out, nw, x, snap.eps)
-  let is_moe = lazy_tensor_meta(snap, pre + "ffn_gate_inp.weight").is_some()
+  let is_moe = lazy_tensor_meta(snap, pre + "ffn_gate_inp.weight") is Some(_)
   let ffn_out = if is_moe {
     let (experts, weights) = hv_route(snap, layer, x)
     let acc = hv_zeros(dim)
@@ -496,6 +496,71 @@ fn hyv3_forward(snap : LazySnapshot, tok : Int) -> (Array[Float], Array[Float])?
   Some((fin, norms))
 }
 
+///| Sequence-capable forward: one token at a time against a shared KV buffer.
+///| `kv` must hold `seq_cap` positions per layer; `pos` is the slot being
+///| written. Attention then attends over positions 0..=pos, which is what
+///| cross-token KV carrying means for a decode loop.
+fn hyv3_forward_step(snap : LazySnapshot, tok : Int, kv : Array[Float],
+                     pos : Int, seq_cap : Int) -> (Array[Float], Array[Float])? {
+  let h0 = gguf_emb_token(snap, tok)
+  guard h0 is Some(e0) else { return None }
+  let mut h = e0
+  let norms : Array[Float] = []
+  for layer in 0..<snap.layers {
+    let ao = hv_attention_step(snap, layer, h, pos, kv, seq_cap)
+    h = hv_ffn_forward(snap, layer, ao)
+    if layer % 6 == 0 || layer == snap.layers - 1 {
+      let mut ss : Float = 0.0
+      for vv in h { ss = ss + vv * vv }
+      norms.push(@math.powf(ss / Float::from_int(h.length()), (0.5 : Float)))
+    }
+  }
+  let onw = match lazy_tensor(snap, "output_norm.weight") { Some(w) => w; None => return None }
+  let fin = hv_zeros(snap.dim)
+  let mut ss : Float = 0.0
+  for i in 0..<snap.dim { ss = ss + h[i] * h[i] }
+  let inv = Float::from_int(1) / @math.powf(ss / Float::from_int(snap.dim) + snap.eps, (0.5 : Float))
+  for i in 0..<snap.dim { fin[i] = h[i] * inv * onw[i] }
+  Some((fin, norms))
+}
+
+///| Greedy multi-token generation over direct GGUF weights.
+///| The prompt is consumed position by position with a shared KV buffer; each
+///| sampled token is fed back as the next position, so later tokens attend to
+///| earlier ones. Returns the generated tokens (prompt excluded).
+pub fn hyv3_generate(gidx_path : String, prompt : Array[Int], max_tokens : Int)
+                     -> Array[Int] {
+  let out : Array[Int] = []
+  if prompt.length() == 0 || max_tokens <= 0 { return out }
+  let so = load_gguf_direct(gidx_path)
+  guard so is Some(snap) else { return out }
+  let seq_cap = prompt.length() + max_tokens
+  if seq_cap > 64 { return out }
+  let kv = Array::make(2 * snap.n_kv * snap.head_dim * seq_cap, (0.0 : Float))
+  // prefill: run the prompt through the stack, keeping KV for later positions
+  let mut pos = 0
+  let mut last : Array[Float] = hv_zeros(snap.dim)
+  while pos < prompt.length() {
+    let fo = hyv3_forward_step(snap, prompt[pos], kv, pos, seq_cap)
+    guard fo is Some((fin, _)) else { return out }
+    last = fin
+    pos = pos + 1
+  }
+  // decode: greedy, each sampled token becomes the next position
+  let mut generated = 0
+  while generated < max_tokens {
+    let tops = hv_lm_head(snap, last, 1)
+    if tops.length() == 0 { break }
+    let tok = tops[0]
+    out.push(tok)
+    let fo = hyv3_forward_step(snap, tok, kv, pos, seq_cap)
+    guard fo is Some((fin, _)) else { break }
+    last = fin
+    pos = pos + 1
+    generated = generated + 1
+  }
+  out
+}
 ///| Generate top tokens for one prompt token over direct GGUF weights.
 ///| Used by the workbench connectivity probe and by GIDX model serving.
 pub fn hyv3_top_tokens(gidx_path : String, tok : Int, n : Int) -> Array[Int] {
@@ -506,6 +571,28 @@ pub fn hyv3_top_tokens(gidx_path : String, tok : Int, n : Int) -> Array[Int] {
   hv_lm_head(snap, fin, n)
 }
 
+///| Per-layer hidden RMS for one token: the layer-by-layer fingerprint used to
+///| locate the first divergent layer against a reference implementation.
+///| Prints one line per layer so the two sides can be diffed line by line.
+pub fn run_hyv3_layerdump(gidx_path : String, tok : Int) -> Bool {
+  let so = load_gguf_direct(gidx_path)
+  guard so is Some(snap) else { println("LAYERDUMP: cannot load GIDX"); return false }
+  let h0 = gguf_emb_token(snap, tok)
+  guard h0 is Some(e0) else { println("LAYERDUMP: no embedding for token \{tok}"); return false }
+  let mut h = e0
+  let seq_cap = 1
+  let kv = Array::make(2 * snap.n_kv * snap.head_dim * seq_cap, (0.0 : Float))
+  println("LAYERDUMP: arch=\{snap.arch} layers=\{snap.layers} dim=\{snap.dim} token=\{tok}")
+  for layer in 0..<snap.layers {
+    let ao = hv_attention_step(snap, layer, h, 0, kv, seq_cap)
+    h = hv_ffn_forward(snap, layer, ao)
+    let mut ss : Float = 0.0
+    for vv in h { ss = ss + vv * vv }
+    let rms = @math.powf(ss / Float::from_int(h.length()), (0.5 : Float))
+    println("LAYER \{layer} rms=\{rms}")
+  }
+  true
+}
 ///| Full 48-layer hy_v3 forward on raw GGUF weights, then top-k logits.
 pub fn run_hyv3_full_forward(gidx_path : String, tok : Int) -> Bool {
   println("=== MoonKUDA hy_v3 full forward (direct GGUF, 48 layers) ===")
@@ -519,17 +606,17 @@ pub fn run_hyv3_full_forward(gidx_path : String, tok : Int) -> Bool {
   let fo = hyv3_forward(snap, tok)
   guard fo is Some((fin, norms)) else { println("HYFULL: forward failed"); return false }
   let t1 = @ffi.moonku_time_ms()
-  println("LAYER RMS (every 6): \{norms}")
+  println("LAYER RMS (every 6): \{@debug.to_string(norms)}")
   println("LAYERS: \{snap.layers} done in \{t1 - t0} ms")
 
   let mut mn = fin[0]
   let mut mx = fin[0]
-  var finite = true
+  let mut finite = true
   for vv in fin { if vv < mn { mn = vv }; if vv > mx { mx = vv }; if !vv.is_finite() { finite = false } }
   println("FINAL HIDDEN: dim=\{fin.length()} min=\{mn} max=\{mx} finite=\{finite}")
 
   let top = hv_lm_head(snap, fin, 10)
-  println("TOP-10 TOKENS: \{top}")
+  println("TOP-10 TOKENS: \{@debug.to_string(top)}")
   let t2 = @ffi.moonku_time_ms()
   println("LM HEAD: \{t2 - t1} ms")
   finite && top.length() == 10

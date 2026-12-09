@@ -9,15 +9,15 @@ pub fn load_catalog(path : String) -> Array[ModelEntry] {
   if @ffi.moonku_read_file(p, path.length(), buf, sz.to_int()) != sz.to_int() { return [] }
   let mut text = ""
   for i in 0..<sz.to_int() {
-    text = text + Char::from_int(buf[i].to_int()).to_string()
+    text = text + (buf[i].to_int()).unsafe_to_char().to_string()
   }
   let parsed = @json.parse(text) catch {
     (_ : @json.ParseError) => return []
   }
-  let models = parsed.value("models")
+  let models = (if parsed is Object(__obj) { __obj.get("models") } else { None })
   if models is None { return [] }
   guard models is Some(models_json) else { return [] }
-  let arr = models_json.as_array()
+  let arr = (if models_json is Array(__arr) { Some(__arr) } else { None })
   guard arr is Some(items) else { return [] }
   let out : Array[ModelEntry] = []
   for item in items {
@@ -47,21 +47,21 @@ pub fn load_catalog(path : String) -> Array[ModelEntry] {
 }
 
 fn json_str(j : Json, key : String) -> String {
-  match j.value(key) {
+  match (if j is Object(__obj) { __obj.get(key) } else { None }) {
     Some(v) => match v { String(s) => s; _ => "" }
     None => ""
   }
 }
 
 fn json_int(j : Json, key : String) -> Int {
-  match j.value(key) {
+  match (if j is Object(__obj) { __obj.get(key) } else { None }) {
     Some(v) => match v { Number(n, ..) => n.to_int(); _ => 0 }
     None => 0
   }
 }
 
 fn json_bool(j : Json, key : String) -> Bool {
-  match j.value(key) {
+  match (if j is Object(__obj) { __obj.get(key) } else { None }) {
     Some(v) => match v { True => true; False => false; _ => false }
     None => false
   }

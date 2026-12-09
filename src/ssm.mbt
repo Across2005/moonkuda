@@ -1,24 +1,159 @@
 ///| Gated Delta Net (qwen35 linear attention) forward, pure MoonBit.
-///| Follows llama.cpp src/models/delta-net-base.cpp build_delta_net_autoregressive
-///| and src/models/qwen35.cpp build_layer_attn_linear (MIT licensed upstream;
-///| see LICENSE.ggml for the upstream copyright and permission notice).
-///| State layout per layer: conv [4, conv_dim] ring buffer + ssm [H_v, S_v, S_v].
+///| Semantics cross-checked against llama.cpp delta-net-base.cpp and
+///| qwen35.cpp (MIT; see LICENSE.ggml), but state is modeled with MoonBit
+///| structs instead of transliterating the C graph code.
+///| State per layer: conv ring [conv_kernel, conv_dim] + ssm [H_v, S_v, S_v].
 ///| All tensors are fetched on demand from a lazy v2 snapshot.
+
+///| Causal depthwise conv ring for one SSM layer. The newest sample lives at
+///| `pos`; `tap(0, c)` is the oldest sample of the window, matching the model
+///| semantics without exposing flat [kernel, channels] indexing.
+struct ConvRing {
+  data : Array[Float]
+  mut pos : Int
+  channels : Int
+  kernel : Int
+}
+
+fn ConvRing::new(channels : Int, kernel : Int) -> ConvRing {
+  let k = if kernel > 0 { kernel } else { 4 }
+  { data: Array::make(k * channels, (0.0 : Float)), pos: 0, channels, kernel: k }
+}
+
+///| Write the newest token's channels into the ring.
+fn ConvRing::write(self : ConvRing, x : Array[Float]) -> Unit {
+  for c in 0..<self.channels { self.data[self.pos * self.channels + c] = x[c] }
+}
+
+///| Kernel tap `t` for channel `c`; tap 0 reads the oldest sample.
+fn ConvRing::tap(self : ConvRing, t : Int, c : Int) -> Float {
+  self.data[conv_tap_index(self.pos, t, self.kernel) * self.channels + c]
+}
+
+fn ConvRing::advance(self : ConvRing) -> Unit {
+  self.pos = (self.pos + 1) % self.kernel
+}
+
+///| Recurrent state of the gated delta rule: one [S_v, S_v] matrix per value
+///| head. Row j belongs to value dim j; column i to key dim i.
+struct DeltaState {
+  data : Array[Float]
+  heads : Int
+  state_dim : Int
+}
+
+fn DeltaState::new(heads : Int, state_dim : Int) -> DeltaState {
+  { data: Array::make(heads * state_dim * state_dim, (0.0 : Float)), heads, state_dim }
+}
+
+///| One decay + delta update + readout for value head `h`, key head `kh`.
+fn DeltaState::step(
+  self : DeltaState,
+  h : Int,
+  kh : Int,
+  q : Array[Float],
+  k : Array[Float],
+  v : Array[Float],
+  beta : Float,
+  gate : Float,
+  scale : Float,
+  out : Array[Float],
+) -> Unit {
+  let s = self.state_dim
+  let head_v = v.length() / self.heads
+  let base = h * s * s
+  let decay = @math.expf(gate)
+  for i in 0..<(s * s) { self.data[base + i] = self.data[base + i] * decay }
+  let sk = ssm_zeros(s)
+  for j in 0..<s {
+    let mut acc : Float = 0.0
+    for i in 0..<s { acc = acc + self.data[base + j * s + i] * k[kh * s + i] }
+    sk[j] = acc
+  }
+  let d = ssm_zeros(s)
+  for j in 0..<s { d[j] = (v[h * head_v + j] - sk[j]) * beta }
+  for j in 0..<s {
+    let dj = d[j]
+    for i in 0..<s {
+      self.data[base + j * s + i] = self.data[base + j * s + i] + k[kh * s + i] * dj
+    }
+  }
+  for j in 0..<s {
+    let mut acc : Float = 0.0
+    for i in 0..<s { acc = acc + self.data[base + j * s + i] * q[kh * s + i] }
+    out[h * head_v + j] = acc * scale
+  }
+}
 
 pub struct SsmState {
   layer : Int
-  conv : Array[Float]
-  conv_pos : Array[Int]
-  ssm : Array[Float]
+  conv : ConvRing
+  delta : DeltaState
 }
 
-pub fn SsmState::new(layer : Int, conv_dim : Int, heads : Int, state_dim : Int) -> SsmState {
-  let conv = Array::make(4 * conv_dim, (0.0 : Float))
-  let ssm_arr = Array::make(heads * state_dim * state_dim, (0.0 : Float))
-  { layer, conv, conv_pos: [0], ssm: ssm_arr }
+pub fn SsmState::new(
+  layer : Int,
+  conv_dim : Int,
+  conv_kernel : Int,
+  heads : Int,
+  state_dim : Int,
+) -> SsmState {
+  let conv = ConvRing::new(conv_dim, conv_kernel)
+  let delta = DeltaState::new(heads, state_dim)
+  { layer, conv, delta }
 }
 
 fn ssm_zeros(n : Int) -> Array[Float] { Array::make(n, (0.0 : Float)) }
+
+///| Ring index of the sample that conv tap `t` multiplies. The ring keeps the
+///| newest sample at `conv_pos`; the window order is [oldest ... newest].
+fn conv_tap_index(conv_pos : Int, t : Int, kernel : Int) -> Int {
+  (conv_pos + 1 + t) % kernel
+}
+
+test "ssm conv taps read oldest-first window" {
+  // kernel 4, newest at slot 0 -> window order [1, 2, 3, 0].
+  assert_eq(conv_tap_index(0, 0, 4), 1)
+  assert_eq(conv_tap_index(0, 3, 4), 0)
+  // kernel 4, newest at slot 3 -> window order [0, 1, 2, 3].
+  assert_eq(conv_tap_index(3, 0, 4), 0)
+  assert_eq(conv_tap_index(3, 3, 4), 3)
+  // kernel 3 proves the mapping is not hardcoded to 4.
+  assert_eq(conv_tap_index(2, 0, 3), 0)
+  assert_eq(conv_tap_index(2, 1, 3), 1)
+  assert_eq(conv_tap_index(2, 2, 3), 2)
+}
+
+test "conv ring keeps the causal window" {
+  let ring = ConvRing::new(1, 3)
+  let one : Array[Float] = [1.0]
+  let two : Array[Float] = [2.0]
+  let three : Array[Float] = [3.0]
+  ring.write(one)
+  assert_eq(ring.tap(0, 0), 0.0)
+  assert_eq(ring.tap(2, 0), 1.0)
+  ring.advance()
+  ring.write(two)
+  assert_eq(ring.tap(0, 0), 0.0)
+  assert_eq(ring.tap(1, 0), 1.0)
+  assert_eq(ring.tap(2, 0), 2.0)
+  ring.advance()
+  ring.write(three)
+  assert_eq(ring.tap(0, 0), 1.0)
+  assert_eq(ring.tap(2, 0), 3.0)
+}
+
+test "delta state applies gated delta rule" {
+  let st = DeltaState::new(1, 2)
+  let q : Array[Float] = [1.0, 0.0]
+  let k : Array[Float] = [1.0, 0.0]
+  let v : Array[Float] = [2.0, 3.0]
+  let out : Array[Float] = [0.0, 0.0]
+  let scale = Float::from_int(1) / @math.powf(2.0, (0.5 : Float))
+  st.step(0, 0, q, k, v, 1.0, 0.0, scale, out)
+  assert_eq(out[0], 2.0 * scale)
+  assert_eq(out[1], 3.0 * scale)
+}
 
 fn sigmoid(x : Float) -> Float { Float::from_int(1) / (Float::from_int(1) + @math.expf(-x)) }
 fn softplus(x : Float) -> Float {
@@ -59,7 +194,6 @@ pub fn ssm_step(
   layer : Int,
   hidden : Array[Float],
   st : SsmState,
-  pos : Int,
 ) -> Array[Float] {
   let dim = snap.dim
   let ss_dim = snap.ssm_state
@@ -100,7 +234,8 @@ pub fn ssm_step(
     for i in 0..<inner { z[i] = all[conv_dim + i] }
   }
 
-  for c in 0..<conv_dim { st.conv[st.conv_pos[0] * conv_dim + c] = qkv[c] }
+  let kernel = st.conv.kernel
+  st.conv.write(qkv)
   let conv_w = match lazy_tensor(snap, pre + "ssm_conv1d.weight") {
     Some(w) => w
     None => return hidden
@@ -108,17 +243,12 @@ pub fn ssm_step(
   let conv_out = ssm_zeros(conv_dim)
   for c in 0..<conv_dim {
     let mut acc : Float = 0.0
-    for t in 0..<4 {
-      // ggml slides the window as [oldest ... newest] and pairs the kernel
-      // index with the same index, so weight t multiplies the sample that is
-      // (3 - t) steps old. The kernel dim is ne0 of the GGUF tensor, so
-      // element(k, c) = conv_w[k + c*kernel].
-      let idx = (st.conv_pos[0] + t) % 4
-      acc = acc + st.conv[idx * conv_dim + c] * conv_w[t + c * 4]
+    for t in 0..<kernel {
+      acc = acc + st.conv.tap(t, c) * conv_w[t + c * kernel]
     }
     conv_out[c] = acc
   }
-  st.conv_pos[0] = (st.conv_pos[0] + 1) % 4
+  st.conv.advance()
   for c in 0..<conv_dim { conv_out[c] = conv_out[c] * sigmoid(conv_out[c]) }
 
   let head_v = inner / hv
@@ -191,29 +321,7 @@ pub fn ssm_step(
   let scale = Float::from_int(1) / @math.powf(Float::from_int(ss_dim), (0.5 : Float))
   let out = ssm_zeros(inner)
   for h in 0..<hv {
-    let kh = h % hk
-    let base = h * ss_dim * ss_dim
-    let decay = @math.expf(gate[h])
-    for i in 0..<(ss_dim * ss_dim) { st.ssm[base + i] = st.ssm[base + i] * decay }
-    let sk = ssm_zeros(ss_dim)
-    for j in 0..<ss_dim {
-      let mut acc : Float = 0.0
-      for i in 0..<ss_dim { acc = acc + st.ssm[base + j * ss_dim + i] * k[kh * ss_dim + i] }
-      sk[j] = acc
-    }
-    let d = ssm_zeros(ss_dim)
-    for j in 0..<ss_dim { d[j] = (v[h * head_v + j] - sk[j]) * beta[h] }
-    for j in 0..<ss_dim {
-      let dj = d[j]
-      for i in 0..<ss_dim {
-        st.ssm[base + j * ss_dim + i] = st.ssm[base + j * ss_dim + i] + k[kh * ss_dim + i] * dj
-      }
-    }
-    for j in 0..<ss_dim {
-      let mut acc : Float = 0.0
-      for i in 0..<ss_dim { acc = acc + st.ssm[base + j * ss_dim + i] * q[kh * ss_dim + i] }
-      out[h * head_v + j] = acc * scale
-    }
+    st.delta.step(h, h % hk, q, k, v, beta[h], gate[h], scale, out)
   }
 
   let norm_w = match lazy_tensor(snap, pre + "ssm_norm.weight") {
@@ -238,23 +346,27 @@ pub fn ssm_step(
   let proj = ssm_zeros(dim)
   gemv_io(wo, gated, proj, inner, dim)
 
+  // FFN: qwen35 applies post_attention_norm to the residual sum
+  // (cur = attn_out + residual), then adds the FFN output back to that sum.
+  let res = ssm_zeros(dim)
+  for i in 0..<dim { res[i] = hidden[i] + proj[i] }
   let post_w = match lazy_tensor(snap, pre + "post_attention_norm.weight") {
     Some(w) => w
-    None => return proj
+    None => return res
   }
   let hn = ssm_zeros(dim)
-  rmsnorm(proj, post_w, hn, snap.eps)
+  rmsnorm(res, post_w, hn, snap.eps)
   let wg = match lazy_tensor(snap, pre + "ffn_gate.weight") {
     Some(w) => w
-    None => return proj
+    None => return res
   }
   let wu = match lazy_tensor(snap, pre + "ffn_up.weight") {
     Some(w) => w
-    None => return proj
+    None => return res
   }
   let wd = match lazy_tensor(snap, pre + "ffn_down.weight") {
     Some(w) => w
-    None => return proj
+    None => return res
   }
   let g = ssm_zeros(snap.ffn)
   let u = ssm_zeros(snap.ffn)
@@ -265,6 +377,6 @@ pub fn ssm_step(
   gemv_io(wd, g, fo, snap.ffn, dim)
 
   let out_h = ssm_zeros(dim)
-  for i in 0..<dim { out_h[i] = hidden[i] + proj[i] + fo[i] }
+  for i in 0..<dim { out_h[i] = res[i] + fo[i] }
   out_h
 }

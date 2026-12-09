@@ -51,7 +51,7 @@ fn read_head(path : String, cap : Int) -> (FixedArray[Byte], Int)? {
 
 fn tail_from(path : String, start : Int) -> String {
   let mut out = ""
-  for i in start..<path.length() { out = out + Char::from_int(path[i].to_int()).to_string() }
+  for i in start..<path.length() { out = out + (path[i].to_int()).unsafe_to_char().to_string() }
   out
 }
 
@@ -79,7 +79,7 @@ fn normalize_key(name : String) -> String {
     let lower = if code >= 65 && code <= 90 { code + 32 } else { code }
     let ok = (lower >= 97 && lower <= 122) || (lower >= 48 && lower <= 57)
     if ok {
-      out = out + Char::from_int(lower).to_string()
+      out = out + (lower).unsafe_to_char().to_string()
       prev_dash = false
     } else if !prev_dash && out.length() > 0 {
       out = out + "-"
@@ -97,19 +97,6 @@ fn normalize_key(name : String) -> String {
 
 fn safe_label(info : GgufInfo, fallback : String) -> String {
   if info.name.length() > 0 { info.name } else { fallback }
-}
-
-fn ends_with_gguf(name : String) -> Bool {
-  let n = name.length()
-  if n < 5 { return false }
-  let a = name[n - 5]
-  let b = name[n - 4]
-  let c = name[n - 3]
-  let d = name[n - 2]
-  let e = name[n - 1]
-  (a == '.' || (a == 'g' && b == 'g')) &&
-  ((a == '.' && b == 'g' && c == 'g' && d == 'u' && e == 'f') ||
-   (a == 'g' && b == 'g' && c == 'u' && d == 'f' && e == '.'))
 }
 
 fn is_gguf(name : String) -> Bool {
@@ -137,7 +124,7 @@ fn scan_dir(dir : String, depth : Int, out : Array[String]) -> Unit {
     let n = @ffi.moonku_dir_next(h, namebuf, namebuf.length(), isdir)
     if n <= 0 { break }
     let mut name = ""
-    for i in 0..<n { name = name + Char::from_int(namebuf[i].to_int()).to_string() }
+    for i in 0..<n { name = name + (namebuf[i].to_int()).unsafe_to_char().to_string() }
     if name == "." || name == ".." { continue }
     if name.length() > 0 && name[0].to_int() == 46 { continue }
     let full = join_path(dir, name)
@@ -202,7 +189,7 @@ fn json_escape(s : String) -> String {
     } else if code == 10 {
       out = out + "\\n"
     } else {
-      out = out + Char::from_int(code).to_string()
+      out = out + (code).unsafe_to_char().to_string()
     }
   }
   out
@@ -251,7 +238,7 @@ pub fn apply_gidx(models : Array[ModelEntry], gidx_dir : String) -> Array[ModelE
   let out : Array[ModelEntry] = []
   for e in models { out.push(e) }
   for f in files {
-    if !f.to_lower().ends_with(".gidx") { continue }
+    if !f.to_lower().has_suffix(".gidx") { continue }
     match load_gguf_direct(f) {
       None => ()
       Some(s) => {
@@ -322,7 +309,7 @@ fn scan_dir_ext(dir : String, depth : Int, ext : String, out : Array[String]) ->
     let n = @ffi.moonku_dir_next(h, namebuf, namebuf.length(), isdir)
     if n <= 0 { break }
     let mut name = ""
-    for i in 0..<n { name = name + Char::from_int(namebuf[i].to_int()).to_string() }
+    for i in 0..<n { name = name + (namebuf[i].to_int()).unsafe_to_char().to_string() }
     if name == "." || name == ".." { continue }
     if name.length() > 0 && name[0].to_int() == 46 { continue }
     let full = join_path(dir, name)

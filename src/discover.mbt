@@ -38,10 +38,6 @@ fn Cursor::u64(self : Cursor) -> Int {
   v
 }
 
-fn Cursor::skip(self : Cursor, n : Int) -> Unit {
-  self.pos = self.pos + n
-}
-
 fn Cursor::str(self : Cursor) -> String {
   let n = self.u64()
   if n <= 0 || n > self.len - self.pos {
@@ -50,7 +46,7 @@ fn Cursor::str(self : Cursor) -> String {
   }
   let mut s = ""
   for _ in 0..<n {
-    s = s + Char::from_int(self.u8()).to_string()
+    s = s + (self.u8()).unsafe_to_char().to_string()
   }
   s
 }
@@ -118,18 +114,18 @@ fn empty_info(note : String) -> GgufInfo {
 ///| Read one GGUF metadata value and return a tagged representation.
 ///| type 8 = string, 9 = array, 0-7/10-12 = scalars.
 struct MetaValue {
-  kind : Int
+  _kind : Int
   num : Int
   flt : Float
   text : String
   arr_len : Int
-  arr_elem_type : Int
+  _arr_elem_type : Int
   arr_first : Int
 }
 
 fn read_meta_value(c : Cursor, vtype : Int) -> MetaValue {
   if vtype == 8 {
-    return { kind: 8, num: 0, flt: 0.0, text: c.str(), arr_len: 0, arr_elem_type: 0, arr_first: 0 }
+    return { _kind: 8, num: 0, flt: 0.0, text: c.str(), arr_len: 0, _arr_elem_type: 0, arr_first: 0 }
   }
   if vtype == 9 {
     let etype = c.u32()
@@ -143,7 +139,7 @@ fn read_meta_value(c : Cursor, vtype : Int) -> MetaValue {
         if i == 0 { first = elem.num }
       }
     }
-    return { kind: 9, num: 0, flt: 0.0, text: "", arr_len: n, arr_elem_type: etype, arr_first: first }
+    return { _kind: 9, num: 0, flt: 0.0, text: "", arr_len: n, _arr_elem_type: etype, arr_first: first }
   }
   let width = match vtype {
     0 | 1 | 7 => 1
@@ -152,7 +148,7 @@ fn read_meta_value(c : Cursor, vtype : Int) -> MetaValue {
     10 | 11 | 12 => 8
     _ => 0
   }
-  if width == 0 { return { kind: vtype, num: 0, flt: 0.0, text: "", arr_len: 0, arr_elem_type: 0, arr_first: 0 } }
+  if width == 0 { return { _kind: vtype, num: 0, flt: 0.0, text: "", arr_len: 0, _arr_elem_type: 0, arr_first: 0 } }
   let raw = if width == 1 {
     c.u8()
   } else if width == 2 {
@@ -163,15 +159,15 @@ fn read_meta_value(c : Cursor, vtype : Int) -> MetaValue {
     c.u64()
   }
   let f = if vtype == 6 || vtype == 12 {
-    Float::reinterpret_from_uint(raw.to_uint())
+    Float::reinterpret_from_uint(raw.reinterpret_as_uint())
   } else {
     0.0
   }
-  { kind: vtype, num: raw, flt: f, text: "", arr_len: 0, arr_elem_type: 0, arr_first: 0 }
+  { _kind: vtype, num: raw, flt: f, text: "", arr_len: 0, _arr_elem_type: 0, arr_first: 0 }
 }
 
 fn block_id(name : String) -> String {
-  if !name.starts_with("blk.") { return "" }
+  if !name.has_prefix("blk.") { return "" }
   let mut out = ""
   let mut i = 4
   while i < name.length() && name[i] != '.' {
@@ -272,16 +268,16 @@ pub fn parse_gguf_header(buf : FixedArray[Byte], len : Int) -> GgufInfo {
 
     // Exact gate weight: gemma4 also has ffn_gate_inp / ffn_gate_up_exps,
     // which must not be mistaken for the dense gate projection.
-    if tname.ends_with(".ffn_gate.weight") && ffn == 0 && dims.length() > 0 {
+    if tname.has_suffix(".ffn_gate.weight") && ffn == 0 && dims.length() > 0 {
       ffn = dims[dims.length() - 1]
     }
-    if tname.ends_with(".attn_q_norm.weight") && head_dim == 0 && dims.length() > 0 {
+    if tname.has_suffix(".attn_q_norm.weight") && head_dim == 0 && dims.length() > 0 {
       head_dim = dims[0]
     }
     if tname.contains("_exps.") { has_exps = true }
     let bid = block_id(tname)
     if bid != "" {
-      if tname.ends_with(".attn_q.weight") { q_blocks.push(bid) }
+      if tname.has_suffix(".attn_q.weight") { q_blocks.push(bid) }
       if tname.contains(".ssm_") { ssm_blocks.push(bid) }
     }
   }

@@ -3,14 +3,14 @@
 ///| table, never passed to the driver (which would touch freed memory).
 
 ///| Object kinds tracked by the table.
-#derive(Show, Eq)
+///| Only the kinds the engine actually manages are listed; CUDA
+///| streams and events are not tracked by this table.
+#derive(Debug, Eq)
 pub enum ObjKind {
   Context
   Module
   Function
   Memory
-  Stream
-  Event
 }
 
 ///| A live object record: opaque driver handle + kind + owning context.
@@ -166,7 +166,7 @@ test "registry slot reuse keeps stale id invalid and new id distinct" {
   let id3 = r.insert(333UL, Function, 1UL, 0L)   // reuses slot 0, id 3
   // old id must never resolve; id-1 slot arithmetic would wrongly return id3
   assert_eq(r.is_live(id1, Memory), false)
-  assert_eq(r.get(id1).is_none(), true)
+  assert_eq(r.get(id1) is None, true)
   // new id resolves to the NEW object only
   assert_eq(r.is_live(id3, Function), true)
   assert_eq(r.handle(id3), 333UL)

@@ -58,7 +58,7 @@ fn lw_rd_u64(b : FixedArray[Byte], p : Int) -> Int64 {
 
 fn lw_ascii(b : FixedArray[Byte], p : Int, n : Int) -> String {
   let mut s = ""
-  for i in 0..<n { s = s + Char::from_int(b[p + i].to_int()).to_string() }
+  for i in 0..<n { s = s + (b[p + i].to_int()).unsafe_to_char().to_string() }
   s
 }
 
@@ -75,7 +75,7 @@ fn lw_read_all(path : String, cap : Int) -> (FixedArray[Byte], Int)? {
 ///| Load lazy snapshot: parse main header + .idx sidecar (small), no payload.
 pub fn load_lazy(snap_path : String) -> LazySnapshot? {
   let main_opt = lw_read_all_header(snap_path)
-  guard main_opt is Some((mb, mlen)) else { return None }
+  guard main_opt is Some((mb, _mlen)) else { return None }
   let idx_path = snap_path + ".idx"
   let idx_opt = lw_read_all(idx_path, 8 * 1024 * 1024)
   guard idx_opt is Some((ib, ilen)) else { return None }
@@ -91,7 +91,7 @@ pub fn load_lazy(snap_path : String) -> LazySnapshot? {
   let head_dim = lw_rd_u32(mb, hp + 8)
   let n_heads = lw_rd_u32(mb, hp + 12)
   let n_kv = lw_rd_u32(mb, hp + 16)
-  let eps = Float::reinterpret_from_uint(lw_rd_u32(mb, hp + 20).to_uint())
+  let eps = Float::reinterpret_from_uint(lw_rd_u32(mb, hp + 20).reinterpret_as_uint())
   let sp = hp + 24
   let layers = lw_rd_u32(mb, sp)
   let ssm_state = lw_rd_u32(mb, sp + 4)
@@ -224,7 +224,7 @@ pub fn load_gguf_direct(gidx_path : String) -> LazySnapshot? {
   for i in 0..<plen {
     let b = pb[12 + i].to_int()
     if b == 0 { continue }
-    gguf = gguf + Char::from_int(b).to_string()
+    gguf = gguf + (b).unsafe_to_char().to_string()
   }
   let hp = 12 + plen
   let dim = lw_rd_u32(pb, hp)
@@ -232,7 +232,7 @@ pub fn load_gguf_direct(gidx_path : String) -> LazySnapshot? {
   let head_dim = lw_rd_u32(pb, hp + 8)
   let n_heads = lw_rd_u32(pb, hp + 12)
   let n_kv = lw_rd_u32(pb, hp + 16)
-  let eps = Float::reinterpret_from_uint(lw_rd_u32(pb, hp + 20).to_uint())
+  let eps = Float::reinterpret_from_uint(lw_rd_u32(pb, hp + 20).reinterpret_as_uint())
   let layers = lw_rd_u32(pb, hp + 24)
   let expert_count = lw_rd_u32(pb, hp + 28)
   let expert_used = lw_rd_u32(pb, hp + 32)
@@ -249,7 +249,7 @@ pub fn load_gguf_direct(gidx_path : String) -> LazySnapshot? {
     let alen = lw_rd_u32(pb, hp + 48)
     if alen > 0 && alen <= 64 {
       let mut a = ""
-      for i in 0..<alen { a = a + Char::from_int(pb[hp + 52 + i].to_int()).to_string() }
+      for i in 0..<alen { a = a + (pb[hp + 52 + i].to_int()).unsafe_to_char().to_string() }
       arch = a
     }
     let ep = hp + 52 + alen

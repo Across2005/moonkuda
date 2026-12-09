@@ -77,13 +77,13 @@ fn rd_u32(b : FixedArray[Byte], pos : Int) -> Int {
 
 fn rd_f32(b : FixedArray[Byte], pos : Int) -> Float {
   let bits = rd_u32(b, pos)
-  Float::reinterpret_from_uint(bits.to_uint())
+  Float::reinterpret_from_uint(bits.reinterpret_as_uint())
 }
 
 fn ascii_string(b : FixedArray[Byte], pos : Int, n : Int) -> String {
   let mut s = ""
   for i in 0..<n {
-    let c = Char::from_int(rd_u8(b, pos + i))
+    let c = (rd_u8(b, pos + i)).unsafe_to_char()
     s = s + c.to_string()
   }
   s

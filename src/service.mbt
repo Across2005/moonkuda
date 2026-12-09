@@ -40,7 +40,7 @@ pub fn bind_entry(e : ModelEntry) -> BoundModel? {
   reset_active_snapshot()
   let cfg = make_config(e.key, e.label, e.arch, e.dim, e.ffn,
     e.n_heads, e.n_kv_heads, e.head_dim, e.layers, e.full_attn, 0.000001)
-  let runtime = service_runtime(32, e.eos, 12345UL)
+  let runtime = service_runtime(32, 12345UL)
   let tk_path = if e.snapshot.length() > 4 {
     substring_compat(e.snapshot, 0, e.snapshot.length() - 4) + ".mkt1"
   } else { "" }
@@ -58,7 +58,7 @@ pub fn bind_gidx_entry(e : ModelEntry) -> BoundModel? {
   reset_active_snapshot()
   let cfg = make_config(e.key, e.label, e.arch, e.dim, e.ffn,
     e.n_heads, e.n_kv_heads, e.head_dim, e.layers, e.full_attn, 0.000001)
-  let runtime = service_runtime(32, e.eos, 12345UL)
+  let runtime = service_runtime(32, 12345UL)
   let tokenizer = load_tokenizer("", 0)
   println("MODEL: wake key=\{e.key} gidx=\{e.gidx} layers=\{e.layers}")
   Some({ entry: e, cfg, runtime, tokenizer, gidx: e.gidx, full_stack: false })
@@ -90,7 +90,7 @@ pub fn request_model(body : String) -> String {
   let parsed = @json.parse(body) catch {
     (_ : @json.ParseError) => return ""
   }
-  match parsed.value("model") {
+  match (if parsed is Object(__obj) { __obj.get("model") } else { None }) {
     Some(v) => match v { String(s) => s; _ => "" }
     None => ""
   }
@@ -114,41 +114,41 @@ pub fn ensure_bound(models : Array[ModelEntry], bound : BoundModel?, key : Strin
 
 fn substring_compat(s : String, from : Int, to : Int) -> String {
   let mut out = ""
-  for i in from..<to { out = out + Char::from_int(s[i].to_int()).to_string() }
+  for i in from..<to { out = out + (s[i].to_int()).unsafe_to_char().to_string() }
   out
 }
 
 fn json_str_field(j : Json, key : String) -> String {
-  match j.value(key) {
+  match (if j is Object(__obj) { __obj.get(key) } else { None }) {
     Some(v) => match v { String(s) => s; _ => "" }
     None => ""
   }
 }
 
 fn json_int_field(j : Json, key : String, default : Int) -> Int {
-  match j.value(key) {
+  match (if j is Object(__obj) { __obj.get(key) } else { None }) {
     Some(v) => match v { Number(n, ..) => n.to_int(); _ => default }
     None => default
   }
 }
 
 fn json_float_field(j : Json, key : String, default : Float) -> Float {
-  match j.value(key) {
+  match (if j is Object(__obj) { __obj.get(key) } else { None }) {
     Some(v) => match v { Number(n, ..) => Float::from_double(n); _ => default }
     None => default
   }
 }
 
 fn json_bool_field(j : Json, key : String) -> Bool {
-  match j.value(key) {
+  match (if j is Object(__obj) { __obj.get(key) } else { None }) {
     Some(v) => match v { True => true; False => false; _ => false }
     None => false
   }
 }
 
 fn json_token_array(j : Json, key : String) -> Array[Int]? {
-  match j.value(key) {
-    Some(v) => match v.as_array() {
+  match (if j is Object(__obj) { __obj.get(key) } else { None }) {
+    Some(v) => match (if v is Array(__arr) { Some(__arr) } else { None }) {
       Some(arr) => {
         let out : Array[Int] = []
         for item in arr {
@@ -293,9 +293,9 @@ pub fn parse_chat(body : String) -> (String, String, Int, Bool)? {
   let model = json_str_field(parsed, "model")
   let stream = json_bool_field(parsed, "stream")
   let max_tokens = json_int_field(parsed, "max_tokens", 8)
-  let messages = parsed.value("messages")
+  let messages = (if parsed is Object(__obj) { __obj.get("messages") } else { None })
   guard messages is Some(mj) else { return None }
-  let arr = mj.as_array()
+  let arr = (if mj is Array(__arr) { Some(__arr) } else { None })
   guard arr is Some(items) else { return None }
   let mut text = ""
   for item in items {

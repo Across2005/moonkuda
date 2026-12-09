@@ -12,7 +12,7 @@
 ///| oracle, no hardcoded layer order from another engine.
 
 fn sc_has(snap : LazySnapshot, name : String) -> Bool {
-  lazy_tensor_meta(snap, name).is_some()
+  lazy_tensor_meta(snap, name) is Some(_)
 }
 
 fn sc_line(name : String, ok : Bool, detail : String) -> Unit {
@@ -44,7 +44,7 @@ pub fn sc_index(snap : LazySnapshot) -> Bool {
   let req = ["token_embd.weight", "output_norm.weight", "output.weight",
              "blk.0.attn_q.weight", "blk.0.attn_k.weight", "blk.0.attn_v.weight",
              "blk.0.attn_norm.weight", "blk.0.ffn_norm.weight"]
-  var missing = 0
+  let mut missing = 0
   for n in req { if !sc_has(snap, n) { missing = missing + 1 } }
   let ok = missing == 0
   sc_line("C1-TENSORS", ok, "hy_v3 required tensors missing=\{missing}")
@@ -57,7 +57,7 @@ pub fn sc_dims(snap : LazySnapshot) -> Bool {
     sc_skip("C2-DIMS", "shape contract not defined for arch=\{snap.arch}")
     return true
   }
-  var ok = true
+  let mut ok = true
   // GGUF stores the fastest-varying dimension first: embedding is [dim, vocab],
   // q/k/v projections are [dim, n_head*head_dim]. The inner-product dimension
   // must equal `dim` for every engine.
@@ -108,9 +108,9 @@ pub fn sc_replay(snap : LazySnapshot) -> Bool {
     sc_line("C3-REPLAY", false, "empty or mismatched slice")
     return false
   }
-  var identical = true
-  var finite = true
-  var nonzero = 0
+  let mut identical = true
+  let mut finite = true
+  let mut nonzero = 0
   for i in 0..<x.length() {
     if x[i] != y[i] { identical = false }
     if !x[i].is_finite() { finite = false }
@@ -138,16 +138,16 @@ pub fn sc_route(snap : LazySnapshot) -> Bool {
   }
   let (ea, wa) = hv_route(snap, 1, a)
   let (eb, wb) = hv_route(snap, 1, b)
-  var ok = ea.length() == snap.expert_used && eb.length() == snap.expert_used
+  let mut ok = ea.length() == snap.expert_used && eb.length() == snap.expert_used
   for e in ea { if e < 0 || e >= snap.expert_count { ok = false } }
   for e in eb { if e < 0 || e >= snap.expert_count { ok = false } }
-  var finite = true
+  let mut finite = true
   for w in wa { if !w.is_finite() { finite = false } }
   for w in wb { if !w.is_finite() { finite = false } }
   if ea == eb { ok = false }
   ok = ok && finite
   sc_line("C4-ROUTE", ok, "top-\{snap.expert_used} finite=\{finite} " +
-          "distinct=\{ea != eb} expertsA=\{ea}")
+          "distinct=\{ea != eb} expertsA=\{@debug.to_string(ea)}")
   ok
 }
 
@@ -159,8 +159,8 @@ fn sc_forward(snap : LazySnapshot, tok : Int) -> (Bool, Array[Int], Float) {
   }
   let mut h = h0
   let kv = Array::make(2 * snap.n_kv * snap.head_dim * 8, (0.0 : Float))
-  var finite = true
-  var max_rms : Float = 0.0
+  let mut finite = true
+  let mut max_rms : Float = 0.0
   for layer in 0..<snap.layers {
     let ao = hv_attention_step(snap, layer, h, 0, kv, 8)
     h = hv_ffn_forward(snap, layer, ao)
@@ -205,7 +205,7 @@ pub fn run_selfcheck(gidx_path : String) -> Bool {
   let c2 = sc_dims(snap)
   let c3 = sc_replay(snap)
   let c4 = sc_route(snap)
-  var c5 = true
+  let mut c5 = true
   if sc_is_hyv3(snap) {
     let (f1, t1, r1) = sc_forward(snap, 1)
     let (f2, t2, r2) = sc_forward(snap, 2)

@@ -3,18 +3,18 @@
 
 ///| Known CUDA Driver API result codes (subset relevant to M0).
 let cuSuccess : Int = 0
-let cuErrorInvalidValue : Int = 1
-let cuErrorOutOfMemory : Int = 2
-let cuErrorNotInitialized : Int = 3
-let cuErrorNoDevice : Int = 100
-let cuErrorInvalidDevice : Int = 101
-let cuErrorNoBinaryForGpu : Int = 218
-let cuErrorNotSupported : Int = 801
+let _cuErrorInvalidValue : Int = 1
+let _cuErrorOutOfMemory : Int = 2
+let _cuErrorNotInitialized : Int = 3
+let _cuErrorNoDevice : Int = 100
+let _cuErrorInvalidDevice : Int = 101
+let _cuErrorNoBinaryForGpu : Int = 218
+let _cuErrorNotSupported : Int = 801
 
 ///| MoonKUDA-side sentinel codes for failures detected before driver call.
 let kuErrNoDriver : Int = -1
-let kuErrBadHandle : Int = -2
-let kuErrOutOfRange : Int = -3
+let _kuErrBadHandle : Int = -2
+let _kuErrOutOfRange : Int = -3
 let kuErrBadLength : Int = -4
 
 ///| Map a raw CUresult to a stable kuResult (0 = success, negative = local,

@@ -200,7 +200,8 @@ fn sc_forward(snap : LazySnapshot, tok : Int) -> (Bool, Array[Int], Float) {
     None => return (false, [], 0.0)
   }
   let mut h = h0
-  let kv = Array::make(2 * snap.n_kv * snap.head_dim * 8, (0.0 : Float))
+  // per-layer stride matches hv_attention_step's kbase (hymt3-m2 root cause C)
+  let kv = Array::make(2 * snap.layers * snap.n_kv * snap.head_dim * 8, (0.0 : Float))
   let mut finite = true
   let mut max_rms : Float = 0.0
   for layer in 0..<snap.layers {

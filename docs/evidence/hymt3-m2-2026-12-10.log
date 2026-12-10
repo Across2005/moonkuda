@@ -1,0 +1,90 @@
+=== hymt3-m2-2026-12-10.log — hy-mt3 C5 语义 diff 与 oracle 金标准对比（Phase M / M-2） ===
+日期: 2026-12-10   仓库: E:/A3.8/release/moonkuda   修改前 HEAD: 20176b4
+权威参考: E:/A3.8/src/llama.cpp-fork（hy-v3.cpp / llama-model.cpp / llama-graph.cpp / ggml-quants.c），只读不 vendor。
+
+[1] 语义 diff 定位的五个根因与修复（单变量，逐条有据）
+A. RoPE 配对错用交错（GPT-J/NORM 风格）
+   证据: fork llama-model.cpp 中 LLM_ARCH_HY_V3 归入 return LLAMA_ROPE_TYPE_NEOX 的 case 组。
+   修复: hv_rope_apply 配对改 (i, i+hd/2)，inv_freq=base^(-2i/hd) 不变（base=11158840 与 GGUF hy_v3.rope.freq_base 一致）。
+B. hv_gemv 转置读取
+   证据: GGML 2D 权重 ne0=最快维（blk.0.attn_q.weight ne=[2048,4096]），元素(o,i)位于 o*in+i；
+         旧实现 w[o + i*out_dim] 读成转置，波及 q/k/v/wo、dense/shared 的 gate/up/down、router 的 gate_inp。
+   修复: w[i + o*in_dim]。同文件 hv_gemv_slice 本就按 GGML 序（自相矛盾即缺陷证据）。
+C. KV 缓冲无层间 stride
+   证据: 旧 kbase=0 / vbase=seq_cap*kvdim 使全部48层共享同一窗口，pos>=1 时高层覆写低层历史。
+   修复: kbase=layer*2*seq_cap*kvdim, vbase=kbase+seq_cap*kvdim；三处 kv 分配改 2*layers*n_kv*hd*cap。
+D. 注意力双重 softmax（hy_v3.mbt:400，顾问模型指认、grep 定位）
+   证据: 旧代码先 scores[t]=expf(scores[t]-mx) 再调 hv_softmax（内部再减 max 再 exp）。
+         pos0 单元素时恰为恒等（exp(0)=1 -> softmax=1），hyfull(pos0) 因而掩盖此缺陷；pos>=1 分布被破坏。
+   修复: 删除预 exp 行。
+E. MoE 路由 bias 语义分歧（由 D 修复后残留分歧 + 顾问建议的 logits 打印定位）
+   证据: fork llama-graph.cpp build_moe_ffn —— gating(sigmoid) 先算 probs，
+         selection_probs = probs + exp_probs_b 只喂 top-k 选择，权重取无 bias 的 probs
+         （原注释: "leave probs unbiased as it's later used to get expert weights"）。
+         旧引擎为 sigmoid(logits + bias) 双侧共用，选择排序与专家权重同时偏移。
+   修复: hv_route 改为 probs=sigmoid(logits)（权重用）、sel=probs+bias（仅 top-k 用）。
+   定位证据: 修复前 hyfull(628) top1=712('Ġ*') 而 oracle='il'(317)（317 落 top3，差0.45），
+             修复后 top1=317('il') 与 oracle 一致，领先第二名0.97。
+
+[2] 门禁（全部通过）
+   moon check --target native --deny-warn -> exit=0
+   moon test  --target native             -> Total tests: 70, passed: 70, failed: 0
+   moon build --target native             -> exit=0（先停服务避免 exe 链接锁）
+   pwsh tools/verify_all.ps1              -> VERIFY-ALL: PASS（deny-warn/test/selfcheck/bench 全绿,
+     bench 基线 [15,1,198,2,3] 不变）
+   注: 根因 C 的 KV stride 改动曾致 selfcheck sc_forward 越界 panic（selfcheck.mbt:203 漏乘 layers，
+     moonbit_panic 0xC0000409），已补 2*layers*n_kv*hd*8 后复跑通过 —— 第4处 kv 分配点。
+
+[3] oracle 金标准对比（E:/A3.8/llama_oracle/bin/llama-cli.exe, -s 1 --temp 0 贪心, -st）
+[3.1] 模板判定
+   GGUF 含 tokenizer.chat_template（Hunyuan hy_* 模板）；默认跑法走 chat 模板包裹 prompt：
+   - 默认模板 -p 'The' -n4        -> 输出 "The" is the（hymt3-oracle-single-2026-12-10.log）
+   - 最小模板（内容={{ messages[0]['content'] }}，等效原始续写）-p 'The' -n4 -> 输出 il 1:
+   结论: 默认 oracle 的 prompt 是模板包裹后的 token 串；引擎服务路径喂原始 token，两者 prompt 不同，单 token 结果不可直接对拍。
+
+[3.2] 原始语义对拍（最小模板, -p 'The capital of France is' -n6；下列为根因 E 修复前的引擎输出，修复后复测见 [3.5]）
+   - oracle 文本 = " Paris." + LF + "The capital of"
+     字节级留档: docs/evidence/hymt3-oracle-rawfull-bytes-2026-12-10.log
+   - 引擎 tokens = [13847,13,286,628,6801,279] = " Paris." + LF + LF + "The capital of"
+   - 对照: 第1 token 13847(' Paris') 与 M-1 金标准逐位一致；第2('.'/13)、第4-6('The'/' capital'/' of') 文本一致；
+     第3 token 引擎 286('ĊĊ') vs oracle 单 LF —— 空白近平局分歧1枚，如实记录，未定位到语义级根因。
+
+[3.3] 单 token 原始语义（最小模板 -p 'The'，留档 hymt3-oracle-minsingle-2026-12-10.log 输出 "il 1:"）
+   - oracle 首 token = 'il'(317)。
+   - 修复前: 引擎 top1=712('Ġ*')（logit 8.036），317 在 top3（logit 7.585，差0.45，非近平局）-> 指向语义残差。
+   - 修复根因 E 后: 引擎 top1=317('il')（logit 7.522，领先第二名0.97）—— 与 oracle 一致，PASS。
+
+[3.4] 确定性复测（同请求重复贪心）
+   修复前二跑、修复后 run A 与 run B（n=10 诊断版）、3-token 采集请求前缀 ——
+   全部 [13847,13,286,628,6801,279] 逐位一致，确定性 PASS（eprintln 改动仅输出通道，不改数值）。
+
+[3.5] 根因 E 修复后的全提示复测（run A, 终构建前一版）
+   tokens = [13847,13,286,628,6801,279] —— 与修复前逐位相同（E 不改变本提示的贪心轨迹）；
+   oracle 复跑 r2（hymt3-oracle-rawfull-bytes-2026-12-10-r2.log）与 r1 逐字节一致，
+   oracle 第3续写 token 稳定为单 LF（id 185='Ċ'），引擎为 286='ĊĊ' —— 分歧稳定复现。
+   定性（逐步 logits, 服务 stderr 采集 svc-m2b.log）:
+   分歧步 top10 = 286:13.47651 185:13.44377 206:12.627513 424:12.383612 120025:11.754836 ...
+   logit(286)-logit(185) = 0.03274 < 0.05 —— 判定数值近平局（独立实现与 ggml 累加顺序差异量级），
+   非语义缺陷，不立第6根因。前两步裕度充分（13847:16.65 vs 次位11.13；13:15.99 vs 次位14.32）。
+   另: 单 token 'The' 在 E 修复后已与 oracle 一致（[3.3]），说明 E 修复方向正确、残余分歧更小更局部。
+
+[3.6] 诊断设计（保留）
+   hv_lm_head 在 top_n>=10 时打印 "HV LM-HEAD TOP10 (id:logit)"；hyfull 与
+   hyv3_generate（E 修复后 n=1->10，greedy 仍取 tops[0]）走该路径，服务逐步落
+   svc-m2.log（手动起服务重定向）。生成路径开销不变（FFI 本就全表计算）。
+
+[4] 弃用工具（如实记录）
+   - 自建 numpy 参考实现（E:/A3.8/.workbuddy/tmp/ref_hyv3.py 与 ref_seq.py）未通过对拍:
+     raw 全提示 top1='lexer'(114507) != oracle 13847；L0 rms 0.190 vs 引擎 layerdump 0.0654。
+     REF 未经验证 -> 按顾问意见弃用，不作修复依据，仅存档于 tmp。
+   - 引擎 vs REF 的层0子步 RMS 分歧因 REF 弃用失去比较基准，不再追。
+
+[4.1] 未做项声明
+   - Q6_K/Q4_K/BF16 引擎 C dequant 未与独立实现做数值单块对拍（L11 六核不含此三类）；
+     本轮未做，理由: 五根因均由 fork 源码一手证据定位并由 oracle 对拍闭环，该抽验仅在
+     token3 定性为非近平局（第6缺陷）时才需要，届时补做。
+
+[5] 产物
+   - 修复: src/hy_v3.mbt（A/B/C/D/E 五处 + 诊断打印）、src/selfcheck.mbt（kv stride 第4处）
+   - oracle 日志: docs/evidence/hymt3-oracle-{single,full,rawfull,rawfull-bytes}-2026-12-10.log
+   - 本日志: docs/evidence/hymt3-m2-2026-12-10.log

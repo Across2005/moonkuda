@@ -1,0 +1,42 @@
+llama-disk: 766 tensors registered, 18594 MiB to stream, largest tensor 'token_embd.weight' 472 MiB
+
+llama-disk: streaming weights from disk, arena = 2013 MiB (auto, 1/8 of ram), direct io = 1, mlock = 0, prefetch = 0 (lookahead 16)
+
+llama-disk: 766 tensors registered, 18594 MiB to stream, largest tensor 'token_embd.weight' 472 MiB
+
+llama-disk: streaming weights from disk, arena = 2013 MiB (auto, 1/8 of ram), direct io = 1, mlock = 0, prefetch = 0 (lookahead 16)
+
+
+
+Loading model... 
+
+▄▄ ▄▄
+██ ██
+██ ██  ▀▀█▄ ███▄███▄  ▀▀█▄    ▄████ ████▄ ████▄
+██ ██ ▄█▀██ ██ ██ ██ ▄█▀██    ██    ██ ██ ██ ██
+██ ██ ▀█▄██ ██ ██ ██ ▀█▄██ ██ ▀████ ████▀ ████▀
+                                    ██    ██
+                                    ▀▀    ▀▀
+
+build      : b0-unknown
+model      : E:/A3.8/release/moonkuda/models/moe/hy-mt3-30b-a3b-q4km.gguf
+ftype      : Q4_K - Medium
+modalities : text
+
+available commands:
+  /exit or Ctrl+C     stop or exit
+  /regen              regenerate the last response
+  /clear              clear the chat history
+  /read <file>        add a text file
+  /glob <pattern>     add text files using globbing pattern
+
+
+
+> The capital of France is
+ Paris.
+The capital of
+
+[ Prompt: 1.1 t/s | Generation: 0.2 t/s ]
+
+
+Exiting...

@@ -17,11 +17,16 @@ fn hv_rmsnorm(x : Array[Float], w : FixedArray[Float], out : Array[Float],
   for i in 0..<n { out[i] = x[i] * inv * w[i] }
 }
 
+///| Matvec over a GGML 2D weight {ne0=in_dim, ne1=out_dim}: element (o, i)
+///| sits at flat offset o * in_dim + i (ne0 is the fastest dim), so
+///| y[o] = sum_i x[i] * w[i + o * in_dim]. The previous
+///| w[o + i * out_dim] read the TRANSPOSE and scrambled every projection
+///| (q/k/v/wo, gate/up/down, router) — hymt3-m2 root cause #2.
 fn hv_gemv(w : FixedArray[Float], x : Array[Float], y : Array[Float],
            in_dim : Int, out_dim : Int) -> Unit {
   for o in 0..<out_dim {
     let mut acc : Float = 0.0
-    for i in 0..<in_dim { acc = acc + x[i] * w[o + i * out_dim] }
+    for i in 0..<in_dim { acc = acc + x[i] * w[i + o * in_dim] }
     y[o] = acc
   }
 }
@@ -63,8 +68,9 @@ fn hv_gemv_slice(w : FixedArray[Float], x : Array[Float], y : Array[Float],
   }
 }
 
-///| Router: sigmoid(logits + bias) -> top-k -> normalized weights x scale.
-///| Returns (expert_indices, weights) arrays.
+///| Router per fork semantics: probs = sigmoid(logits) (unbiased);
+///| selection = probs + exp_probs_b -> top-k; weights gather unbiased probs,
+///| sum-normalized, then x expert_weights_scale. Returns (indices, weights).
 pub fn hv_route(snap : LazySnapshot, layer : Int, x : Array[Float]) ->
                 (Array[Int], Array[Float]) {
   let pre = "blk." + layer.to_string() + "."
@@ -81,9 +87,18 @@ pub fn hv_route(snap : LazySnapshot, layer : Int, x : Array[Float]) ->
   }
   let logits = hv_zeros(e)
   hv_gemv(wg, x, logits, dim, e)
+  // Fork llama-graph.cpp build_moe_ffn: gating (sigmoid) runs FIRST, then the
+  // selection bias is added AFTER the sigmoid and feeds ONLY the top-k choice;
+  // expert weights gather the UNBIASED sigmoid probs ("leave probs unbiased
+  // as it's later used to get expert weights"). sigmoid(logits+bias) on both
+  // sides was hymt3-m2 root cause #5.
   let probs = hv_zeros(e)
-  for i in 0..<e { probs[i] = hv_sigmoid(logits[i] + bias[i]) }
-  let experts = hv_topk(probs, k)
+  let sel = hv_zeros(e)
+  for i in 0..<e {
+    probs[i] = hv_sigmoid(logits[i])
+    sel[i] = probs[i] + bias[i]
+  }
+  let experts = hv_topk(sel, k)
   let mut sum : Float = 0.0
   for i in experts { sum = sum + probs[i] }
   let weights = hv_zeros(k)
@@ -275,16 +290,21 @@ fn hv_rope_freqs(hd : Int, base : Float) -> Array[Float] {
   out
 }
 
+///| RoPE for hy_v3 heads. The fork classifies LLM_ARCH_HY_V3 as
+///| LLAMA_ROPE_TYPE_NEOX (llama-model.cpp:3656 group, returns NEOX), so pairs
+///| are (i, i + hd/2) with the shared angle pos * freqs[i] — NOT the
+///| interleaved (2i, 2i+1) NORM/GPT-J pairing. Evidence: hymt3-m2 diff.
 fn hv_rope_apply(vec : Array[Float], freqs : Array[Float], pos : Int) -> Unit {
+  let half = freqs.length()
   let mut i = 0
-  while i < freqs.length() && 2 * i + 1 < vec.length() {
+  while i < half && i + half < vec.length() {
     let ang = Float::from_int(pos) * freqs[i]
     let c = @math.cosf(ang)
     let s = @math.sinf(ang)
-    let a = vec[2 * i]
-    let b = vec[2 * i + 1]
-    vec[2 * i] = a * c - b * s
-    vec[2 * i + 1] = a * s + b * c
+    let a = vec[i]
+    let b = vec[i + half]
+    vec[i] = a * c - b * s
+    vec[i + half] = a * s + b * c
     i = i + 1
   }
 }
@@ -364,9 +384,11 @@ fn hv_attention_step(
     for d in 0..<hd { k[h * hd + d] = seg[d] }
   }
 
-  // store K,V at pos
-  let kbase = 0
-  let vbase = seq_cap * kvdim
+  // store K,V at pos — per-layer stride: every layer owns its own
+  // [K slots][V slots] window, otherwise layer N+1 overwrites layer N's
+  // history and cross-token attention reads the wrong layer (hymt3-m2 #3).
+  let kbase = layer * 2 * seq_cap * kvdim
+  let vbase = kbase + seq_cap * kvdim
   for d in 0..<kvdim { kv[kbase + pos * kvdim + d] = k[d] }
   for d in 0..<kvdim { kv[vbase + pos * kvdim + d] = v[d] }
 
@@ -385,7 +407,8 @@ fn hv_attention_step(
       scores[t] = sc * scale
       if scores[t] > mx { mx = scores[t] }
     }
-    for t in 0..<=pos { scores[t] = @math.expf(scores[t] - mx) }
+    // hv_softmax already subtracts the max and exponentiates internally;
+    // pre-exp here made it a softmax-of-softmax for pos>=1 (hymt3-m2 #4).
     hv_softmax(scores, probs, pos + 1)
     for d in 0..<hd {
       let mut acc : Float = 0.0
@@ -465,6 +488,13 @@ fn hv_lm_head(snap : LazySnapshot, hidden : Array[Float], top_n : Int) -> Array[
       }
     }
   }
+  // diagnostic: hyfull (top_n >= 10) prints logits so oracle near-ties can be
+  // judged numerically; generation paths pass top_n 1/4 and stay silent.
+  if top_n >= 10 {
+    let mut s = "HV LM-HEAD TOP10 (id:logit):"
+    for i in 0..<n { s = s + " " + best_ids[n - 1 - i].to_string() + ":" + best_vals[n - 1 - i].to_string() }
+    eprintln(s) // stderr is unbuffered: survives service stdout block-buffering
+  }
   let out : Array[Int] = []
   for i in 0..<n { out.push(best_ids[n - 1 - i]) }
   out
@@ -476,7 +506,7 @@ fn hyv3_forward(snap : LazySnapshot, tok : Int) -> (Array[Float], Array[Float])?
   let h0 = gguf_emb_token(snap, tok)
   guard h0 is Some(e0) else { return None }
   let mut h = e0
-  let kv = Array::make(2 * snap.n_kv * snap.head_dim * 8, (0.0 : Float))
+  let kv = Array::make(2 * snap.layers * snap.n_kv * snap.head_dim * 8, (0.0 : Float))
   let norms : Array[Float] = []
   for layer in 0..<snap.layers {
     let ao = hv_attention_step(snap, layer, h, 0, kv, 8)
@@ -536,7 +566,7 @@ pub fn hyv3_generate(gidx_path : String, prompt : Array[Int], max_tokens : Int)
   guard so is Some(snap) else { return out }
   let seq_cap = prompt.length() + max_tokens
   if seq_cap > 64 { return out }
-  let kv = Array::make(2 * snap.n_kv * snap.head_dim * seq_cap, (0.0 : Float))
+  let kv = Array::make(2 * snap.layers * snap.n_kv * snap.head_dim * seq_cap, (0.0 : Float))
   // prefill: run the prompt through the stack, keeping KV for later positions
   let mut pos = 0
   let mut last : Array[Float] = hv_zeros(snap.dim)
@@ -549,7 +579,9 @@ pub fn hyv3_generate(gidx_path : String, prompt : Array[Int], max_tokens : Int)
   // decode: greedy, each sampled token becomes the next position
   let mut generated = 0
   while generated < max_tokens {
-    let tops = hv_lm_head(snap, last, 1)
+    // n=10: tops[0] still drives greedy, and hv_lm_head's >=10 diagnostic
+    // prints step logits so oracle near-ties can be judged (hymt3-m2).
+    let tops = hv_lm_head(snap, last, 10)
     if tops.length() == 0 { break }
     let tok = tops[0]
     out.push(tok)
@@ -581,7 +613,7 @@ pub fn run_hyv3_layerdump(gidx_path : String, tok : Int) -> Bool {
   guard h0 is Some(e0) else { println("LAYERDUMP: no embedding for token \{tok}"); return false }
   let mut h = e0
   let seq_cap = 1
-  let kv = Array::make(2 * snap.n_kv * snap.head_dim * seq_cap, (0.0 : Float))
+  let kv = Array::make(2 * snap.layers * snap.n_kv * snap.head_dim * seq_cap, (0.0 : Float))
   println("LAYERDUMP: arch=\{snap.arch} layers=\{snap.layers} dim=\{snap.dim} token=\{tok}")
   for layer in 0..<snap.layers {
     let ao = hv_attention_step(snap, layer, h, 0, kv, seq_cap)

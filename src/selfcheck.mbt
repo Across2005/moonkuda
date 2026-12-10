@@ -245,7 +245,7 @@ fn sc_forward(snap : LazySnapshot, tok : Int) -> (Bool, Array[Int], Float) {
     fin[i] = h[i] * inv2 * onw[i]
     if !fin[i].is_finite() { finite = false }
   }
-  let top = hv_lm_head(snap, fin, 10)
+  let top = hv_lm_head(snap, fin, 10, false)
   if top.length() != 10 { finite = false }
   (finite, top, max_rms)
 }

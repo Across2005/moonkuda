@@ -7,18 +7,16 @@
 ///| w_down: GGML [hc_dim, low_rank] rows 0..low_rank-1; w_up: [low_rank, hc_dim];
 ///| w_inject: GGML [hc_dim, hc] stored as the tail low_rank..low_rank+hc of the
 ///| combined down_inject tensor (dims[1] = low_rank + hc) — caller slices it.
-fn q4_hc_mix_core(x : Array[Float], norm_w : Array[Float],
-                  down_w : Array[Float], up_w : Array[Float],
-                  inject_w : Array[Float]?,
+fn q4_hc_mix_core(x : Array[Float], norm_w : FixedArray[Float],
+                  comb : FixedArray[Float], up_w : FixedArray[Float],
                   hc : Int, dim : Int, low_rank : Int,
                   eps : Float) -> (Array[Float], Array[Float])? {
   let hc_dim = hc * dim
   if x.length() != hc_dim || norm_w.length() != hc_dim { return None }
-  if down_w.length() != hc_dim * low_rank || up_w.length() != low_rank * hc_dim { return None }
-  match inject_w {
-    Some(w) => if w.length() != hc_dim * hc { return None }
-    None => ()
-  }
+  // comb is the combined [hc_dim, low_rank+hc] down_inject tensor:
+  // rows 0..low_rank-1 = down, rows low_rank..low_rank+hc-1 = inject.
+  if comb.length() != hc_dim * (low_rank + hc) { return None }
+  if up_w.length() != low_rank * hc_dim { return None }
   // grouped RMSNorm: reduce over one stream, scale by the [dim, hc] gamma
   let xn = Array::make(hc_dim, (0.0 : Float))
   for c in 0..<hc {
@@ -33,7 +31,7 @@ fn q4_hc_mix_core(x : Array[Float], norm_w : Array[Float],
   for o in 0..<low_rank {
     let mut acc = (0.0 : Float)
     let ob = o * hc_dim
-    for i in 0..<hc_dim { acc = acc + xn[i] * down_w[ob + i] }
+    for i in 0..<hc_dim { acc = acc + xn[i] * comb[ob + i] }
     lo[o] = hv_silu(acc / Float::from_int(hc))
   }
   // gate = up @ lo  -> [hc_dim]
@@ -53,18 +51,13 @@ fn q4_hc_mix_core(x : Array[Float], norm_w : Array[Float],
       mixed[d] = mixed[d] + xn[base + d] * hv_sigmoid(gate[base + d]) * inv_hc
     }
   }
-  // inject[c] = w_inject[:, c] . xn
+  // inject[c] = comb[:, low_rank+c] . xn
   let inject : Array[Float] = []
-  match inject_w {
-    Some(w) => {
-      for c in 0..<hc {
-        let mut acc = (0.0 : Float)
-        let ob = c * hc_dim
-        for i in 0..<hc_dim { acc = acc + xn[i] * w[ob + i] }
-        inject.push(acc)
-      }
-    }
-    None => ()
+  for c in 0..<hc {
+    let mut acc = (0.0 : Float)
+    let ob = (low_rank + c) * hc_dim
+    for i in 0..<hc_dim { acc = acc + xn[i] * comb[ob + i] }
+    inject.push(acc)
   }
   Some((mixed, inject))
 }
@@ -84,30 +77,12 @@ fn q4_hc_combine_core(residual : Array[Float], block_out : Array[Float],
   Some(out)
 }
 
-///| Split the combined [hc_dim, low_rank+hc] down_inject tensor into the
-///| down rows (0..low_rank) and the inject tail rows (low_rank..low_rank+hc).
-fn q4_split_down_inject(comb : Array[Float], hc_dim : Int, low_rank : Int, hc : Int)
-                        -> (Array[Float], Array[Float])? {
-  if comb.length() != hc_dim * (low_rank + hc) { return None }
-  let down = Array::make(hc_dim * low_rank, (0.0 : Float))
-  let inj = Array::make(hc_dim * hc, (0.0 : Float))
-  for o in 0..<low_rank {
-    let ob = o * hc_dim
-    for i in 0..<hc_dim { down[ob + i] = comb[ob + i] }
-  }
-  for c in 0..<hc {
-    let ob = (low_rank + c) * hc_dim
-    let tb = c * hc_dim
-    for i in 0..<hc_dim { inj[tb + i] = comb[ob + i] }
-  }
-  Some((down, inj))
-}
-
-///| Copy a FixedArray into a growable Array (lazy_tensor returns FixedArray).
-fn q4_arr(fa : FixedArray[Float]) -> Array[Float] {
-  let a : Array[Float] = []
-  for i in 0..<fa.length() { a.push(fa[i]) }
-  a
+///| Test helper: build a FixedArray from an Array (FixedArray elements are
+///| assignable, so this is a straight copy with no aliasing surprises).
+fn q4_fa(src : Array[Float]) -> FixedArray[Float] {
+  let fa = FixedArray::make(src.length(), (0.0 : Float))
+  for i in 0..<src.length() { fa[i] = src[i] }
+  fa
 }
 
 ///| Production wrapper: load the named HC stem tensors from a snapshot.
@@ -121,11 +96,7 @@ pub fn q4_hc_mix(snap : LazySnapshot, stem : String, x : Array[Float])
   let norm_w = match lazy_tensor(snap, stem + "_norm.weight") { Some(w) => w; None => return None }
   let down_inj = match lazy_tensor(snap, stem + "_down_inject.weight") { Some(w) => w; None => return None }
   let up_w = match lazy_tensor(snap, stem + "_up.weight") { Some(w) => w; None => return None }
-  let hc_dim = hc * dim
-  let sp = q4_split_down_inject(q4_arr(down_inj), hc_dim, low_rank, hc)
-  guard sp is Some((down_w, inject_w)) else { return None }
-  q4_hc_mix_core(x, q4_arr(norm_w), down_w, q4_arr(up_w), Some(inject_w),
-                 hc, dim, low_rank, snap.eps)
+  q4_hc_mix_core(x, norm_w, down_inj, up_w, hc, dim, low_rank, snap.eps)
 }
 
 
@@ -403,10 +374,12 @@ test "hc_mix is invariant to positive scaling of the wide input (rmsnorm propert
   let down_w : Array[Float] = [(1.0 : Float), (2.0 : Float)]
   let up_w : Array[Float] = [(1.0 : Float), (1.0 : Float)]
   let inj_w : Array[Float] = [(1.0 : Float), (1.0 : Float), (1.0 : Float), (1.0 : Float)]
+  // comb = [down rows | inject tail rows], hc_dim=2, low_rank=1, hc=2
+  let comb : Array[Float] = down_w + inj_w
   let x : Array[Float] = [(2.0 : Float), (4.0 : Float)]
   let y : Array[Float] = [(20.0 : Float), (40.0 : Float)]
-  let a = q4_hc_mix_core(x, norm_w, down_w, up_w, Some(inj_w), 2, 1, 1, eps)
-  let b = q4_hc_mix_core(y, norm_w, down_w, up_w, Some(inj_w), 2, 1, 1, eps)
+  let a = q4_hc_mix_core(x, q4_fa(norm_w), q4_fa(comb), q4_fa(up_w), 2, 1, 1, eps)
+  let b = q4_hc_mix_core(y, q4_fa(norm_w), q4_fa(comb), q4_fa(up_w), 2, 1, 1, eps)
   guard a is Some((ma, ia)) else { assert_eq(true, false); return }
   guard b is Some((mb, ib)) else { assert_eq(true, false); return }
   assert_eq((ma[0] - mb[0]).abs() < (0.000001 : Float), true)
@@ -422,8 +395,9 @@ test "hc_mix dim=1 eps=0 hand-computed values" {
   let down_w : Array[Float] = [(1.0 : Float), (2.0 : Float)]
   let up_w : Array[Float] = [(1.0 : Float), (1.0 : Float)]
   let inj_w : Array[Float] = [(1.0 : Float), (1.0 : Float), (1.0 : Float), (1.0 : Float)]
+  let comb : Array[Float] = down_w + inj_w
   let x : Array[Float] = [(2.0 : Float), (4.0 : Float)]
-  let a = q4_hc_mix_core(x, norm_w, down_w, up_w, Some(inj_w), 2, 1, 1, eps)
+  let a = q4_hc_mix_core(x, q4_fa(norm_w), q4_fa(comb), q4_fa(up_w), 2, 1, 1, eps)
   guard a is Some((mixed, inj)) else { assert_eq(true, false); return }
   let expect = hv_sigmoid(hv_silu((1.5 : Float)))
   assert_eq((mixed[0] - expect).abs() < (0.000001 : Float), true)
@@ -431,15 +405,27 @@ test "hc_mix dim=1 eps=0 hand-computed values" {
   assert_eq((inj[1] - (2.0 : Float)).abs() < (0.000001 : Float), true)
 }
 
-test "split down_inject: down rows first, inject tail rows" {
-  // hc_dim=4, low_rank=2, hc=1 -> comb is [4, 3] row-major
+test "comb layout: down rows first, inject rows at the tail (core reads by offset)" {
+  // hc_dim=2, low_rank=1, hc=1 -> comb is [2, 2] row-major:
+  //   down row 0 = comb[0..1], inject row 0 = comb[2..3]
   let comb : Array[Float] = []
-  for i in 0..<12 { comb.push(Float::from_int(i)) }
-  let sp = q4_split_down_inject(comb, 4, 2, 1)
-  guard sp is Some((down, inj)) else { assert_eq(true, false); return }
-  assert_eq(down.length(), 8)
-  assert_eq(inj.length(), 4)
-  // down rows 0..1 = comb[0..7] ; inject row = comb[8..11]
-  for i in 0..<8 { assert_eq(down[i], comb[i]) }
-  for i in 0..<4 { assert_eq(inj[i], comb[8 + i]) }
+  for i in 0..<4 { comb.push(Float::from_int(i)) }
+  // down row is comb[0..1]; the inject row is comb[low_rank*hc_dim ..] = comb[2..3]
+  let eps = (0.0 : Float)
+  let norm_w : Array[Float] = [(1.0 : Float), (1.0 : Float)]
+  let up_w : Array[Float] = [(1.0 : Float), (1.0 : Float)]
+  let x : Array[Float] = [(2.0 : Float), (4.0 : Float)]
+  let a = q4_hc_mix_core(x, q4_fa(norm_w), q4_fa(comb), q4_fa(up_w), 1, 2, 1, eps)
+  guard a is Some((mixed, inj)) else { assert_eq(true, false); return }
+  // xn = x/sqrt(mean(x^2)) with eps=0 -> xn=[1/sqrt(10), 2/sqrt(10)] scaled by norm_w=1
+  // lo = down_row . xn = 1*xn0 + 2*xn1 = 5/sqrt(10); silu(lo/1)
+  // gate = up . lo = lo ; mixed = xn0*sigmoid(gate)
+  // inject[0] = inject_row . xn = comb[2]*xn0 + comb[3]*xn1 = 2*xn0 + 3*xn1
+  let n10 = Float::from_int(1) / @math.powf((10.0 : Float), (0.5 : Float))
+  let lo = hv_silu((4.0 : Float) * n10)
+  let expect_m0 = (2.0 : Float) * n10 * hv_sigmoid(lo)
+  let expect_m1 = (4.0 : Float) * n10 * hv_sigmoid(lo)
+  assert_eq((mixed[0] - expect_m0).abs() < (0.000001 : Float), true)
+  assert_eq((mixed[1] - expect_m1).abs() < (0.000001 : Float), true)
+  assert_eq((inj[0] - ((16.0 : Float) * n10)).abs() < (0.000001 : Float), true)
 }

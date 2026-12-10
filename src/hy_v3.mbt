@@ -455,7 +455,8 @@ fn hv_ffn_forward(snap : LazySnapshot, layer : Int,
 }
 
 ///| LM head logits using output.weight (untied head for hy_v3).
-fn hv_lm_head(snap : LazySnapshot, hidden : Array[Float], top_n : Int) -> Array[Int] {
+fn hv_lm_head(snap : LazySnapshot, hidden : Array[Float], top_n : Int,
+                 diag : Bool) -> Array[Int] {
   let t = match lazy_tensor_meta(snap, "output.weight") {
     Some(t) => t; None => return gguf_lm_head(snap, hidden, top_n)
   }
@@ -488,9 +489,9 @@ fn hv_lm_head(snap : LazySnapshot, hidden : Array[Float], top_n : Int) -> Array[
       }
     }
   }
-  // diagnostic: hyfull (top_n >= 10) prints logits so oracle near-ties can be
-  // judged numerically; generation paths pass top_n 1/4 and stay silent.
-  if top_n >= 10 {
+  // Diagnostic only: prints logits so oracle near-ties can be judged
+  // numerically. Gated by an explicit flag — production paths never print.
+  if diag && top_n >= 10 {
     let mut s = "HV LM-HEAD TOP10 (id:logit):"
     for i in 0..<n { s = s + " " + best_ids[n - 1 - i].to_string() + ":" + best_vals[n - 1 - i].to_string() }
     eprintln(s) // stderr is unbuffered: survives service stdout block-buffering
@@ -581,7 +582,7 @@ pub fn hyv3_generate(gidx_path : String, prompt : Array[Int], max_tokens : Int)
   while generated < max_tokens {
     // n=10: tops[0] still drives greedy, and hv_lm_head's >=10 diagnostic
     // prints step logits so oracle near-ties can be judged (hymt3-m2).
-    let tops = hv_lm_head(snap, last, 10)
+    let tops = hv_lm_head(snap, last, 10, false)
     if tops.length() == 0 { break }
     let tok = tops[0]
     out.push(tok)
@@ -600,7 +601,7 @@ pub fn hyv3_top_tokens(gidx_path : String, tok : Int, n : Int) -> Array[Int] {
   guard so is Some(snap) else { return [] }
   let fo = hyv3_forward(snap, tok)
   guard fo is Some((fin, _)) else { return [] }
-  hv_lm_head(snap, fin, n)
+  hv_lm_head(snap, fin, n, false)
 }
 
 ///| Per-layer hidden RMS for one token: the layer-by-layer fingerprint used to
@@ -647,7 +648,7 @@ pub fn run_hyv3_full_forward(gidx_path : String, tok : Int) -> Bool {
   for vv in fin { if vv < mn { mn = vv }; if vv > mx { mx = vv }; if !vv.is_finite() { finite = false } }
   println("FINAL HIDDEN: dim=\{fin.length()} min=\{mn} max=\{mx} finite=\{finite}")
 
-  let top = hv_lm_head(snap, fin, 10)
+  let top = hv_lm_head(snap, fin, 10, true)
   println("TOP-10 TOKENS: \{@debug.to_string(top)}")
   let t2 = @ffi.moonku_time_ms()
   println("LM HEAD: \{t2 - t1} ms")

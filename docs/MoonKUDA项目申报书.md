@@ -53,7 +53,7 @@ MoonBit 生态缺少一个把调度、算子和权重路径都放在语言侧的
 - 没有量化 GEMM、tensor-core 或 FlashAttention，attention 仍按逐 head GEMV 编排。
 - KV 块表与写时复制属于管理层，device 侧 PagedAttention、抢占换出与 CUDA Graph 未实现。
 - 全量权重快照已接通全栈前向（0.8B 2,870 MB、2B 7,179 MB）。自洽性契约 C5（回复可读性）已通过：修复根因 A（SSM conv tap 反向）与根因 B（post_attention_norm 漏 attention 残差）后，0.8B 贪心续写可读，服务路径（HTTP `/v1/completions`，`engine_scope=full-stack`）4 条代表性提示 France→` Paris, and the`、Japan→` Tokyo, and the`、Germany→` Berlin.`、`2 + 2 =`→` 4`，同提示两次运行 token 逐位一致。证据：`docs/evidence/c5-root-cause-2026-12-09.log`、`docs/evidence/mvp-service-2026-12-10.log`。
-- 性能为 host 侧 FP32 编排的实测口径（默认 debug 构建；`moon build --release` 实测 0.8B bench 0.294 tok/s、hy-mt3 CLI 单 token 全前向 26.4 s）：0.8B 0.205 tok/s、2B 0.088 tok/s（bench 8-token，有效带宽约 0.6 GB/s，GPU 显存带宽利用率约 1%）、hy-mt3 30B 服务路径 decode 0.012 tok/s（81–85 s/token，热态整请求 381 s，冷启动首请求另含 18.6 GB 权重加载）。hy_v3 前向为纯 MoonBit 标量 CPU 循环（不走 GPU 算子、无 SIMD），按需反量化不驻留权重——GPU 化与向量化列入后续阶段。权重驻主机内存、GPU 仅执行小算子；带宽利用与 GPU 化优化列入后续阶段，当前口径为实测环境事实。
+- 性能为 **纯 host 侧 FP32 编排**的实测口径（默认 debug 构建；`moon build --release` 实测 0.8B bench 0.294 tok/s、hy-mt3 CLI 单 token 全前向 26.4 s）：0.8B 0.205 tok/s、2B 0.088 tok/s（bench 8-token，有效带宽约 0.6 GB/s）、hy-mt3 30B 服务路径 decode 0.012 tok/s（81–85 s/token，热态整请求 381 s，冷启动首请求另含 18.6 GB 权重加载）。这三组数字对应的前向**不含任何 GPU 算子执行**——实测依据：`bench` 默认路径（GPU 后端可用）0.294 tok/s 与 `MOONKUDA_FORCE_SIM=1`（强制 CPU）0.307 tok/s 同速，说明该路径与 GPU 无关；hy_v3 前向为纯 MoonBit 标量 CPU 循环（不走 GPU 算子、无 SIMD），按需反量化不驻留权重。GPU 后端当前覆盖范围为**算子级双后端对拍**（9 个 PTX kernel 与其 CPU 孪生逐算子比对），真实权重路径的设备化（权重流过式有序加载、量化融合 GEMV、统一架构层循环）按引擎重写阶段推进。
 
 ### 使用方式
 
@@ -118,7 +118,7 @@ pwsh tools/bench_models.ps1
 
 | 模型 | 实测吞吐（debug 构建） | release 构建实测 | 说明 |
 | --- | --- | --- | --- |
-| 0.8B | 0.205 tok/s（bench 8-token） | 0.294 tok/s | host 侧 FP32 编排，权重驻主机内存，GPU 执行小算子，有效带宽约 0.6–0.9 GB/s |
+| 0.8B | 0.205 tok/s（bench 8-token） | 0.294 tok/s | **纯 host 侧 FP32 编排**（实测：该路径强制 CPU 与默认同速，无 GPU 参与），有效带宽约 0.6–0.9 GB/s |
 | 2B | 0.088 tok/s（bench 8-token） | — | 同上 |
 | hy-mt3 30B | 服务 decode 81–85 s/token（0.012 tok/s，4 次 POST 的 tpot）；CLI 单 token全前向约 46 s | CLI 单 token 全前向 26.4 s（层 19.6 s + LM head 6.9 s），top-10 与 debug 逐位一致 | 首 token 时间 345–497 s（ttft），其中 idle 5 分钟后的首个请求含 18.6 GB 权重懒加载——热态整请求（5-token 预填充 + 2 token）实测 381 s。瓶颈三层：hy_v3 前向为纯 MoonBit 标量 CPU 循环（未走 GPU 算子、无 SIMD）、量化核按需反量化无权重驻留、LM head 标量点积；GPU 化与向量化属后续阶段 |
 
@@ -180,7 +180,7 @@ MoonBit 源码 10,473 行（`src/` 下 29 个 `.mbt` 文件行数合计，含 te
 | 功能范围扩张           | SSM、量化 GEMM、PagedAttention 等不断加入 | 申报书明确边界，先保证已声明路径可构建、可运行、可复现            |
 | 许可证合规            | 参考实现与上游代码混淆                      | README 单独列明参考来源和许可，代码独立实现，不复制上游文件；`LICENSE.ggml` 与分发文件头承载上游 MIT 声明 |
 | 回复质量回归风险   | 前向语义缺陷曾导致 hy-mt3 输出乱码重复、0.8B 输出不可读 | hy-mt3 五根因已修并完成外部 oracle 逐 token 对拍，0.8B 根因 A/B 已修；`verify_all.ps1` 四阶段门禁与确定性复测守住回归；qwen4exp 因 fork 张量命名错位无外部 oracle，以 C1–C5 自洽契约验收（`docs/evidence/hymt3-m2-2026-12-10.log`、`c5-oracle.log`） |
-| 性能口径被误读         | 实测 0.012–0.205 tok/s 远低于独显预期         | 逐模型标注 host 侧 FP32 编排、显存带宽利用率约 1% 与瓶颈位置（主机带宽/反量化），GPU 化列入后续阶段 |
+| 性能口径被误读         | 实测 0.012–0.205 tok/s 远低于独显预期         | 逐模型标注**纯 host 侧 FP32 编排**（该路径无 GPU 参与，以强制 CPU 同速实验为证）、瓶颈位置（主机侧反量化与标量 GEMV），并单列 GPU 后端当前覆盖范围（算子级对拍）；真实权重路径的设备化列入引擎重写阶段 |
 
 ## 相关研究与实践基础
 

@@ -1,0 +1,32 @@
+=== r0-correction-2026-12-10.log — L13 重写 R0（纠错 + 归档 + 申报书更正） ===
+仓库 HEAD(改前): ff0585b
+
+[1] R0-01 申报书性能口径更正
+    改前: 「host 侧 FP32 编排，权重驻主机内存，GPU 执行小算子」
+    改后: 「纯 host 侧 FP32 编排（实测：该路径强制 CPU 与默认同速，无 GPU 参与）」，
+          并单列 GPU 后端当前覆盖范围 = 算子级双后端对拍（9 PTX kernel + CPU 孪生）。
+    同步修改: 功能边界性能段、实测性能表 0.8B 行、风险表性能行。
+    依据: bench 默认 0.294 tok/s vs MOONKUDA_FORCE_SIM=1 0.307 tok/s
+          -> 强制 CPU 不变慢 => 该路径零 GPU 执行（旧表述与实测矛盾）。
+
+[2] R0-02 q4_hc_mix 零拷贝 (src/qwen4exp.mbt)
+    改前: 每调用全量复制 down_inject 8.5MB + up_w 8.4MB + norm_w 32KB
+          (3 次调用/层 x 41 层 => 约 2 GB/token 级拷贝)。
+    改后: core 权重参数改 FixedArray[Float]；combined down_inject 按行偏移直读
+          (down 行 0..low_rank-1，inject 行 low_rank..low_rank+hc-1)；
+          q4_arr / q4_split_down_inject 已删除 => 生产路径零拷贝。
+    测试: 新增 comb 布局语义单测，替换原 split 单测；80/80 通过。
+
+[3] R0-03 生产路径诊断打印门控 (src/hy_v3.mbt, src/selfcheck.mbt)
+    改前: hv_lm_head 在 top_n>=10 时无条件 eprintln；hyv3_generate 传 10 => 每 token 打印。
+    改后: hv_lm_head 增加 diag:Bool 显式开关；hyv3_generate=false、hyv3_top_tokens=false、
+          run_hyv3_full_forward(hyfull 诊断)=true、selfcheck=false。
+
+[4] R0-04 旧前向基线归档 (docs/archive/2026-12-10/)
+    快照 9 个文件 + README.md（字节数、SHA256、角色、恢复方式）。
+    归档为副本，构建仍用 src/ 现行文件（旧路径在 R4 切换前保持可用）。
+
+[5] 门禁
+    moon check --target native --deny-warn -> exit=0
+    moon test  --target native             -> Total tests: 80, passed: 80, failed: 0
+    moon build --target native             -> exit=0

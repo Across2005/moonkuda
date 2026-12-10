@@ -1,0 +1,31 @@
+# 两个 MoE 模型运行情况如实记录（2026-12-10 快照）
+
+口径：全部为实测值；未验证项明确标注，不以推断充数。
+
+## 1. hy-mt3-30b-a3b-q4km（18.16 GB，hy_v3 架构，48 层，128 专家 top-8）
+
+| 维度 | 实测 |
+| --- | --- |
+| 加载 | ready：GIDX 直连（hy-mt3.gidx），selfcheck C1–C5 全 PASS（C3 专家切片位级一致、C5 前向有限 RMS 有界） |
+| 多 token 生成 | 服务路径可用：engine_scope=gidx-multi-token，prefill 全 prompt + 贪心回灌；两次请求 token 逐位一致（[22835,22835]，证据 hymt3-multi-token.log） |
+| 速度 | 单 token 全前向 40.1 s（48 层）+ LM head 5.6 s ≈ 46 s/token；服务整请求（5-token prefill+2 token）381 s，首轮含唤醒 602 s；host 侧 FP32 编排 |
+| 质量（如实） | **回复可读性未验证**：贪心输出为重复 token [22835,22835]，原因未解释；C5 可读性验证只在 0.8B dense 路径做过，hy_v3 是独立前向实现，不继承该结论 |
+| 已知限制 | MoE 路径未跑 C5 提示集；速度属 Phase 4/5 优化对象 |
+
+## 2. qwen4-35b-a3b-iq1s（分片 9.08+10.73 GB = 19.8 GB，qwen4exp 架构，41 块）
+
+| 维度 | 实测 |
+| --- | --- |
+| 类型门 | ✅ 234→0：六种缺失量化核（Q5_K/IQ2_XXS/IQ2_XS/IQ1_M/IQ4_NL/F16）已实现并以真实块逐位对拍（qwen4-quant-kernels-2026-12-10.log） |
+| 加载 | L1 meta PASS / L2 load PASS（gidx 911 张量） |
+| 契约 | C1-META PASS（41 层 dim2048 heads16/2 vocab248320 experts256/8）；C2-DIMS PASS（7 子项：emb/attn3/exps/rope/indexer/ssm/ple） |
+| 架构定案 | trunk=blk.0..39（30 SSM+10 attention，n_layer=block_count−nextn=40）；blk.40=MTP 草稿块不进主前向；终端 output_hc 混合器替代 output_norm；HC=4 流 low_rank=256；PLE 仅层1 |
+| 前向 | ❌ **未实现（forward-pending）**：服务 generate 返回 “no forward path for arch=qwen4exp”（类型门通过后到达的下一门，如实记录） |
+| 进度 | L11 Phase 2 已完成 P2-01（GIDX v3 头）、P2-02（SSM 差异表+缝）、P2-03（分段 RoPE+单测）、P2-09（MTP 裁决）；P2-04~P2-08、P2-10 待做 |
+| 速度/质量 | N/A（无前向） |
+
+## 3. 环境口径
+
+- 两模型均在 host FP32 编排下运行（GPU 仅小算子，dense 实测显存带宽利用率 ~1%）；
+- 服务默认 0.0.0.0:8642 无鉴权（D8 风险，待用户决策）；
+- 本快照后仅允许以新证据更新本文件，不允许覆盖历史行。

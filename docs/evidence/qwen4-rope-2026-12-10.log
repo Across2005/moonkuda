@@ -1,0 +1,36 @@
+# L11 P2-03 证据：sectioned/IMRoPE 旋转实现与等价性（2026-12-10）
+
+## 1. 参考数学（fork 只读，ggml-cpu/ops.cpp ggml_mrope_cache_init is_imrope 分支）
+
+- 每对（pair p）取轴：交错映射 `p%3==1 && p<3*s[1] → h`、`p%3==2 && p<3*s[2] → w`、
+  `p%3==0 && p<3*s[0] → t`、否则 e；sect_dims=sum(sections)，assert sect_dims<=ne0。
+- 每轴角度从其位置起步，逐对乘 `theta_scale = base^(-2/n_rot)`（fork 循环内 theta_axis *= scale）。
+- 配对为 NeoX 式 (p, p+n_rot/2)（rotate_pairs 非 NORMAL 分支 ic=i0/2）。
+- 文本位置：llama-graph set_input 将 token 展开为 **[p, p, p, 0]**（“token entries are expanded
+  by the batch to [p, p, p, 0]”），rope_section_order=TYXZ 默认。
+
+## 2. 文本情形等价性（本实现的核心论断）
+
+qwen4exp sections=[11,11,10,0]：sect_dims=32，n_rot=64；轴3对数=0（无维度），
+轴 0/1/2 位置全为 p → **每对角度均 = p·base^(-2p/64)**，与标准 NeoX-64 旋转逐位同式，
+交错映射在文本下不可观测。多模态（各轴位置不同）才分化——记为未来扩展，不在本任务范围。
+
+## 3. 实现与单测（src/rope_sections.mbt）
+
+- `rope_sectioned_apply(vec, positions[4], sections[4], freq_base)`：通用分段旋转，
+  按 fork 的交错映射 + 迭代 theta（与 fork 浮点次序一致，避免 powf 逐位漂移）。
+- 单测 1「text case equals standard NeoX-64」：[7,7,7,0] 分段结果 vs 独立标准循环，64 维逐位 <1e-6。
+- 单测 2「interleaved sector mapping (hand-computed)」：positions [3,5,7,0]，手工推导
+  p=0→t(角3)、p=1→h(角5·s)、p=2→w(7·s²)、p=3→t(3·s³)、p=31→h(5·s³¹)，
+  用基向量取出 cos/sin 逐对断言——直接对照 fork 核的映射语义。
+
+## 4. 门禁
+
+    moon check --target native --deny-warn → exit=0
+    moon test --target native → Total tests: 70, passed: 70（新增 2 条 rope 单测）
+    pwsh tools/verify_all.ps1 → VERIFY-ALL: PASS
+
+## 5. 过程修正（如实）
+
+- MoonBit 泛型是方括号 `Array[Float]`（首版尖括号 16 错）；本版本无裸 `assert`（用 assert_eq）；
+  变量名 `ref` 是保留字（与 S6 同坑，改名 expected）。均一次修正，未留绕行。

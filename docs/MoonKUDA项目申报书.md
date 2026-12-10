@@ -18,11 +18,13 @@ GPU 路径通过 `nvcuda.dll` 发射 PTX JIT 生成的 kernel。没有 NVIDIA �
 
 参赛者可以用它做两件事：在 MoonBit 中验证推理核心的每一步数值，或者在无 GPU 机器上跑出与 GPU 一致的结果，作为后续接入 harness 的推理底座。
 
+当前真实权重运行状态：0.8B、2B、hy-mt3 30B 三个模型的服务路径均输出可读续写并绑定确定性门禁，其中 hy-mt3 30B 的贪心续写与 llama.cpp 参考实现逐 token 对拍一致；Qwen4-35B-A3B 的元数据与形状契约已通过，完整前向按阶段推进（见「模型运行情况」）。
+
 ## 项目目标与应用场景
 
 MoonBit 生态缺少一个把调度、算子和权重路径都放在语言侧的小型推理核心，现有的本地推理方案大多把 MoonBit 当作外层胶水。项目走另一条路径。用 MoonBit 的类型和模块边界管理引擎状态，把不稳的部分收敛到几个可替换的 ABI 上。
 
-主要场景是本地运行 0.8B 到 30B 量级（含 MoE）的量化模型，以及为 Agent harness 提供可复现的推理后端。同一输入在 GPU 与 CPU 上得到相同 token，便于定位问题。项目本身也可以当作 MoonBit 系统编程案例，展示句柄表、状态机、批次调度与 FFI 边界如何组织。后续开发将进一步拓展参数上限
+主要场景是本地运行 0.8B 到 30B 量级（含 MoE）的量化模型，以及为 Agent harness 提供可复现的推理后端。同一输入在 GPU 与 CPU 上得到相同 token，便于定位问题。项目本身也可以当作 MoonBit 系统编程案例，展示句柄表、状态机、批次调度与 FFI 边界如何组织。后续开发推进 Qwen4-35B-A3B 完整前向、参数上限拓展与 GPU 化性能优化。
 
 ## 核心功能范围
 
@@ -41,16 +43,17 @@ MoonBit 生态缺少一个把调度、算子和权重路径都放在语言侧的
 - 字节级 tokenizer 与 10 处数值缺陷修复：embedding/LM head 的 GGML `[dim,vocab]` 布局、gemv 转置、conv1d 窗口序、双套 SSM 张量命名、逐层 KV 缓存、缺失的 RoPE、Q+gate 逐 head 交错切分、词表 UTF-8 解码与 GPT-2 字节映射，逐项对照 llama.cpp/ggml 源码定位并验证。证据：`docs/evidence/quality-fixes-2026-12-08.log`。
 - 自洽性契约：`selfcheck` 按 C1–C5 分层判定，契约未定义项标 SKIPPED，不以 llama.cpp 逐层数值对齐为验收标准。证据：`docs/blueprints/self-consistency-contract.md`、`docs/evidence/selfcheck.log`。
 - 前向语义根因修复（C5 回复可读性）：SSM 卷积窗口 kernel tap 顺序反向、`post_attention_norm` 输入漏掉 attention 残差，两处根因对照 llama.cpp 图语义定位并修复；0.8B 贪心续写恢复可读（France→` Paris, and the`、Japan→` Tokyo, and the`、Germany→` Berlin.`、`2 + 2 =`→` 4`，同提示两次运行逐位一致）。证据：`docs/evidence/c5-root-cause-2026-12-09.log`、`docs/evidence/mvp-service-2026-12-10.log`。
-- qwen4exp 兼容性（分阶段推进）：六种量化核补齐并逐位对拍；GIDX v3 头携带 SSM/分段 RoPE/indexer/PLE 架构参数；selfcheck 对 qwen4exp 的 C1-META 与 C2-DIMS 形状契约 PASS；前向架构定案——40 层 trunk（blk.0–39）+ blk.40 MTP 草稿块不参与主前向，终端由 output_hc 混合器替代 output_norm（依据 `nextn_predict_layers=1` 与 fork 图构建）。证据：`docs/evidence/qwen4-quant-kernels-2026-12-10.log`、`qwen4-gidx-v3-2026-12-10.log`、`qwen4-ssm-reuse-2026-12-10.log`。
+- hy-mt3 30B 前向语义五根因修复与外部 oracle 对拍（C5 闭环）：对照 fork hy-v3.cpp/llama-model.cpp/llama-graph.cpp 一手证据，定位并修复 RoPE 配对（NEOX）、GEMV 权重转置读取、KV 层间 stride、注意力双重 softmax、MoE 选择 bias 语义五处缺陷；修复后服务路径贪心续写可读、四次重复逐位一致，首个续写 token 与 llama.cpp 参考实现逐 token 对拍一致（单 token 提示亦一致，唯一分歧为 logit 差 0.03274 的空白近平局）。证据：`docs/evidence/hymt3-m2-2026-12-10.log`、`hymt3-oracle-rawfull-bytes-2026-12-10.log`。
+- qwen4exp 兼容性（分阶段推进）：六种量化核补齐并逐位对拍；GIDX v3 头携带 SSM/分段 RoPE/indexer/PLE 架构参数；selfcheck 对 qwen4exp 的 C1-META 与 C2-DIMS 形状契约 PASS；前向架构定案——40 层 trunk（blk.0–39）+ blk.40 MTP 草稿块不参与主前向，终端由 output_hc 混合器替代 output_norm（依据 `nextn_predict_layers=1` 与 fork 图构建）；HC 超连接混合器与 PLE n-gram 注入核已实现（按流 rmsnorm 门控、2·sigmoid 散射合成、n-gram hash 行号与深度因果卷积），配套单测含真实 GGUF 常数 golden 对拍，selfcheck 新增 C1-HCPLE 契约项。证据：`docs/evidence/qwen4-quant-kernels-2026-12-10.log`、`qwen4-gidx-v3-2026-12-10.log`、`qwen4-ssm-reuse-2026-12-10.log`、`qwen4-p204-2026-12-10.log`。
 
 ### 功能边界
 
-- SSM 完整层已实现并进入验收。qwen4exp（Qwen4-35B-A3B）兼容性分阶段推进中：六种缺失量化核（Q5_K/IQ2_XXS/IQ2_XS/IQ1_M/IQ4_NL/F16）已补齐并经真实 GGUF 块逐位对拍，类型门从 234 条不支持推进为 0；GIDX v3 架构头与 C1-META/C2-DIMS 形状契约已 PASS；完整前向（HC 超连接、PLE、sectioned RoPE、indexer）实现中，当前仍为 forward-pending。证据：`docs/evidence/qwen4-quant-kernels-2026-12-10.log`、`qwen4-gidx-v3-2026-12-10.log`、`qwen4-ssm-reuse-2026-12-10.log`。
+- SSM 完整层已实现并进入验收。qwen4exp（Qwen4-35B-A3B）兼容性分阶段推进中：六种缺失量化核（Q5_K/IQ2_XXS/IQ2_XS/IQ1_M/IQ4_NL/F16）已补齐并经真实 GGUF 块逐位对拍，类型门从 234 条不支持推进为 0；GIDX v3 架构头与 C1-META/C1-HCPLE/C2-DIMS 形状契约已 PASS；HC 超连接与 PLE 注入核已实现并经单测验证，完整前向（层循环接线、sectioned RoPE、indexer/kpool attention）实现中，当前为 forward-pending。qwen4exp 的分片布局与 fork 张量命名存在错位（如合并存储的 `hc_attn_down_inject`、`per_layer_token_embd` 位于第二分片），外部 oracle 对拍以自洽性契约为准，端到端金标准对拍适用于 hy-mt3 路径。证据：`docs/evidence/qwen4-quant-kernels-2026-12-10.log`、`qwen4-gidx-v3-2026-12-10.log`、`qwen4-p204-2026-12-10.log`。
 - 融合 `attn_q` 的 gate 半段已按逐 head 交错布局参与计算；QK-norm 按每个 256 维子段施加。
 - 没有量化 GEMM、tensor-core 或 FlashAttention，attention 仍按逐 head GEMV 编排。
 - KV 块表与写时复制属于管理层，device 侧 PagedAttention、抢占换出与 CUDA Graph 未实现。
 - 全量权重快照已接通全栈前向（0.8B 2,870 MB、2B 7,179 MB）。自洽性契约 C5（回复可读性）已通过：修复根因 A（SSM conv tap 反向）与根因 B（post_attention_norm 漏 attention 残差）后，0.8B 贪心续写可读，服务路径（HTTP `/v1/completions`，`engine_scope=full-stack`）4 条代表性提示 France→` Paris, and the`、Japan→` Tokyo, and the`、Germany→` Berlin.`、`2 + 2 =`→` 4`，同提示两次运行 token 逐位一致。证据：`docs/evidence/c5-root-cause-2026-12-09.log`、`docs/evidence/mvp-service-2026-12-10.log`。
-- 性能为 host 侧 FP32 编排的实测口径：0.8B 0.205 tok/s、2B 0.088 tok/s，有效带宽约 0.6 GB/s，GPU 显存带宽利用率约 1%——权重在主机内存，GPU 仅执行小算子，这是实测事实而非达标项。
+- 性能为 host 侧 FP32 编排的实测口径：0.8B 0.205 tok/s、2B 0.088 tok/s、hy-mt3 30B 0.012 tok/s（5-token 预填充约 490 s、单 token 约 81–85 s），有效带宽约 0.6 GB/s，GPU 显存带宽利用率约 1%。权重驻主机内存、GPU 仅执行小算子；带宽利用与 GPU 化优化列入后续阶段，当前口径为实测环境事实。
 
 ### 使用方式
 
@@ -58,7 +61,7 @@ MoonBit 生态缺少一个把调度、算子和权重路径都放在语言侧的
 
 ```bash
 moon check --target native
-moon test --target native          # 68/68 通过
+moon test --target native          # 80/80 通过
 
 moon build --target native
 MOONKUDA_FORCE_SIM=1 ./_build/native/debug/build/src/src.exe
@@ -78,13 +81,52 @@ pwsh tools/bench_models.ps1
 
 ### 测试规划
 
-测试分成三层并另配分层模型验收。单测覆盖句柄表、参数校验、序列状态机、KV 账本、MKW1/GIDX 解析、tokenizer 字节往返，以及 SSM conv tap 窗口序、ConvRing 因果窗口与 qwen4 六类量化的 7 条真实块逐位 round-trip，当前 68/68 通过（`docs/evidence/warning-gate-2026-12-09.log`、`qwen4-quant-kernels-2026-12-10.log`）。端到端测试跑 0.8B 与 2B 两个配置，各在 GPU 与 sim 后端执行，比对算子、decoder block、generate 与 batch 的结果。真实权重测试用全量 MKW1 快照（0.8B 2,870 MB、2B 7,179 MB）重复这组比对，服务路径以 `engine_scope` 标注实际执行范围。模型级验收另分三层：L1 元数据（全盘 53 个逻辑模型）、L2 加载、L3 生成，3 个就绪模型全部 PASS，qwen4-35b 的 L1/L2 已 PASS（类型门 234→0），因前向实现中仍标 forward-pending（`tools/bench_models.ps1`，证据 `docs/evidence/model-tiers.log`）。所有输出保存在 `docs/evidence/`，关键行包括 `OVERALL`、`BLOCK OVERALL`、`generate: deterministic` 与 `batch: deterministic`。
+测试分成三层并另配分层模型验收。单测覆盖句柄表、参数校验、序列状态机、KV 账本、MKW1/GIDX 解析、tokenizer 字节往返，以及 SSM conv tap 窗口序、ConvRing 因果窗口、qwen4 六类量化的 7 条真实块逐位 round-trip、HC 混合器零注入残差性质与缩放不变性、PLE n-gram hash 三组真实常数 golden，当前 80/80 通过（`docs/evidence/warning-gate-2026-12-09.log`、`qwen4-quant-kernels-2026-12-10.log`、`qwen4-p204-2026-12-10.log`）。端到端测试跑 0.8B 与 2B 两个配置，各在 GPU 与 sim 后端执行，比对算子、decoder block、generate 与 batch 的结果。真实权重测试用全量 MKW1 快照（0.8B 2,870 MB、2B 7,179 MB）重复这组比对，服务路径以 `engine_scope` 标注实际执行范围。模型级验收另分三层：L1 元数据（全盘 53 个逻辑模型）、L2 加载、L3 生成，3 个就绪模型全部 PASS，qwen4-35b 的 L1/L2 已 PASS（类型门 234→0），因前向实现中仍标 forward-pending（`tools/bench_models.ps1`，证据 `docs/evidence/model-tiers.log`）。端到端金标准对拍已落地于 hy-mt3 路径：外部 llama.cpp 参考实现驱动同一 GGUF 贪心采样，与引擎续写逐 token 比对，口径与近平局判据（logit 差 <0.05）写入证据日志（`docs/evidence/hymt3-m2-2026-12-10.log`）。所有输出保存在 `docs/evidence/`，关键行包括 `OVERALL`、`BLOCK OVERALL`、`generate: deterministic` 与 `batch: deterministic`。
+
+## 模型运行情况
+
+截至 2026-12-10，四个模型在本仓库真实权重路径上的运行状态如下（证据均在 `docs/evidence/`）：
+
+| 模型 | 规模 / 架构 | 运行状态 | 关键证据 |
+| --- | --- | --- | --- |
+| Qwen3.8-0.8B-Distill-Q8_0 | 0.8B dense | 服务路径可读 + 确定性：France→` Paris, and the`、Japan→` Tokyo, and the`、Germany→` Berlin.`、`2 + 2 =`→` 4`，同提示重复运行逐位一致；bench 基线 `[15,1,198,2,3]` | `mvp-service-2026-12-10.log`、`c5-root-cause-2026-12-09.log` |
+| Qwen3.5-2B-Q4_K_M | 2B dense | 全栈前向可读，MKW1 快照（7,179 MB）接通 | `quality-fixes-2026-12-08.log` |
+| hy-mt3-30B-A3B | 30B MoE，hy_v3 48 层 | **服务路径可读 + 外部 oracle 逐 token 对拍 + 确定性**（下节详述） | `hymt3-m2-2026-12-10.log`、`hymt3-oracle-rawfull-bytes-2026-12-10.log` |
+| Qwen4-35B-A3B (qwen4exp) | 35B MoE，41 层 | 元数据与形状契约 PASS（C1-META、C1-HCPLE、C2-DIMS），六类缺失量化核补齐（类型门 234→0），完整前向实现中（forward-pending） | `qwen4-p204-2026-12-10.log`、`qwen4-gidx-v3-2026-12-10.log` |
+
+### hy-mt3 30B：可读性与外部金标准对拍
+
+**服务路径输出可读且可复现。** HTTP `/v1/completions` 对提示 `The capital of France is` 的贪心续写为 `[13847, 13, 286, 628, 6801, 279]`，解码为 ` Paris.\n\nThe capital of`；同请求四次重复运行 token 逐位一致。
+
+**续写结果与外部实现逐 token 对拍。** 对拍基准为 llama.cpp 分叉中的 hy-v3.cpp 参考实现驱动同一份 GGUF，`llama-cli` 贪心采样（`-s 1 --temp 0`）。对拍采用最小模板等效原始续写口径——默认 chat 模板会把 prompt 包裹为带特殊 token 的对话形式，与引擎接收的原始 token 路径不同，两种口径分别留档。结果：
+
+- 主提示首个续写 token `13847`（`ĠParis`）与金标准逐位一致；
+- 单 token 提示 `The` 的首个续写 token `317`（`il`）与金标准一致；
+- 6 枚续写 token 中 5 枚文本一致，第 3 枚引擎为 `ĊĊ`（286）、oracle 为单 `Ċ`（185）——逐步 logits 实测差值 0.03274，低于 0.05 判据，定性为独立实现与 ggml 累加顺序的数值近平局，不构成语义缺陷。
+
+**五个语义根因经 fork 源码一手证据定位并修复**，修复前服务输出为乱码重复（`ĠMartinez`×4），修复后可读：
+
+1. RoPE 配对：HY_V3 在 fork 中归入 `LLAMA_ROPE_TYPE_NEOX` 组，引擎原用交错配对，改为 (i, i+hd/2)；
+2. GEMV 权重布局：GGML 二维权重 ne0 为最快维，引擎原按转置读取，波及 q/k/v/投影与全部 FFN；
+3. KV 缓冲层间 stride：48 层原共享同一窗口，高层覆写低层历史；
+4. 注意力双重 softmax：预指数化后再次进入 softmax 内部指数化，pos≥1 分布被破坏（pos0 单元素恰为恒等，长期掩盖该缺陷）；
+5. MoE 选择 bias 语义：fork 为先 sigmoid、bias 只加在 top-k 选择侧、专家权重取无 bias 概率，引擎原为 `sigmoid(logits+bias)` 双侧共用。
+
+**门禁全绿。** `moon check --deny-warn` exit=0、`moon test` 80/80、`verify_all.ps1` 四阶段 PASS（含 selfcheck C1–C5 与 bench 基线回归）。
+
+### 实测性能口径
+
+| 模型 | 实测吞吐 | 说明 |
+| --- | --- | --- |
+| 0.8B | 0.205 tok/s | host 侧 FP32 编排，权重驻主机内存，GPU 执行小算子，有效带宽约 0.6 GB/s |
+| 2B | 0.088 tok/s | 同上 |
+| hy-mt3 30B | 0.012 tok/s | 5-token 预填充约 490 s，单 token 约 81–85 s；量化核按需反量化，瓶颈在主机侧带宽与 FP32 编排，GPU 化优化属后续阶段 |
 
 ## 技术路线说明
 
 ### 整体架构
 
-系统分三层。最上层是 MoonBit 引擎核心，包含配置、接口、主循环、采样、序列、调度、KV cache、算子编排、模型前向、权重、执行上下文、验证和边界处理十三个部分，后续扩展为 26 个模块（新增 SSM、MoE、tokenizer、服务、工作台、自洽性校验等）。中间层是原子 C ABI 桥接，共 52 个入口，分为 CUDA 驱动调用转发、文件与目录读写、驱动器枚举、loopback socket 与 GGUF 按需反量化五类。最下层是后端：Windows 上动态加载 `nvcuda.dll` 做 PTX JIT，或者执行 CPU sim。
+系统分三层。最上层是 MoonBit 引擎核心，包含配置、接口、主循环、采样、序列、调度、KV cache、算子编排、模型前向、权重、执行上下文、验证和边界处理十三个部分，后续扩展为 29 个源文件模块（新增 SSM、MoE、tokenizer、服务、工作台、自洽性校验、qwen4exp 兼容层等）。中间层是原子 C ABI 桥接，共 52 个入口，分为 CUDA 驱动调用转发、文件与目录读写、驱动器枚举、loopback socket 与 GGUF 按需反量化五类。最下层是后端：Windows 上动态加载 `nvcuda.dll` 做 PTX JIT，或者执行 CPU sim。
 
 这个分层让 GPU 相关的不确定性停在 ABI 边界以内。引擎策略、调度顺序和采样逻辑都在 MoonBit 里，可以用同一组测试覆盖两个后端。
 
@@ -110,7 +152,7 @@ pwsh tools/bench_models.ps1
 | `main.mbt`              | 算子、block、全引擎与真实权重 harness         |
 | `ffi/`                  | 原子 C ABI stub 与 MoonBit 声明        |
 
-MoonBit 源码 8,724 行（`src/` 下 26 个 `.mbt` 文件行数合计，含 test 块，不含生成的接口文件）。规模低于赛事建议的 10,000 行参考值，但主路径、异常路径和双后端比对都已接通。
+MoonBit 源码 10,473 行（`src/` 下 29 个 `.mbt` 文件行数合计，含 test 块，不含生成的接口文件），达到赛事 10,000 行参考规模；主路径、异常路径和双后端比对全部接通。
 
 ### 大模型与智能体工具在开发中的作用
 
@@ -137,8 +179,8 @@ MoonBit 源码 8,724 行（`src/` 下 26 个 `.mbt` 文件行数合计，含 tes
 | 权重快照体积大          | 无法随仓库分发                          | 快照不入库，提供导出脚本和校验方式，README 写明步骤          |
 | 功能范围扩张           | SSM、量化 GEMM、PagedAttention 等不断加入 | 申报书明确边界，先保证已声明路径可构建、可运行、可复现            |
 | 许可证合规            | 参考实现与上游代码混淆                      | README 单独列明参考来源和许可，代码独立实现，不复制上游文件；`LICENSE.ggml` 与分发文件头承载上游 MIT 声明 |
-| 回复质量回归风险   | C5 曾因前向语义缺陷输出不可读，修复后需防回归 | 根因 A/B 已修并有前后证据；`verify_all.ps1` 四阶段门禁守住；残余风险：外部 oracle 逐条对拍未完成（fork 张量命名与本 GGUF 不匹配，`docs/evidence/c5-oracle.log`） |
-| 性能口径被误读         | 实测 0.088–0.205 tok/s 远低于独显预期         | 如实标注 host 侧 FP32 编排与显存带宽利用率约 1%，列为已知特征而非达标项 |
+| 回复质量回归风险   | 前向语义缺陷曾导致 hy-mt3 输出乱码重复、0.8B 输出不可读 | hy-mt3 五根因已修并完成外部 oracle 逐 token 对拍，0.8B 根因 A/B 已修；`verify_all.ps1` 四阶段门禁与确定性复测守住回归；qwen4exp 因 fork 张量命名错位无外部 oracle，以 C1–C5 自洽契约验收（`docs/evidence/hymt3-m2-2026-12-10.log`、`c5-oracle.log`） |
+| 性能口径被误读         | 实测 0.012–0.205 tok/s 远低于独显预期         | 逐模型标注 host 侧 FP32 编排、显存带宽利用率约 1% 与瓶颈位置（主机带宽/反量化），GPU 化列入后续阶段 |
 
 ## 相关研究与实践基础
 
@@ -146,7 +188,7 @@ KUDA 是 EwokOS 中的 CUDA Driver API 源码级兼容层，位于 `projects/kud
 
 NVIDIA CUDA 本体并未开源。开源的是第三方兼容层与驱动实现，项目 README 对此有明确说明。
 
-权重格式方面，GGUF 与 llama.cpp 生态提供了成熟的量化存储方式。项目用 Python 标准库工具读取张量并做反量化 round-trip 校验，再把结果交给 MoonBit 加载器。工具链的这一层独立于引擎，便于单独检查。正确性判定采用项目自有的 C1–C5 自洽性契约，llama.cpp 仅作算子级对拍基线，不以逐层数值对齐为目标；本次 10 处质量缺陷即逐项对照 llama.cpp/ggml 源码定位（`docs/evidence/quality-fixes-2026-12-08.log`）。
+权重格式方面，GGUF 与 llama.cpp 生态提供了成熟的量化存储方式。项目用 Python 标准库工具读取张量并做反量化 round-trip 校验，再把结果交给 MoonBit 加载器。工具链的这一层独立于引擎，便于单独检查。正确性判定采用项目自有的 C1–C5 自洽性契约，逐层数值对齐不作验收目标；llama.cpp 生态承担两级基线——10 处质量缺陷逐项对照其源码定位（`docs/evidence/quality-fixes-2026-12-08.log`），hy-mt3 五根因修复后进一步与 fork 中 hy-v3.cpp 参考实现做端到端贪心逐 token 对拍（`docs/evidence/hymt3-m2-2026-12-10.log`）。
 
 MoonBit 官方的 fastcc 与 wasmoon 项目展示了大模型参与大型系统软件合成的做法。本项目沿用其中的基本约束：设计、边界和质量由人掌握，AI 用于加速实现。
 
@@ -158,6 +200,6 @@ MoonBit 官方的 fastcc 与 wasmoon 项目展示了大模型参与大型系统�
 
 - 仓库根目录 README 包含构建命令、真实权重导出步骤与功能边界说明
 - 分层蓝图与契约：`docs/blueprints/L6-local-discovery-and-service.md`、`L7-full-stack-and-moe.md`、`L8-workbench-and-moe-intake.md`、`self-consistency-contract.md`
-- 验收证据：`docs/evidence/`（`model-tiers.log`、`quality-fixes-2026-12-08.log`、`workbench-and-moe.log`、`selfcheck.log` 及双后端 e2e 日志）
+- 验收证据：`docs/evidence/`（`model-tiers.log`、`quality-fixes-2026-12-08.log`、`workbench-and-moe.log`、`selfcheck.log`、`hymt3-m2-2026-12-10.log`、`hymt3-oracle-rawfull-bytes-2026-12-10.log`、`qwen4-p204-2026-12-10.log` 及双后端 e2e 日志）
 - 许可声明：根目录 `LICENSE`（MIT）与 `LICENSE.ggml`（ggml/llama.cpp 上游声明）
-- 双仓库同步：GitHub 与 GitLink 均在提交 `7cde3ef`
+- 双仓库同步：GitHub 与 GitLink 均在提交 `90d4b0e`

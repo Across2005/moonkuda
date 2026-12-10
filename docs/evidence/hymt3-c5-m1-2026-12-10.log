@@ -1,0 +1,6 @@
+# hy-mt3 M-1: correctly-tokenized text prompt (2026-12-10)
+# prompt: The capital of France is  temperature=0 max_tokens=4
+ROUND1 tokens=[98043,98043,98043,98043] engine_scope=gidx-multi-token elapsed_ms=764180
+ROUND2 tokens=[98043,98043,98043,98043] engine_scope=gidx-multi-token elapsed_ms=590126
+DETERMINISM PASS (98043,98043,98043,98043)
+RESULT fail=0

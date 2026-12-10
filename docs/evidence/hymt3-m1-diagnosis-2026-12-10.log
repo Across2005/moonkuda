@@ -1,0 +1,40 @@
+# Phase M-1 证据：hy-mt3 可读性复现与判别（2026-12-10）
+
+## 1. 正确分词后的复现（修复借用 token 缺陷后）
+
+- 前置修复：bind_gidx_entry 此前绑空分词器 → 已接线 sidecar .mkt1（提交 efbcc80）；
+  导出 hy-mt3 分词器 120832 词/119758 merges（*.mkt1 按规则不入库）。
+- M-1 实测（docs/evidence/hymt3-c5-m1-2026-12-10.log）：
+  提示 'The capital of France is'（hy-mt3 自身词表编码 = [628,6801,279,9391,316]），
+  贪心 4 token × 2 轮 = [98043,98043,98043,98043]，确定性 PASS，engine_scope=gidx-multi-token。
+- 98043 = 'ĠMartinez'（普通词元）；旧借用 id（760/6511…）在 hy-mt3 词表为乱码 ——
+  借用 token 假设成立（旧观测不可作缺陷证据），但**正确分词下退化依旧** → 真问题。
+
+## 2. oracle 判别（关键证据）
+
+llama-cli（CPU-only，fork hy-v3.cpp）直接加载 hy-mt3 GGUF 成功：
+
+    > The capital of France is
+    The capital of France is Paris
+    [ Prompt: 2.6 t/s | Generation: 0.2 t/s ]
+
+**同一提示、同一贪心设置：oracle 输出可读 ' Paris'（token=13847），引擎输出 ' Martinez' 重复。**
+权重/分词/提示全部无罪，**缺陷确定在引擎 hy_v3 前向**；oracle 自此作为金标准可用
+（此前 qwen4exp 加载失败的限制不适用于 hy_v3 架构）。
+
+## 3. 引擎侧基线（供 M-2 对拍）
+
+- 引擎单 token 前向（仅 628，hyfull）：TOP-10 = [80667, 23716, 62607, 3797, 12631,
+  25932, 60168, 22108, 100658, 9486]，LM HEAD 8688 ms —— 无 oracle 对应值
+  （oracle 始终见 5 token prefill），仅作回归锚点。
+- 引擎 5-token prefill 首步 = 98043 ≠ oracle 13847 → **步 1 即分歧**（prefill 或逐层语义）。
+- layerdump(token 760) 逐层 RMS 0.076→1.9608706 平滑无爆炸——数值健康但语义错，
+  selfcheck C5（有限性/RMS 有界）按设计查不出此类语义错误。
+
+## 4. M-1 判定与 M-2 入口
+
+- M-1 完成判别：缺陷=引擎侧（分支 B），oracle 可作端到端金标准。
+- 首个可疑层尚未定位（oracle 内部层输出不可得：fork 无 eval-callback 工具）→
+  M-2 路径：(a) hy_v3.mbt 对照 fork hy-v3.cpp 语义 diff（C5 根因同法，已验证有效），
+  (b) 端到端 token 对拍作为修复验收（引擎 vs oracle 同提示贪心序列一致）。
+- 注意：selfcheck C1-C5 对 hy_v3 全 PASS 不构成前向正确性证据（契约是健康度而非语义）。

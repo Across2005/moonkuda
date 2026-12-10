@@ -28,6 +28,11 @@ fn sc_is_hyv3(snap : LazySnapshot) -> Bool {
   snap.arch == "hy_v3" || sc_has(snap, "blk.1.exp_probs_b")
 }
 
+///| qwen4exp marker: sectioned RoPE + indexer + PLE architecture.
+fn sc_is_qwen4(snap : LazySnapshot) -> Bool {
+  snap.arch == "qwen4exp"
+}
+
 ///| C1: index integrity - metadata self-consistent and required tensors exist.
 pub fn sc_index(snap : LazySnapshot) -> Bool {
   let meta_ok = snap.layers > 0 && snap.dim > 0 && snap.vocab > 0 &&
@@ -53,6 +58,43 @@ pub fn sc_index(snap : LazySnapshot) -> Bool {
 
 ///| C2: dimension coherence - arch parameters agree with actual tensor shapes.
 pub fn sc_dims(snap : LazySnapshot) -> Bool {
+  if sc_is_qwen4(snap) {
+    // embedding: GGUF stores fastest-varying first -> [dim, vocab]
+    let emb_ok = match lazy_dims(snap, "token_embd.weight") {
+      Some(d) => d.length() >= 2 && d[0] == snap.dim && d[1] == snap.vocab
+      None => false
+    }
+    // first attention layer (blk.3): projection inner dim == dim
+    let attn_ok = match lazy_dims(snap, "blk.3.attn_q.weight") {
+      Some(d) => d.length() >= 2 && d[0] == snap.dim
+      None => false
+    }
+    // routed experts: [dim, ffn_exp, expert_count]
+    let exps_ok = if snap.is_moe && snap.layers > 1 {
+      match lazy_dims(snap, "blk.1.ffn_gate_exps.weight") {
+        Some(d) => d.length() >= 3 && d[0] == snap.dim && d[1] == snap.ffn_exp &&
+                   d[2] == snap.expert_count
+        None => false
+      }
+    } else { true }
+    // sectioned RoPE: sections cover rope_dim_count/2 halves; must fit a head
+    let mut sec_sum = 0
+    for s in snap.rope_sections { sec_sum = sec_sum + s }
+    let rope_ok = snap.rope_dim_count > 0 && snap.rope_dim_count <= snap.head_dim &&
+                  sec_sum * 2 == snap.rope_dim_count
+    // indexer on attention layers + SSM params coherent when declared
+    let idx_ok = snap.indexer_heads > 0 && sc_has(snap, "blk.3.indexer.q_proj.weight")
+    let ssm_ok = snap.ssm_conv <= 0 ||
+      (snap.ssm_state > 0 && snap.ssm_group > 0 && snap.ssm_inner > 0 &&
+       sc_has(snap, "blk.0.ssm_conv1d.weight"))
+    // PLE: per-layer input embedding has its conv table in blk.1
+    let ple_ok = snap.ple_dim <= 0 || sc_has(snap, "blk.1.ple_conv1d.weight")
+    let ok = emb_ok && attn_ok && exps_ok && rope_ok && idx_ok && ssm_ok && ple_ok
+    sc_line("C2-DIMS", ok, "emb=\{emb_ok} attn3=\{attn_ok} exps=\{exps_ok} " +
+            "rope=\{rope_ok}(\{sec_sum}*2=\{snap.rope_dim_count}/head\{snap.head_dim}) " +
+            "idx=\{idx_ok} ssm=\{ssm_ok} ple=\{ple_ok}")
+    return ok
+  }
   if !sc_is_hyv3(snap) {
     sc_skip("C2-DIMS", "shape contract not defined for arch=\{snap.arch}")
     return true

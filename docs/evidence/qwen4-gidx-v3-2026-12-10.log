@@ -1,0 +1,62 @@
+# L11 P2-01 证据：GIDX v3 头 + qwen4exp 架构参数入 LazySnapshot + C2-DIMS 契约（2026-12-10）
+
+## 1. 动机
+
+qwen4exp 前向所需参数（SSM 五项、sectioned RoPE、indexer、PLE、per-layer ffn）不在 GIDX v2 头中；
+selfcheck 对非 hy_v3 架构一律 SKIP，无法形成形状契约。基线（改前）：
+
+    SC C1-META: PASS | arch=qwen4exp layers=41 dim=2048 heads=16/2 vocab=248320 experts=256/8
+    SC C2-DIMS: SKIPPED | shape contract not defined for arch=qwen4exp
+
+## 2. GIDX v3 布局（写端 tools/export_gguf_weights.py，读端 src/lazy_weights.mbt）
+
+v2 头之后、张量记录之前插入 v3 块（size 含自身字段，小端）：
+
+    u32 v3_size
+    u32 ssm_conv, ssm_state, ssm_group, ssm_dt_rank, ssm_inner
+    u32 rope_sections[4]
+    u32 rope_dim_count;  f32 rope_freq_base
+    u32 indexer_heads;  u32 ple_dim
+    u32 n_ple + n_ple×u32 ple_vocab
+    u32 n_ffn_arr + n×u32 ffn_arr（空 = 用 v2 标量 ffn_exp）
+
+版本兼容：读端接受 v1/v2/v3（v2 文件字段置零/空，行为不变）；头部缓冲 256→512。
+derive_arch 同时补采 rope/indexer/PLE 字段，并对 expert_feed_forward_length 做标量/数组双支持（原 int(list) 会崩）。
+
+## 3. 重新生成与字节级验证
+
+    python tools/export_gguf_weights.py --gidx-from=.../qwen4-35b-a3b-iq1s-00001-of-00002.gguf --gidx-out=.../qwen4-exp.gidx
+    GIDX ...: 911 tensors, 62378 bytes; arch=qwen4exp dim=2048 layers=41 experts=256/8
+
+    version=3 arch=qwen4exp ... moe=1 nt=911
+    v3_size=128 ssm=(4,128,16,32,4096) rope_sections=(11,11,10,0) rope_dim=64 freq=10000000.0
+    indexer_heads=4 ple_dim=128 n_ple=16 ple_vocab[:4]=(10000019,...) n_ffn_arr=0
+    first tensor @body_off=294: blk.0.ffn_gate_inp.weight（解析正常）
+
+全部数值与 inspect_gguf 的 GGUF 元数据逐一吻合。
+
+## 4. selfcheck qwen4exp C2-DIMS 分支（src/selfcheck.mbt）
+
+7 项子检查：token_embd=[dim,vocab]、blk.3.attn_q inner=dim、ffn_gate_exps=[dim,ffn_exp,E]、
+sectioned RoPE（sum(sections)*2==rope_dim_count<=head_dim）、indexer（heads>0 且
+blk.3.indexer.q_proj.weight 存在）、SSM 参数自洽（conv>0 时 state/group/inner>0 且 conv1d 张量在）、
+PLE（ple_dim>0 时 blk.1.ple_conv1d.weight 在）。
+
+过程修正：初版 indexer 张量名漏 `.weight` 后缀 → C2 FAIL 定位到 idx=false → 改名后通过。
+
+    SC C1-META: PASS | arch=qwen4exp layers=41 dim=2048 heads=16/2 vocab=248320 experts=256/8
+    SC C2-DIMS: PASS | emb=true attn3=true exps=true rope=true(32*2=64/head256) idx=true ssm=true ple=true
+    SELF-CONTRACT: PASS
+
+## 5. 回归
+
+- hy-mt3.gidx（v2 路径）selfcheck C1-C5 全 PASS，读端 v2 分支无回归。
+- moon check --deny-warn exit=0；moon test 68/68；verify_all 四阶段 PASS；
+  bench first_token_ids=[15,1,198,2,3]（post-C5 基线不变）。
+
+## 6. 未决（进 Phase 2 后续断言）
+
+- C1-TENSORS 对 qwen4exp 仍 SKIP（张量名契约属 P2 后续项，不在 P2-01 范围）。
+- 头部 head_dim=256 与 blk.3.attn_q 输出 8192（=16 头 × 512）的关系需在 P2-05 注意力实现时钉死
+  （key_length 语义 / q 宽度可能与 head_dim 字段不同源）。
+- MTP（blk.40 nextn.*）归属裁决 = P2-09；PLE 按行切片 = P2-10。

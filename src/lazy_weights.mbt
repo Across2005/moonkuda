@@ -35,6 +35,14 @@ pub struct LazySnapshot {
   vocab : Int       // token_embd vocab size (0 for snapshots)
   arch : String     // GGUF architecture name ("" for old snapshots)
   moe_ext : Array[Int]  // [ffn_shexp, weights_norm, gating, scale_bits] (v2 GIDX)
+  // v3 GIDX extras (zero/empty for v1/v2 files and MKW1 snapshots)
+  rope_sections : Array[Int]  // sectioned RoPE widths, e.g. [11,11,10,0] (qwen4exp)
+  rope_dim_count : Int        // rotary dims covered by rope_sections*2
+  rope_freq_base : Float      // RoPE theta base from GGUF metadata
+  indexer_heads : Int         // attention.indexer.head_count (0 = no indexer)
+  ple_dim : Int               // per-layer input embedding width (0 = no PLE)
+  ple_vocab : Array[Int]      // ple.head_vocab_sizes per head
+  ffn_arr : Array[Int]        // per-layer expert ffn; empty = scalar ffn_exp
 }
 
 fn lw_path_bytes(path : String) -> FixedArray[Byte] {
@@ -138,6 +146,8 @@ pub fn load_lazy(snap_path : String) -> LazySnapshot? {
     layers, ssm_state, ssm_group, ssm_dt_rank, ssm_inner, ssm_conv,
     expert_count, expert_used, ffn_exp, is_moe, version,
     tensors, is_direct: false, vocab: 0, arch: "", moe_ext: [],
+    rope_sections: [], rope_dim_count: 0, rope_freq_base: 0.0,
+    indexer_heads: 0, ple_dim: 0, ple_vocab: [], ffn_arr: [],
   })
 }
 
@@ -214,11 +224,11 @@ pub fn load_gguf_direct(gidx_path : String) -> LazySnapshot? {
   // magic GIDX at 0, version at 4, path_len at 8
   if hdr[0] != b'G' || hdr[1] != b'I' || hdr[2] != b'D' || hdr[3] != b'X' { return None }
   let version = lw_rd_u32(hdr, 4)
-  if version != 1 && version != 2 { return None }
+  if version < 1 || version > 3 { return None }
   let plen = lw_rd_u32(hdr, 8)
   if plen <= 0 || plen > 4096 { return None }
-  let pb = FixedArray::make(plen + 256, b'\x00')
-  if @ffi.moonku_read_file(pp, gidx_path.length(), pb, plen + 256) < plen + 256 { return None }
+  let pb = FixedArray::make(plen + 512, b'\x00')
+  if @ffi.moonku_read_file(pp, gidx_path.length(), pb, plen + 512) < plen + 512 { return None }
   // GGUF path starts at offset 12
   let mut gguf = ""
   for i in 0..<plen {
@@ -243,6 +253,18 @@ pub fn load_gguf_direct(gidx_path : String) -> LazySnapshot? {
   let moe_ext : Array[Int] = []
   let mut nt = 0
   let mut body_off = 0
+  let mut v_ssm_conv = 0
+  let mut v_ssm_state = 0
+  let mut v_ssm_group = 0
+  let mut v_ssm_dt_rank = 0
+  let mut v_ssm_inner = 0
+  let rope_sections : Array[Int] = []
+  let mut rope_dim_count = 0
+  let mut rope_freq_base : Float = 0.0
+  let mut indexer_heads = 0
+  let mut ple_dim = 0
+  let ple_vocab : Array[Int] = []
+  let ffn_arr : Array[Int] = []
   if version >= 2 {
     // v2 extension: arch_len(u32)@hp+48, arch bytes@hp+52,
     // then 4 u32 (shexp/norm/gating/scale_bits) + nt(u32)
@@ -262,6 +284,31 @@ pub fn load_gguf_direct(gidx_path : String) -> LazySnapshot? {
   } else {
     nt = lw_rd_u32(pb, hp + 48)
     body_off = hp + 52
+  }
+  if version >= 3 {
+    // v3 extension sits between nt and the tensor records; size includes itself.
+    let v3 = body_off
+    if v3 + 8 > plen + 512 { return None }
+    let v3sz = lw_rd_u32(pb, v3)
+    if v3sz < 8 || v3sz > 4096 || v3 + v3sz > plen + 512 { return None }
+    v_ssm_conv = lw_rd_u32(pb, v3 + 4)
+    v_ssm_state = lw_rd_u32(pb, v3 + 8)
+    v_ssm_group = lw_rd_u32(pb, v3 + 12)
+    v_ssm_dt_rank = lw_rd_u32(pb, v3 + 16)
+    v_ssm_inner = lw_rd_u32(pb, v3 + 20)
+    for i in 0..<4 { rope_sections.push(lw_rd_u32(pb, v3 + 24 + i * 4)) }
+    rope_dim_count = lw_rd_u32(pb, v3 + 40)
+    rope_freq_base = Float::reinterpret_from_uint(lw_rd_u32(pb, v3 + 44).reinterpret_as_uint())
+    indexer_heads = lw_rd_u32(pb, v3 + 48)
+    ple_dim = lw_rd_u32(pb, v3 + 52)
+    let np = lw_rd_u32(pb, v3 + 56)
+    if np > 256 { return None }
+    for i in 0..<np { ple_vocab.push(lw_rd_u32(pb, v3 + 60 + i * 4)) }
+    let off_f = v3 + 60 + np * 4
+    let nf = lw_rd_u32(pb, off_f)
+    if nf > 1024 { return None }
+    for i in 0..<nf { ffn_arr.push(lw_rd_u32(pb, off_f + 4 + i * 4)) }
+    body_off = body_off + v3sz
   }
 
   // Read the entire index body onward (bounded: ~4MB).
@@ -302,9 +349,11 @@ pub fn load_gguf_direct(gidx_path : String) -> LazySnapshot? {
   }
   Some({
     path: gguf, model_key: if arch == "" { "gemma4moe-direct" } else { arch }, dim, ffn, head_dim, n_heads, n_kv, eps,
-    layers, ssm_state: 0, ssm_group: 0, ssm_dt_rank: 0, ssm_inner: 0, ssm_conv: 0,
+    layers, ssm_state: v_ssm_state, ssm_group: v_ssm_group, ssm_dt_rank: v_ssm_dt_rank,
+    ssm_inner: v_ssm_inner, ssm_conv: v_ssm_conv,
     expert_count, expert_used, ffn_exp, is_moe, version,
     tensors, is_direct: true, vocab, arch, moe_ext,
+    rope_sections, rope_dim_count, rope_freq_base, indexer_heads, ple_dim, ple_vocab, ffn_arr,
   })
 }
 

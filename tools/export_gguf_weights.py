@@ -30,7 +30,8 @@
 # SOFTWARE.
 #
 # --- original module docstring follows ---
-"""Export real GGUF quantized tensors to a FP32 weight snapshot for MoonKUDA.
+"""Export real GGUF quantized tensors to a FP32 weight snapshot for MoonKUDA.
+
 Pure standard library for reading/dequantizing. The optional ggml.dll
 round-trip check uses ctypes to call ggml_quantize_chunk (quantize known FP32,
 then dequantize with our implementation) — this is only a verification oracle,
@@ -399,7 +400,13 @@ def derive_arch(meta, infos):
     layers = int(meta.get(p + "block_count", 0))
     expert_count = int(meta.get(p + "expert_count", 0))
     expert_used = int(meta.get(p + "expert_used_count", 0))
-    ffn_exp = int(meta.get(p + "expert_feed_forward_length", 0))
+    ffn_exp_meta = meta.get(p + "expert_feed_forward_length", 0)
+    if isinstance(ffn_exp_meta, (list, tuple)):
+        ffn_arr = [int(x) for x in ffn_exp_meta]
+        ffn_exp = ffn_arr[0] if ffn_arr else 0
+    else:
+        ffn_arr = []
+        ffn_exp = int(ffn_exp_meta or 0)
     return {
         "arch": arch, "dim": dim, "ffn": ffn, "head_dim": head_dim,
         "n_heads": n_heads, "n_kv": n_kv, "eps": eps, "layers": layers,
@@ -415,6 +422,16 @@ def derive_arch(meta, infos):
         "expert_weights_scale": float(meta.get(p + "expert_weights_scale", 1.0) or 1.0),
         "expert_gating": int(meta.get(p + "expert_gating_func", 0) or 0),
         "is_moe": expert_count > 0,
+        # v3 extras: rope sections, indexer, PLE, per-layer ffn
+        "rope_sections": [int(x) for x in meta.get(p + "rope.dimension_sections", [])]
+        if isinstance(meta.get(p + "rope.dimension_sections", []), (list, tuple)) else [0, 0, 0, 0],
+        "rope_dim_count": int(meta.get(p + "rope.dimension_count", 0) or 0),
+        "rope_freq_base": float(meta.get(p + "rope.freq_base", 0.0) or 0.0),
+        "indexer_heads": int(meta.get(p + "attention.indexer.head_count", 0) or 0),
+        "ple_dim": int(meta.get(p + "embedding_length_per_layer_input", 0) or 0),
+        "ple_vocab": [int(x) for x in meta.get(p + "ple.head_vocab_sizes", [])]
+        if isinstance(meta.get(p + "ple.head_vocab_sizes", []), (list, tuple)) else [],
+        "ffn_arr": ffn_arr,
     }
 
 
@@ -822,7 +839,7 @@ def write_direct_index(spec, meta, infos, data_offset, arch, out_path):
     p = arch  # arch prefix
     vocab = int(infos.get("token_embd.weight", ((0, 0), 0, 0))[0][-1])
     buf = bytearray()
-    buf += b"GIDX" + struct.pack("<I", 2)  # v2: arch + moe extension block
+    buf += b"GIDX" + struct.pack("<I", 3)  # v3: + ssm/rope/indexer/PLE block
     gp = spec["path"].encode("utf-8")
     buf += struct.pack("<I", len(gp)) + gp
     buf += struct.pack("<IIIII", arch["dim"], arch["ffn"], arch["head_dim"],
@@ -839,6 +856,28 @@ def write_direct_index(spec, meta, infos, data_offset, arch, out_path):
                        arch.get("expert_weights_norm", 0),
                        arch.get("expert_gating", 0), scale_bits)
     buf += struct.pack("<I", len(infos))
+    # v3 block: ssm + rope + indexer + PLE + per-layer ffn (size includes itself)
+    v3 = bytearray()
+    v3 += struct.pack("<IIIII", arch.get("ssm_conv", 0), arch.get("ssm_state", 0),
+                      arch.get("ssm_group", 0), arch.get("ssm_dt_rank", 0),
+                      arch.get("ssm_inner", 0))
+    secs = list(arch.get("rope_sections") or [0, 0, 0, 0])[:4]
+    while len(secs) < 4:
+        secs.append(0)
+    v3 += struct.pack("<4I", *[int(x) for x in secs])
+    v3 += struct.pack("<I", int(arch.get("rope_dim_count", 0)))
+    v3 += struct.pack("<f", float(arch.get("rope_freq_base", 0.0)))
+    v3 += struct.pack("<I", int(arch.get("indexer_heads", 0)))
+    v3 += struct.pack("<I", int(arch.get("ple_dim", 0)))
+    pv = list(arch.get("ple_vocab") or [])
+    v3 += struct.pack("<I", len(pv))
+    if pv:
+        v3 += struct.pack("<" + "I" * len(pv), *[int(x) for x in pv])
+    fa = list(arch.get("ffn_arr") or [])
+    v3 += struct.pack("<I", len(fa))
+    if fa:
+        v3 += struct.pack("<" + "I" * len(fa), *[int(x) for x in fa])
+    buf += struct.pack("<I", len(v3) + 4) + v3
     for name, (dims, ttype, off) in infos.items():
         nb = name.encode("utf-8")
         buf += struct.pack("<I", len(nb)) + nb

@@ -59,8 +59,13 @@ pub fn bind_gidx_entry(e : ModelEntry) -> BoundModel? {
   let cfg = make_config(e.key, e.label, e.arch, e.dim, e.ffn,
     e.n_heads, e.n_kv_heads, e.head_dim, e.layers, e.full_attn, 0.000001)
   let runtime = service_runtime(32, 12345UL)
-  let tokenizer = load_tokenizer("", 0)
-  println("MODEL: wake key=\{e.key} gidx=\{e.gidx} layers=\{e.layers}")
+  // Sidecar tokenizer next to the GGUF (tools/export_tokenizer.py); empty when absent,
+  // which keeps prompt_tokens-only usage working as before.
+  let tk_path = if e.gguf.length() > 5 {
+    substring_compat(e.gguf, 0, e.gguf.length() - 5) + ".mkt1"
+  } else { "" }
+  let tokenizer = load_tokenizer(tk_path, 400000000)
+  println("MODEL: wake key=\{e.key} gidx=\{e.gidx} layers=\{e.layers} tokenizer.ok=\{tokenizer.ok}")
   Some({ entry: e, cfg, runtime, tokenizer, gidx: e.gidx, full_stack: false })
 }
 

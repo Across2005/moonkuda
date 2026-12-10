@@ -1,0 +1,58 @@
+=== qwen4-p204-2026-12-10.log — P2-04 HC+PLE（qwen4 Phase 2 恢复首断言） ===
+仓库 HEAD: 05474b0（本日三提交: fe37bb2 GIDX头 / 1517b68 HC / 05474b0 PLE）
+
+[1] GIDX v3 头新增字段（P2-04a, fe37bb2）
+    hc_count, hc_low_rank, ple_ngram, ple_heads_per_ngram, ple_conv_kernel,
+    ple_layer, ple_eos, ple_image, ple_offsets[16], ple_mult[3 x u64]
+    字节级验证: qwen4-exp.gidx v3sz=256, 尾块 consumed==size, 值与 GGUF KV 逐项一致
+    (hc=4/256, ple_layer=1, ngram=3, k=4, eos=248044, image=248056,
+     offsets 16 项, mult 23703573157769/20109073645365/8052911324071)。
+    selfcheck 新增 C1-HCPLE 断言（qwen4exp PASS；hy-mt3 默认值路径不回归）。
+
+[2] fork 张量形状事实（动手前钉死，全部来自 shard1 GGUF 实际解析）
+    blk.N.hc_attn_norm        [8192]        F32
+    blk.N.hc_attn_down_inject [8192, 260]   Q8_0   <- down(256)+inject(4) 合并存储，
+                               fork 名字表是分开的 hc_attn_down / hc_attn_inject，
+                               本 GGUF 用合并名；前256行=w_down，后4行=w_inject
+    blk.N.hc_attn_up          [256, 8192]   Q4_K   (low_rank=256, hc*dim=8192)
+    final mixer 实际名 = output_hc_norm/down/up（fork 名字表 HC_HEAD_*），非 hc_head_*
+    blk.40.nextn.hc_head_* 为 MTP 草稿块专属，与 final mixer 无关
+    PLE(仅 layer1): ple_key [2048,8192] BF16, ple_value [2048,2048] BF16,
+    ple_norm_key/query/conv [8192] F32, ple_conv1d [4,8192] F16
+    per_layer_token_embd [128,160003584] IQ4_NL 在 shard2（00002, 仅此1张量）
+    -> gidx(单 path=shard1) 不含该表，gather 接线需独立读取方案（见 [5]）
+    fork 名字表与本 GGUF 的错位（hc_attn_down/inject、ssm_beta 等）再次证实
+    fork 无法直接加载本 qwen4exp GGUF —— fork 仅作语义参考，不作 oracle。
+
+[3] 实现（src/qwen4exp.mbt）
+    q4_hc_mix_core / q4_hc_combine_core / q4_split_down_inject / q4_hc_mix(封装)
+    q4_grouped_norm / q4_ple_rows / q4_ple_step_core
+    语义逐行对照 fork qwen4exp.cpp build_hc_mix/build_hc_combine/build_ple/
+    llm_graph_input_qwen4exp_ple::set_input。
+
+[4] 判据状态（蓝图 P2-04: 单测 + 层 RMS 有限）
+    单测: moon check --deny-warn exit=0; moon test 80/80 PASS（含）
+      - hc_combine 零注入=普通残差（fork 注释性质，精确）
+      - hc_combine 非零 1.5x 手算; hc_mix 缩放不变性; hc_mix dim=1 手算
+      - down_inject 切分行序
+      - ple_rows 三组 golden（真实 GGUF 常数，Python 按 fork 公式预计算：
+        正常前驱 / missing=-1 读 EOS / 窗口含 EOS 重置）
+      - ple_step 零 value 路径 out==hidden+silu(tap); 零 conv 精确 out==hidden;
+        state 滚动 [old row1, new row]
+    selfcheck: qwen4exp SELF-CONTRACT PASS; hy-mt3 SELFCHECK PASS（双模型）
+    层 RMS 有限: 未完成 —— 该判据需要 qwen4exp 前向骨架（P2-06+），
+    届时在 selfcheck C5 增加 qwen4exp 分支；本断言不硬凑。
+
+[5] 未完成项（P2-04 收尾，随 P2-05+ 推进）
+    a. per_layer_token_embd gather 接线：大表在 shard2，GIDX 单 path 不含；
+       方案候选（sidecar 路径推导双 shard / gidx 张量表带 per-tensor path），
+       须满足 P2-10 判据（按行切片，无 >1GB 整表解压）。
+    b. q4_hc_mix/q4_ple_step 生产封装接入前向（P2-06 层循环）。
+    c. 层 RMS 判据（见 [4]）。
+
+[6] MoonBit 语言坑（本轮实际踩过，check 全部拦下）
+    泛型用方括号 Array[Int]（尖括号 Array<Int> 是解析错误）
+    数组闭合也必须方括号（Array[Int> 混合括号报错）
+    let 里 0.0 字面量默认 Double，Float 需 (0.0 : Float) 标注
+    for 区间用 2..=ngram（闭区间）或 0..<n；2..(expr) 不合法
+    match 空分支写 ()（{} 会被解析成 Map 字面量）

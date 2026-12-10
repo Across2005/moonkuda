@@ -41,10 +41,11 @@ MoonBit 生态缺少一个把调度、算子和权重路径都放在语言侧的
 - 字节级 tokenizer 与 10 处数值缺陷修复：embedding/LM head 的 GGML `[dim,vocab]` 布局、gemv 转置、conv1d 窗口序、双套 SSM 张量命名、逐层 KV 缓存、缺失的 RoPE、Q+gate 逐 head 交错切分、词表 UTF-8 解码与 GPT-2 字节映射，逐项对照 llama.cpp/ggml 源码定位并验证。证据：`docs/evidence/quality-fixes-2026-12-08.log`。
 - 自洽性契约：`selfcheck` 按 C1–C5 分层判定，契约未定义项标 SKIPPED，不以 llama.cpp 逐层数值对齐为验收标准。证据：`docs/blueprints/self-consistency-contract.md`、`docs/evidence/selfcheck.log`。
 - 前向语义根因修复（C5 回复可读性）：SSM 卷积窗口 kernel tap 顺序反向、`post_attention_norm` 输入漏掉 attention 残差，两处根因对照 llama.cpp 图语义定位并修复；0.8B 贪心续写恢复可读（France→` Paris, and the`、Japan→` Tokyo, and the`、Germany→` Berlin.`、`2 + 2 =`→` 4`，同提示两次运行逐位一致）。证据：`docs/evidence/c5-root-cause-2026-12-09.log`、`docs/evidence/mvp-service-2026-12-10.log`。
+- qwen4exp 兼容性（分阶段推进）：六种量化核补齐并逐位对拍；GIDX v3 头携带 SSM/分段 RoPE/indexer/PLE 架构参数；selfcheck 对 qwen4exp 的 C1-META 与 C2-DIMS 形状契约 PASS；前向架构定案——40 层 trunk（blk.0–39）+ blk.40 MTP 草稿块不参与主前向，终端由 output_hc 混合器替代 output_norm（依据 `nextn_predict_layers=1` 与 fork 图构建）。证据：`docs/evidence/qwen4-quant-kernels-2026-12-10.log`、`qwen4-gidx-v3-2026-12-10.log`、`qwen4-ssm-reuse-2026-12-10.log`。
 
 ### 功能边界
 
-- SSM 完整层已实现并进入验收，但 qwen4exp（Qwen4-35B-A3B）的 234 个张量类型未实现，当前为 forward-pending，只能完成元数据与加载层验收。
+- SSM 完整层已实现并进入验收。qwen4exp（Qwen4-35B-A3B）兼容性分阶段推进中：六种缺失量化核（Q5_K/IQ2_XXS/IQ2_XS/IQ1_M/IQ4_NL/F16）已补齐并经真实 GGUF 块逐位对拍，类型门从 234 条不支持推进为 0；GIDX v3 架构头与 C1-META/C2-DIMS 形状契约已 PASS；完整前向（HC 超连接、PLE、sectioned RoPE、indexer）实现中，当前仍为 forward-pending。证据：`docs/evidence/qwen4-quant-kernels-2026-12-10.log`、`qwen4-gidx-v3-2026-12-10.log`、`qwen4-ssm-reuse-2026-12-10.log`。
 - 融合 `attn_q` 的 gate 半段已按逐 head 交错布局参与计算；QK-norm 按每个 256 维子段施加。
 - 没有量化 GEMM、tensor-core 或 FlashAttention，attention 仍按逐 head GEMV 编排。
 - KV 块表与写时复制属于管理层，device 侧 PagedAttention、抢占换出与 CUDA Graph 未实现。
@@ -57,7 +58,7 @@ MoonBit 生态缺少一个把调度、算子和权重路径都放在语言侧的
 
 ```bash
 moon check --target native
-moon test --target native          # 61/61 通过
+moon test --target native          # 68/68 通过
 
 moon build --target native
 MOONKUDA_FORCE_SIM=1 ./_build/native/debug/build/src/src.exe
@@ -77,7 +78,7 @@ pwsh tools/bench_models.ps1
 
 ### 测试规划
 
-测试分成三层并另配分层模型验收。单测覆盖句柄表、参数校验、序列状态机、KV 账本、MKW1/GIDX 解析、tokenizer 字节往返，以及 SSM conv tap 窗口序与 ConvRing 因果窗口，当前 61/61 通过（`docs/evidence/warning-gate-2026-12-09.log`）。端到端测试跑 0.8B 与 2B 两个配置，各在 GPU 与 sim 后端执行，比对算子、decoder block、generate 与 batch 的结果。真实权重测试用全量 MKW1 快照（0.8B 2,870 MB、2B 7,179 MB）重复这组比对，服务路径以 `engine_scope` 标注实际执行范围。模型级验收另分三层：L1 元数据（全盘 53 个逻辑模型）、L2 加载、L3 生成，3 个就绪模型全部 PASS，qwen4-35b 因 234 个张量类型未实现标 forward-pending（`tools/bench_models.ps1`，证据 `docs/evidence/model-tiers.log`）。所有输出保存在 `docs/evidence/`，关键行包括 `OVERALL`、`BLOCK OVERALL`、`generate: deterministic` 与 `batch: deterministic`。
+测试分成三层并另配分层模型验收。单测覆盖句柄表、参数校验、序列状态机、KV 账本、MKW1/GIDX 解析、tokenizer 字节往返，以及 SSM conv tap 窗口序、ConvRing 因果窗口与 qwen4 六类量化的 7 条真实块逐位 round-trip，当前 68/68 通过（`docs/evidence/warning-gate-2026-12-09.log`、`qwen4-quant-kernels-2026-12-10.log`）。端到端测试跑 0.8B 与 2B 两个配置，各在 GPU 与 sim 后端执行，比对算子、decoder block、generate 与 batch 的结果。真实权重测试用全量 MKW1 快照（0.8B 2,870 MB、2B 7,179 MB）重复这组比对，服务路径以 `engine_scope` 标注实际执行范围。模型级验收另分三层：L1 元数据（全盘 53 个逻辑模型）、L2 加载、L3 生成，3 个就绪模型全部 PASS，qwen4-35b 的 L1/L2 已 PASS（类型门 234→0），因前向实现中仍标 forward-pending（`tools/bench_models.ps1`，证据 `docs/evidence/model-tiers.log`）。所有输出保存在 `docs/evidence/`，关键行包括 `OVERALL`、`BLOCK OVERALL`、`generate: deterministic` 与 `batch: deterministic`。
 
 ## 技术路线说明
 

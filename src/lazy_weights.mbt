@@ -43,6 +43,17 @@ pub struct LazySnapshot {
   ple_dim : Int               // per-layer input embedding width (0 = no PLE)
   ple_vocab : Array[Int]      // ple.head_vocab_sizes per head
   ffn_arr : Array[Int]        // per-layer expert ffn; empty = scalar ffn_exp
+  // P2-04a: hyper connection + PLE n-gram block (v3 tail; zero defaults elsewhere)
+  hc_count : Int              // hyper_connection.count (0 = no wide residual)
+  hc_low_rank : Int           // hyper_connection.low_rank (mixer intermediate)
+  ple_ngram : Int             // ple.ngram_size
+  ple_heads_per_ngram : Int   // ple.heads_per_ngram
+  ple_conv_kernel : Int       // ple.conv_kernel
+  ple_layer : Int             // PLE layer index (-1 = none)
+  ple_eos : Int               // ple.eos_token_id (n-gram window reset)
+  ple_image : Int             // ple.image_token_id (embd-batch stand-in)
+  ple_offsets : Array[Int]    // ple.head_offsets per head
+  ple_mult : Array[Int64]     // ple.layer_multipliers (u64 hash multipliers)
 }
 
 fn lw_path_bytes(path : String) -> FixedArray[Byte] {
@@ -148,6 +159,9 @@ pub fn load_lazy(snap_path : String) -> LazySnapshot? {
     tensors, is_direct: false, vocab: 0, arch: "", moe_ext: [],
     rope_sections: [], rope_dim_count: 0, rope_freq_base: 0.0,
     indexer_heads: 0, ple_dim: 0, ple_vocab: [], ffn_arr: [],
+    hc_count: 0, hc_low_rank: 0, ple_ngram: 0, ple_heads_per_ngram: 0,
+    ple_conv_kernel: 0, ple_layer: -1, ple_eos: 0, ple_image: 0,
+    ple_offsets: [], ple_mult: [],
   })
 }
 
@@ -265,6 +279,16 @@ pub fn load_gguf_direct(gidx_path : String) -> LazySnapshot? {
   let mut ple_dim = 0
   let ple_vocab : Array[Int] = []
   let ffn_arr : Array[Int] = []
+  let mut hc_count = 0
+  let mut hc_low_rank = 0
+  let mut ple_ngram = 0
+  let mut ple_heads_per_ngram = 0
+  let mut ple_conv_kernel = 0
+  let mut ple_layer = -1
+  let mut ple_eos = 0
+  let mut ple_image = 0
+  let ple_offsets : Array[Int] = []
+  let ple_mult : Array[Int64] = []
   if version >= 2 {
     // v2 extension: arch_len(u32)@hp+48, arch bytes@hp+52,
     // then 4 u32 (shexp/norm/gating/scale_bits) + nt(u32)
@@ -308,6 +332,27 @@ pub fn load_gguf_direct(gidx_path : String) -> LazySnapshot? {
     let nf = lw_rd_u32(pb, off_f)
     if nf > 1024 { return None }
     for i in 0..<nf { ffn_arr.push(lw_rd_u32(pb, off_f + 4 + i * 4)) }
+    // P2-04a tail: hc + PLE n-gram block; only present when v3sz covers it
+    let off_h = off_f + 4 + nf * 4
+    if off_h + 36 <= v3 + v3sz {
+      hc_count = lw_rd_u32(pb, off_h)
+      hc_low_rank = lw_rd_u32(pb, off_h + 4)
+      ple_ngram = lw_rd_u32(pb, off_h + 8)
+      ple_heads_per_ngram = lw_rd_u32(pb, off_h + 12)
+      ple_conv_kernel = lw_rd_u32(pb, off_h + 16)
+      ple_layer = lw_rd_u32(pb, off_h + 20)
+      ple_eos = lw_rd_u32(pb, off_h + 24)
+      ple_image = lw_rd_u32(pb, off_h + 28)
+      let no = lw_rd_u32(pb, off_h + 32)
+      if no > 0 && no <= 64 && off_h + 36 + no * 4 <= v3 + v3sz {
+        for i in 0..<no { ple_offsets.push(lw_rd_u32(pb, off_h + 36 + i * 4)) }
+        let om = off_h + 36 + no * 4
+        let nm = lw_rd_u32(pb, om)
+        if nm > 0 && nm <= 16 && om + 4 + nm * 8 <= v3 + v3sz {
+          for i in 0..<nm { ple_mult.push(lw_rd_u64(pb, om + 4 + i * 8)) }
+        }
+      }
+    }
     body_off = body_off + v3sz
   }
 
@@ -354,6 +399,8 @@ pub fn load_gguf_direct(gidx_path : String) -> LazySnapshot? {
     expert_count, expert_used, ffn_exp, is_moe, version,
     tensors, is_direct: true, vocab, arch, moe_ext,
     rope_sections, rope_dim_count, rope_freq_base, indexer_heads, ple_dim, ple_vocab, ffn_arr,
+    hc_count, hc_low_rank, ple_ngram, ple_heads_per_ngram,
+    ple_conv_kernel, ple_layer, ple_eos, ple_image, ple_offsets, ple_mult,
   })
 }
 

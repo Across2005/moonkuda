@@ -432,6 +432,21 @@ def derive_arch(meta, infos):
         "ple_vocab": [int(x) for x in meta.get(p + "ple.head_vocab_sizes", [])]
         if isinstance(meta.get(p + "ple.head_vocab_sizes", []), (list, tuple)) else [],
         "ffn_arr": ffn_arr,
+        # hyper connection (dsv4 hc wide residual) + PLE n-gram params
+        "hc_count": int(meta.get(p + "hyper_connection.count", 0) or 0),
+        "hc_low_rank": int(meta.get(p + "hyper_connection.low_rank", 0) or 0),
+        "ple_ngram": int(meta.get(p + "ple.ngram_size", 0) or 0),
+        "ple_heads_per_ngram": int(meta.get(p + "ple.heads_per_ngram", 0) or 0),
+        "ple_conv_kernel": int(meta.get(p + "ple.conv_kernel", 0) or 0),
+        "ple_layer": (int(meta.get(p + "ple.layers")[0])
+                      if isinstance(meta.get(p + "ple.layers"), (list, tuple)) and meta.get(p + "ple.layers")
+                      else -1),
+        "ple_eos": int(meta.get(p + "ple.eos_token_id", 0) or 0),
+        "ple_image": int(meta.get(p + "ple.image_token_id", 0) or 0),
+        "ple_offsets": ([int(x) for x in meta.get(p + "ple.head_offsets")]
+                        if isinstance(meta.get(p + "ple.head_offsets"), (list, tuple)) else []),
+        "ple_mult": ([int(x) for x in meta.get(p + "ple.layer_multipliers")]
+                     if isinstance(meta.get(p + "ple.layer_multipliers"), (list, tuple)) else []),
     }
 
 
@@ -877,6 +892,19 @@ def write_direct_index(spec, meta, infos, data_offset, arch, out_path):
     v3 += struct.pack("<I", len(fa))
     if fa:
         v3 += struct.pack("<" + "I" * len(fa), *[int(x) for x in fa])
+    # P2-04a: hyper connection + PLE n-gram block (appended; size stays inclusive)
+    v3 += struct.pack("<8I", int(arch.get("hc_count", 0)), int(arch.get("hc_low_rank", 0)),
+                      int(arch.get("ple_ngram", 0)), int(arch.get("ple_heads_per_ngram", 0)),
+                      int(arch.get("ple_conv_kernel", 0)), int(arch.get("ple_layer", -1)) & 0xFFFFFFFF,
+                      int(arch.get("ple_eos", 0)), int(arch.get("ple_image", 0)))
+    po = [int(x) for x in (arch.get("ple_offsets") or [])]
+    v3 += struct.pack("<I", len(po))
+    if po:
+        v3 += struct.pack("<" + "I" * len(po), *po)
+    pm = [int(x) for x in (arch.get("ple_mult") or [])]
+    v3 += struct.pack("<I", len(pm))
+    if pm:
+        v3 += struct.pack("<" + "Q" * len(pm), *pm)
     buf += struct.pack("<I", len(v3) + 4) + v3
     for name, (dims, ttype, off) in infos.items():
         nb = name.encode("utf-8")

@@ -42,6 +42,21 @@ pub fn sc_index(snap : LazySnapshot) -> Bool {
           "dim=\{snap.dim} heads=\{snap.n_heads}/\{snap.n_kv} vocab=\{snap.vocab} " +
           "experts=\{snap.expert_count}/\{snap.expert_used}")
   if !meta_ok || !moe_ok { return false }
+  if sc_is_qwen4(snap) {
+    // P2-04a: hyper-connection + PLE header fields present and self-consistent
+    let hc_ok = snap.hc_count > 0 && snap.hc_low_rank > 0 &&
+                sc_has(snap, "blk.0.hc_attn_norm.weight")
+    let ple_ok = snap.ple_layer < 0 || (
+      snap.ple_ngram > 0 && snap.ple_conv_kernel > 0 &&
+      snap.ple_offsets.length() == snap.ple_vocab.length() &&
+      snap.ple_mult.length() == snap.ple_ngram &&
+      sc_has(snap, "blk." + snap.ple_layer.to_string() + ".ple_key.weight"))
+    let ok = hc_ok && ple_ok
+    sc_line("C1-HCPLE", ok, "hc=\{snap.hc_count}/\{snap.hc_low_rank} ple_layer=\{snap.ple_layer} " +
+            "ngram=\{snap.ple_ngram} k=\{snap.ple_conv_kernel} heads=\{snap.ple_vocab.length()} " +
+            "offs=\{snap.ple_offsets.length()} mult=\{snap.ple_mult.length()}")
+    return ok
+  }
   if !sc_is_hyv3(snap) {
     sc_skip("C1-TENSORS", "tensor-name contract not defined for arch=\{snap.arch}")
     return true

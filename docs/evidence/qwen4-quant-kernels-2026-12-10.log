@@ -1,0 +1,68 @@
+# L11 Phase 1 证据：qwen4exp 六种量化核 + 类型门推进（2026-12-10）
+
+## 1. 缺口拆解（shard1 探针实测）
+
+234 条不支持张量 = Q5_K(13)×160 + IQ2_XXS(16)×48 + IQ2_XS(17)×8 + IQ1_M(29)×16 + F16(1)×1 + IQ4_NL(20)×1；
+shard2 另有 1 条 IQ4_NL（per_layer_token_embd，PLE 大表）。类型名对照 fork ggml/include/ggml.h 权威枚举。
+
+## 2. 实现（P1-01）
+
+- ffi/moonkuda_stub.c：新增 6 个反量化例程（ku_dequant_q5_k / iq2_xxs / iq2_xs / iq1_m / iq4_nl / f16），
+  取得 ggml-quants.c 对应函数逐行移植；4 张静态表（kmask_iq2xs/ksigns_iq2xs/iq2xxs_grid/iq2xs_grid）与
+  kvalues_iq4nl 逐字取自 ggml-common.h（MIT，见 LICENSE.ggml）；ku_block_geom 与 ku_dequant_block 各加 6 分支。
+- src/workbench.mbt wb_type_supported：7 种 → 13 种。
+
+## 3. 真实块逐位 round-trip（P1-02）
+
+tools/gen_dequant_tests.py：从 qwen4 两个分片取 7 个真实块，Python 独立移植反量化（表直接解析 ggml-common.h），
+生成 src/dequant_real_blocks_test.mbt，MoonBit 测试把 C 输出与 Python 期望逐位比对。
+
+    moon test --target native  →  Total tests: 68, passed: 68, failed: 0（新增 7 条全过）
+
+过程发现并修正：Python 参考的 deq_iq1_m 循环未推进 qs/qh 偏移（C 端按 ggml 正确推进），
+首个分歧 i=32 精确定位后修 Python（C 无罪）——这正是逐位对拍的价值。
+
+## 4. 类型门推进（P1-03/04）
+
+    POST /api/workbench/connect {path: qwen4-...-00001.gguf, level: generate}
+    修复前: UNIMPLEMENTED "unsupported ggml types in 234 tensor entries"
+    修复后: UNIMPLEMENTED "no forward path for arch=qwen4exp"   ← bad=0 后才可能到达的消息
+    meta PASS（arch=qwen4exp layers=41）/ load PASS（gidx tensors=911）
+
+shard2 的第 235 条由 round-trip 测试 iq4_nl_ple 直接覆盖（用的就是该张量的块）。
+GIDX 覆盖 shard1 全部 911 张量；per_layer_token_embd 不在 GIDX 内（Phase 2 P2-10 按行切片处理）。
+
+## 5. 回归与基线纠偏事件（P1-05）
+
+verify_all 首跑报 bench first_token_ids=[15,1,198,2,3]（历史日志为 [22803,16212,93900,72,92870]）。排查链：
+
+1) git stash 隔离 Phase-1 改动 ×2（stub、workbench）→ 重建 → 仍 [15,...] → Phase-1 代码无罪；
+2) moon clean 全量重建（34 tasks）→ 仍 [15,...] → 构建产物无罪；
+3) 权重文件 mtime 全部 12-07 未动、工具链 moon 0.1.20261104 未变、无并发进程、
+   SIM 与 GPU 双后端一致输出 [15,...] → 输入/环境/后端无罪；
+4) **决定性对照**：git worktree 在 7cde3ef（C5 根因修复之前的提交）构建：
+
+    构建            | bench prompt[1,2,3]               | full "The capital of France is"
+    pre-C5 7cde3ef  | [22803,16212,93900,72,92870]     | 意的ABLuela6（旧乱码）
+    HEAD 7424986    | [15,1,198,2,3]                    | Paris, and the（正确）
+
+结论：[22803...] 基线取自 quality-fixes-2026-12-08.log，**早于 12-09 17:58 的 C5 根因修复**
+（根因 A：SSM conv tap 反向，作用于 30/41 个 SSM 层）。C5 修复改变 dense 路径输出是预期行为
+（full 路径同样从乱码变为 Paris）。P1-05 判据原基线过期，非回归。
+
+**修正后基线**：bench(prompt [1,2,3]) = [15,1,198,2,3]（GPU/SIM 一致，多轮稳定）；
+bench 正确性继承 C5 修复的验证（full=Paris、selfcheck C1-C5 PASS）；该合成 prompt 输出无人读语义，只作回归锚点。
+
+## 6. 终检（修正基线后）
+
+    pwsh tools/verify_all.ps1
+    WARN-GATE: PASS（deny-warn=0、68/68、红→绿自测 exit=1）
+    STAGE-OK: build / selfcheck / bench([15,1,198,2,3])
+    VERIFY-ALL: PASS（exit=0）
+
+## 7. 已知限制（如实）
+
+- bench 合成 prompt [1,2,3] 的输出无人读可验证性；正确性以 full 路径与契约为准。
+- host 路径耗时较 12-08 记录偏移（0.8B 约 7.2 s/tok vs 当时 4.9）——pre-C5 构建同速，与 Phase-1 无关，
+  性能属 Phase 4/5 目标，此处仅记录。
+- fork llama-cli 仍不能加载本 GGUF（张量命名不匹配），oracle 逐条对拍保持未完成（L11 开放项）。

@@ -488,7 +488,8 @@ pub fn wb_connect_meta(path : String) -> String {
 
 ///| ggml types the C dequantizer can read.
 fn wb_type_supported(t : Int) -> Bool {
-  t == 0 || t == 2 || t == 8 || t == 12 || t == 14 || t == 19 || t == 30
+  t == 0 || t == 1 || t == 2 || t == 8 || t == 12 || t == 13 || t == 14 ||
+  t == 16 || t == 17 || t == 19 || t == 20 || t == 29 || t == 30
 }
 
 ///| Level 2: prepared weights must load (GIDX index or MKW1 snapshot).

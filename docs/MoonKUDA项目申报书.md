@@ -53,7 +53,7 @@ MoonBit 生态缺少一个把调度、算子和权重路径都放在语言侧的
 - 没有量化 GEMM、tensor-core 或 FlashAttention，attention 仍按逐 head GEMV 编排。
 - KV 块表与写时复制属于管理层，device 侧 PagedAttention、抢占换出与 CUDA Graph 未实现。
 - 全量权重快照已接通全栈前向（0.8B 2,870 MB、2B 7,179 MB）。自洽性契约 C5（回复可读性）已通过：修复根因 A（SSM conv tap 反向）与根因 B（post_attention_norm 漏 attention 残差）后，0.8B 贪心续写可读，服务路径（HTTP `/v1/completions`，`engine_scope=full-stack`）4 条代表性提示 France→` Paris, and the`、Japan→` Tokyo, and the`、Germany→` Berlin.`、`2 + 2 =`→` 4`，同提示两次运行 token 逐位一致。证据：`docs/evidence/c5-root-cause-2026-12-09.log`、`docs/evidence/mvp-service-2026-12-10.log`。
-- 性能为 host 侧 FP32 编排的实测口径：0.8B 0.205 tok/s、2B 0.088 tok/s（bench 8-token 口径，有效带宽约 0.6 GB/s，GPU 显存带宽利用率约 1%）、hy-mt3 30B 服务路径 decode 0.012 tok/s（81–85 s/token，CLI 单 token 全前向约 46 s，热态整请求 381 s，冷启动首请求另含 18.6 GB 权重加载）。权重驻主机内存、GPU 仅执行小算子；带宽利用与 GPU 化优化列入后续阶段，当前口径为实测环境事实。
+- 性能为 host 侧 FP32 编排的实测口径（默认 debug 构建；`moon build --release` 实测 0.8B bench 0.294 tok/s、hy-mt3 CLI 单 token 全前向 26.4 s）：0.8B 0.205 tok/s、2B 0.088 tok/s（bench 8-token，有效带宽约 0.6 GB/s，GPU 显存带宽利用率约 1%）、hy-mt3 30B 服务路径 decode 0.012 tok/s（81–85 s/token，热态整请求 381 s，冷启动首请求另含 18.6 GB 权重加载）。hy_v3 前向为纯 MoonBit 标量 CPU 循环（不走 GPU 算子、无 SIMD），按需反量化不驻留权重——GPU 化与向量化列入后续阶段。权重驻主机内存、GPU 仅执行小算子；带宽利用与 GPU 化优化列入后续阶段，当前口径为实测环境事实。
 
 ### 使用方式
 
@@ -116,11 +116,11 @@ pwsh tools/bench_models.ps1
 
 ### 实测性能口径
 
-| 模型 | 实测吞吐 | 说明 |
-| --- | --- | --- |
-| 0.8B | 0.205 tok/s | host 侧 FP32 编排，权重驻主机内存，GPU 执行小算子，有效带宽约 0.6 GB/s |
-| 2B | 0.088 tok/s | 同上 |
-| hy-mt3 30B | 0.012 tok/s | 服务路径 decode 实测 81–85 s/token（4 次 POST 的 tpot）；CLI 单 token 全前向约 46 s（前向 40.1 s + LM head 5.6 s）。首 token 时间 345–497 s（ttft），其中 idle 5 分钟后的首个请求含 18.6 GB 权重懒加载——热态整请求（5-token 预填充 + 2 token）实测 381 s。量化核按需反量化，瓶颈在主机侧带宽与 FP32 编排，GPU 化优化属后续阶段 |
+| 模型 | 实测吞吐（debug 构建） | release 构建实测 | 说明 |
+| --- | --- | --- | --- |
+| 0.8B | 0.205 tok/s（bench 8-token） | 0.294 tok/s | host 侧 FP32 编排，权重驻主机内存，GPU 执行小算子，有效带宽约 0.6–0.9 GB/s |
+| 2B | 0.088 tok/s（bench 8-token） | — | 同上 |
+| hy-mt3 30B | 服务 decode 81–85 s/token（0.012 tok/s，4 次 POST 的 tpot）；CLI 单 token全前向约 46 s | CLI 单 token 全前向 26.4 s（层 19.6 s + LM head 6.9 s），top-10 与 debug 逐位一致 | 首 token 时间 345–497 s（ttft），其中 idle 5 分钟后的首个请求含 18.6 GB 权重懒加载——热态整请求（5-token 预填充 + 2 token）实测 381 s。瓶颈三层：hy_v3 前向为纯 MoonBit 标量 CPU 循环（未走 GPU 算子、无 SIMD）、量化核按需反量化无权重驻留、LM head 标量点积；GPU 化与向量化属后续阶段 |
 
 ## 技术路线说明
 

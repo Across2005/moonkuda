@@ -96,3 +96,13 @@ E. MoE 路由 bias 语义分歧（由 D 修复后残留分歧 + 顾问建议的 
       40.1 s 前向 + 5.6 s LM head = 46 s/token; 热态整请求(5+2token)=381 s, 冷启动首轮 602 s
     0.8B/2B bench（quality-fixes-2026-12-08.log）:
       0.2046 / 0.0879 tok/s, bandwidth 0.616 / 0.662 GB/s
+[7] release 构建实测（回应「是不是写错了/这么慢」，2026-12-1020:40）
+    moon build --release --target native 成功（35 tasks）
+    hyfull hy-mt3 token628: LAYERS48 done in19563 ms + LM HEAD6875 ms =26.4 s
+      （debug 同口径:41156-49141 ms + ~8900 ms ≈50-58 s -> release ≈2x）
+      TOP-10 TOKENS [317,82,1889,...] 与 debug 逐位一致（正确性不变）
+    bench qwen08b8 token: ms=27250, tokens_per_s=0.2936, bandwidth=0.884 GB/s
+      （debug:39094 ms /0.2046 /0.616 -> release +43%）
+    结论: debug/release 只差1.4-2x，非数量级；hy_v3 前向为纯 MoonBit 标量 CPU
+      循环（hy_v3.mbt 无 GPU/FFI 算子调用，仅 lm_head/计时走 FFI）、按需反量化
+      无权重驻留、LM head 标量点积（release6.9 s/248M MAC≈36 MFLOP/s）是瓶颈本体。

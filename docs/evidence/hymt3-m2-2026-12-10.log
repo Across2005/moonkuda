@@ -88,3 +88,11 @@ E. MoE 路由 bias 语义分歧（由 D 修复后残留分歧 + 顾问建议的 
    - 修复: src/hy_v3.mbt（A/B/C/D/E 五处 + 诊断打印）、src/selfcheck.mbt（kv stride 第4处）
    - oracle 日志: docs/evidence/hymt3-oracle-{single,full,rawfull,rawfull-bytes}-2026-12-10.log
    - 本日志: docs/evidence/hymt3-m2-2026-12-10.log
+[6] 性能实测口径（申报书引用来源）
+    hy-mt3 服务路径（本会话 4 次 POST，temperature=0, 6 token）:
+      ttft_ms = 485609 / 494578 / 488641 / 345625（首个含 idle-unload 后的18.6GB冷加载）
+      tpot_ms = 80934 / 82429 / 81440 / 85291 -> 81-85 s/token, 0.012 tok/s
+    hy-mt3 CLI 单 token 全前向（moe-status-2026-12-10.log）:
+      40.1 s 前向 + 5.6 s LM head = 46 s/token; 热态整请求(5+2token)=381 s, 冷启动首轮 602 s
+    0.8B/2B bench（quality-fixes-2026-12-08.log）:
+      0.2046 / 0.0879 tok/s, bandwidth 0.616 / 0.662 GB/s

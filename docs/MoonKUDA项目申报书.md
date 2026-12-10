@@ -53,7 +53,7 @@ MoonBit 生态缺少一个把调度、算子和权重路径都放在语言侧的
 - 没有量化 GEMM、tensor-core 或 FlashAttention，attention 仍按逐 head GEMV 编排。
 - KV 块表与写时复制属于管理层，device 侧 PagedAttention、抢占换出与 CUDA Graph 未实现。
 - 全量权重快照已接通全栈前向（0.8B 2,870 MB、2B 7,179 MB）。自洽性契约 C5（回复可读性）已通过：修复根因 A（SSM conv tap 反向）与根因 B（post_attention_norm 漏 attention 残差）后，0.8B 贪心续写可读，服务路径（HTTP `/v1/completions`，`engine_scope=full-stack`）4 条代表性提示 France→` Paris, and the`、Japan→` Tokyo, and the`、Germany→` Berlin.`、`2 + 2 =`→` 4`，同提示两次运行 token 逐位一致。证据：`docs/evidence/c5-root-cause-2026-12-09.log`、`docs/evidence/mvp-service-2026-12-10.log`。
-- 性能为 host 侧 FP32 编排的实测口径：0.8B 0.205 tok/s、2B 0.088 tok/s、hy-mt3 30B 0.012 tok/s（5-token 预填充约 490 s、单 token 约 81–85 s），有效带宽约 0.6 GB/s，GPU 显存带宽利用率约 1%。权重驻主机内存、GPU 仅执行小算子；带宽利用与 GPU 化优化列入后续阶段，当前口径为实测环境事实。
+- 性能为 host 侧 FP32 编排的实测口径：0.8B 0.205 tok/s、2B 0.088 tok/s（bench 8-token 口径，有效带宽约 0.6 GB/s，GPU 显存带宽利用率约 1%）、hy-mt3 30B 服务路径 decode 0.012 tok/s（81–85 s/token，CLI 单 token 全前向约 46 s，热态整请求 381 s，冷启动首请求另含 18.6 GB 权重加载）。权重驻主机内存、GPU 仅执行小算子；带宽利用与 GPU 化优化列入后续阶段，当前口径为实测环境事实。
 
 ### 使用方式
 
@@ -120,7 +120,7 @@ pwsh tools/bench_models.ps1
 | --- | --- | --- |
 | 0.8B | 0.205 tok/s | host 侧 FP32 编排，权重驻主机内存，GPU 执行小算子，有效带宽约 0.6 GB/s |
 | 2B | 0.088 tok/s | 同上 |
-| hy-mt3 30B | 0.012 tok/s | 5-token 预填充约 490 s，单 token 约 81–85 s；量化核按需反量化，瓶颈在主机侧带宽与 FP32 编排，GPU 化优化属后续阶段 |
+| hy-mt3 30B | 0.012 tok/s | 服务路径 decode 实测 81–85 s/token（4 次 POST 的 tpot）；CLI 单 token 全前向约 46 s（前向 40.1 s + LM head 5.6 s）。首 token 时间 345–497 s（ttft），其中 idle 5 分钟后的首个请求含 18.6 GB 权重懒加载——热态整请求（5-token 预填充 + 2 token）实测 381 s。量化核按需反量化，瓶颈在主机侧带宽与 FP32 编排，GPU 化优化属后续阶段 |
 
 ## 技术路线说明
 

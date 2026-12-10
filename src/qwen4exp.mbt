@@ -128,7 +128,246 @@ pub fn q4_hc_mix(snap : LazySnapshot, stem : String, x : Array[Float])
                  hc, dim, low_rank, snap.eps)
 }
 
+
+
+// ---- PLE (per-layer input embedding): P2-04b ----
+
+///| Per-stream grouped RMSNorm: reduce over one stream of dim, scale by the
+///| [dim, hc] gamma (converter folded 1+w), output [hc*dim].
+fn q4_grouped_norm(x : Array[Float], w : Array[Float],
+                   hc : Int, dim : Int, eps : Float) -> Array[Float]? {
+  let hc_dim = hc * dim
+  if x.length() != hc_dim || w.length() != hc_dim { return None }
+  let out = Array::make(hc_dim, (0.0 : Float))
+  for c in 0..<hc {
+    let base = c * dim
+    let mut ss = (0.0 : Float)
+    for d in 0..<dim { let v = x[base + d]; ss = ss + v * v }
+    let inv = Float::from_int(1) / @math.powf(ss / Float::from_int(dim) + eps, (0.5 : Float))
+    for d in 0..<dim { out[base + d] = x[base + d] * inv * w[base + d] }
+  }
+  Some(out)
+}
+
+///| PLE n-gram row ids for one token (fork llm_graph_input_qwen4exp_ple::set_input):
+///| ctx[0]=tok, predecessors oldest-first (-1 = missing), an EOS anywhere earlier
+///| in the window resets everything at or before it; row h = mixed % vocab[h] +
+///| offsets[h] where mixed = ctx[0]*mult[0] xor ctx[j]*mult[j] (u64 wrap in the
+///| reference; ctx*mult stays below 2^63 for this vocab so Int64 matches).
+fn q4_ple_rows(tok : Int, prev : Array[Int], eos : Int,
+               ngram : Int, per_gram : Int,
+               offsets : Array[Int], vocab_sizes : Array[Int],
+               mult : Array[Int64]) -> Array[Int]? {
+  let n_prev = ngram - 1
+  if n_prev < 1 || prev.length() != n_prev { return None }
+  let n_heads = n_prev * per_gram
+  if offsets.length() != n_heads || vocab_sizes.length() != n_heads ||
+     mult.length() < ngram { return None }
+  let ctx : Array[Int] = [tok]
+  let mut cut = false
+  for s in 1..<ngram {
+    let t = if cut { -1 } else { prev[n_prev - s] }
+    cut = cut || t < 0 || t == eos
+    ctx.push(if cut { eos } else { t })
+  }
+  let out = Array::make(n_heads, 0)
+  for n in 2..=ngram {
+    let mut mixed : Int64 = ctx[0].to_int64() * mult[0]
+    for j in 1..<n { mixed = mixed ^ (ctx[j].to_int64() * mult[j]) }
+    let base = (n - 2) * per_gram
+    for g in 0..<per_gram {
+      let h = base + g
+      out[h] = (mixed % vocab_sizes[h].to_int64()).to_int() + offsets[h]
+    }
+  }
+  Some(out)
+}
+
+///| One PLE step for a single token / single sequence (fork build_ple):
+///| key/value from the gathered emb, grouped norms over each stream, signed
+///| square-root sigmoid gate, broadcast value gated per stream, depthwise
+///| causal conv over the n-gram window, then hidden + gated + conv_out.
+///| Returns (wide_out [hc*dim], new conv state [hist*hc_dim], hist = (kern-1)*dil).
+fn q4_ple_step_core(emb : Array[Float], hidden : Array[Float],
+                    key_w : Array[Float], value_w : Array[Float],
+                    norm_key : Array[Float], norm_query : Array[Float],
+                    norm_conv : Array[Float], conv_w : Array[Float],
+                    state : Array[Float],
+                    hc : Int, dim : Int, eps : Float,
+                    kern : Int, dil : Int) -> (Array[Float], Array[Float])? {
+  let hc_dim = hc * dim
+  if kern < 1 || dil < 1 || key_w.length() % hc_dim != 0 { return None }
+  let ple_in = key_w.length() / hc_dim
+  if emb.length() != ple_in || value_w.length() != dim * dim { return None }
+  if hidden.length() != hc_dim { return None }
+  let hist = (kern - 1) * dil
+  if state.length() != hist * hc_dim { return None }
+  if conv_w.length() != kern * hc_dim { return None }
+  // key = key_w @ emb -> [hc_dim]; value = value_w @ emb -> [dim]
+  let key = Array::make(hc_dim, (0.0 : Float))
+  for o in 0..<hc_dim {
+    let mut acc = (0.0 : Float)
+    let ob = o * ple_in
+    for i in 0..<ple_in { acc = acc + emb[i] * key_w[ob + i] }
+    key[o] = acc
+  }
+  let value = Array::make(dim, (0.0 : Float))
+  for o in 0..<dim {
+    let mut acc = (0.0 : Float)
+    let ob = o * dim
+    for i in 0..<dim { acc = acc + emb[i] * value_w[ob + i] }
+    value[o] = acc
+  }
+  let kn = q4_grouped_norm(key, norm_key, hc, dim, eps)
+  guard kn is Some(key_n) else { return None }
+  let qn = q4_grouped_norm(hidden, norm_query, hc, dim, eps)
+  guard qn is Some(query) else { return None }
+  // per-stream dot / sqrt(dim), signed sqrt, sigmoid
+  let inv_sd = Float::from_int(1) / @math.powf(Float::from_int(dim), (0.5 : Float))
+  let gated = Array::make(hc_dim, (0.0 : Float))
+  for c in 0..<hc {
+    let base = c * dim
+    let mut s = (0.0 : Float)
+    for d in 0..<dim { s = s + key_n[base + d] * query[base + d] }
+    s = s * inv_sd
+    let zero = (0.0 : Float)
+    let sg = if s > zero { Float::from_int(1) }
+             else if s < zero { zero - Float::from_int(1) }
+             else { zero }
+    let a = if s < zero { zero - s } else { s }
+    let a_clamped = if a > (0.000001 : Float) { a } else { (0.000001 : Float) }
+    let mag = @math.powf(a_clamped, (0.5 : Float))
+    let g = hv_sigmoid(sg * mag)
+    for d in 0..<dim { gated[base + d] = value[d] * g }
+  }
+  // depthwise causal conv over [state rows; gated-normed new row]
+  let gn = q4_grouped_norm(gated, norm_conv, hc, dim, eps)
+  guard gn is Some(new_row) else { return None }
+  let conv_out = Array::make(hc_dim, (0.0 : Float))
+  for c in 0..<hc_dim {
+    let mut acc = (0.0 : Float)
+    for k in 0..<kern {
+      let tap = hist - (kern - 1 - k) * dil
+      let v = if tap < hist { state[tap * hc_dim + c] } else { new_row[c] }
+      acc = acc + v * conv_w[k + c * kern]
+    }
+    conv_out[c] = hv_silu(acc)
+  }
+  // roll state: drop the oldest row, append the new row
+  let ns = Array::make(hist * hc_dim, (0.0 : Float))
+  if hist > 0 {
+    for r in 1..<hist {
+      for c in 0..<hc_dim { ns[(r - 1) * hc_dim + c] = state[r * hc_dim + c] }
+    }
+    for c in 0..<hc_dim { ns[(hist - 1) * hc_dim + c] = new_row[c] }
+  }
+  let out = Array::make(hc_dim, (0.0 : Float))
+  for i in 0..<hc_dim { out[i] = hidden[i] + gated[i] + conv_out[i] }
+  Some((out, ns))
+}
+
 // ---- P2-04b unit tests ----
+
+
+test "ple rows golden (real GGUF constants) tok=628 prev=[6801,279]" {
+  let offs : Array[Int] = [0, 10000019, 20000098, 30000201, 40000322, 50000461,
+                            60000602, 70000771, 80000960, 90001183, 100001412,
+                            110001659, 120001912, 130002173, 140002444, 150002747]
+  let vsz : Array[Int] = [10000019, 10000079, 10000103, 10000121, 10000139,
+                           10000141, 10000169, 10000189, 10000223, 10000229,
+                           10000247, 10000253, 10000261, 10000271, 10000303, 10000339]
+  let mult : Array[Int64] = [23703573157769L, 20109073645365L, 8052911324071L]
+  let prev : Array[Int] = [6801, 279]
+  let r = q4_ple_rows(628, prev, 248044, 3, 8, offs, vsz, mult)
+  guard r is Some(v) else { assert_eq(true, false); return }
+  let want : Array[Int] = [9471528, 14551853, 26805654, 33579085, 40423742,
+                            52299923, 68656714, 77588485, 86515151, 98626706,
+                            105239900, 117537617, 124006712, 134709486, 141826244, 158914988]
+  assert_eq(v.length(), 16)
+  for i in 0..<16 { assert_eq(v[i], want[i]) }
+}
+
+test "ple rows golden missing predecessor (-1 reads as EOS)" {
+  let offs : Array[Int] = [0, 10000019, 20000098, 30000201, 40000322, 50000461,
+                            60000602, 70000771, 80000960, 90001183, 100001412,
+                            110001659, 120001912, 130002173, 140002444, 150002747]
+  let vsz : Array[Int] = [10000019, 10000079, 10000103, 10000121, 10000139,
+                           10000141, 10000169, 10000189, 10000223, 10000229,
+                           10000247, 10000253, 10000261, 10000271, 10000303, 10000339]
+  let mult : Array[Int64] = [23703573157769L, 20109073645365L, 8052911324071L]
+  let prev : Array[Int] = [316, -1]
+  let r = q4_ple_rows(13847, prev, 248044, 3, 8, offs, vsz, mult)
+  guard r is Some(v) else { assert_eq(true, false); return }
+  let want : Array[Int] = [5933861, 13709978, 20279170, 31002787, 42409093,
+                            58903993, 69603011, 78414664, 80684472, 99843894,
+                            105353078, 113200289, 120930704, 134773777, 140280324, 159070686]
+  for i in 0..<16 { assert_eq(v[i], want[i]) }
+}
+
+test "ple rows golden EOS in window resets the prefix" {
+  let offs : Array[Int] = [0, 10000019, 20000098, 30000201, 40000322, 50000461,
+                            60000602, 70000771, 80000960, 90001183, 100001412,
+                            110001659, 120001912, 130002173, 140002444, 150002747]
+  let vsz : Array[Int] = [10000019, 10000079, 10000103, 10000121, 10000139,
+                           10000141, 10000169, 10000189, 10000223, 10000229,
+                           10000247, 10000253, 10000261, 10000271, 10000303, 10000339]
+  let mult : Array[Int64] = [23703573157769L, 20109073645365L, 8052911324071L]
+  let prev : Array[Int] = [248044, 10]
+  let r = q4_ple_rows(5, prev, 248044, 3, 8, offs, vsz, mult)
+  guard r is Some(v) else { assert_eq(true, false); return }
+  let want : Array[Int] = [7943647, 18807040, 25157333, 37421984, 49688237,
+                            51051252, 60135365, 73769355, 89121535, 92592292,
+                            101633282, 110856677, 125391673, 137155547, 143643748, 151088173]
+  for i in 0..<16 { assert_eq(v[i], want[i]) }
+}
+
+test "ple step: zero value/gate path adds only the conv tap, state rolls" {
+  // hc=2 dim=2 -> hc_dim=4; ple_in=2; kern=2 dil=2 -> hist=2
+  let eps = (0.00001 : Float)
+  let emb : Array[Float] = [(1.0 : Float), (2.0 : Float)]
+  let hidden : Array[Float] = [(1.0 : Float), (1.0 : Float), (1.0 : Float), (1.0 : Float)]
+  let key_w : Array[Float] = Array::make(8, (0.0 : Float))       // all zero -> key=0 -> gate irrelevant
+  let value_w : Array[Float] = Array::make(4, (0.0 : Float))     // value=0 -> gated=0
+  let norm_key : Array[Float] = Array::make(4, (1.0 : Float))
+  let norm_query : Array[Float] = Array::make(4, (1.0 : Float))
+  let norm_conv : Array[Float] = Array::make(4, (1.0 : Float))
+  let conv_w : Array[Float] = Array::make(8, (1.0 : Float))      // all taps weight 1
+  let state : Array[Float] = [(1.0 : Float), (1.0 : Float), (1.0 : Float), (1.0 : Float),
+                              (2.0 : Float), (2.0 : Float), (2.0 : Float), (2.0 : Float)]
+  let r = q4_ple_step_core(emb, hidden, key_w, value_w, norm_key, norm_query,
+                           norm_conv, conv_w, state, 2, 2, eps, 2, 2)
+  guard r is Some((out, ns)) else { assert_eq(true, false); return }
+  // gated = 0 (value 0); conv taps: k=0 reads state row0 (=1), k=1 reads the new row (=0)
+  // conv_out = silu(1 + 0) per channel; out = hidden + silu(1)
+  let e = hv_silu((1.0 : Float))
+  for i in 0..<4 {
+    assert_eq((out[i] - (hidden[i] + e)).abs() < (0.000001 : Float), true)
+  }
+  // state roll: hist=2 -> [old row1, new row]
+  for i in 0..<4 {
+    assert_eq((ns[i] - (2.0 : Float)).abs() < (0.000001 : Float), true)
+    assert_eq((ns[4 + i] - (0.0 : Float)).abs() < (0.000001 : Float), true)
+  }
+}
+
+test "ple step: zero conv weights make out == hidden exactly (gated=0 path)" {
+  let eps = (0.00001 : Float)
+  let emb : Array[Float] = [(1.0 : Float), (2.0 : Float)]
+  let hidden : Array[Float] = [(1.0 : Float), (2.0 : Float), (3.0 : Float), (4.0 : Float)]
+  let key_w : Array[Float] = Array::make(8, (0.0 : Float))
+  let value_w : Array[Float] = Array::make(4, (0.0 : Float))
+  let norm_key : Array[Float] = Array::make(4, (1.0 : Float))
+  let norm_query : Array[Float] = Array::make(4, (1.0 : Float))
+  let norm_conv : Array[Float] = Array::make(4, (1.0 : Float))
+  let conv_w : Array[Float] = Array::make(8, (0.0 : Float))
+  let state : Array[Float] = Array::make(8, (0.0 : Float))
+  let r = q4_ple_step_core(emb, hidden, key_w, value_w, norm_key, norm_query,
+                           norm_conv, conv_w, state, 2, 2, eps, 2, 2)
+  guard r is Some((out, _ns)) else { assert_eq(true, false); return }
+  for i in 0..<4 {
+    assert_eq((out[i] - hidden[i]).abs() < (0.000001 : Float), true)
+  }
+}
 
 test "hc_combine zero inject is a plain residual add (fork comment)" {
   let residual : Array[Float] = [(1.0 : Float), (2.0 : Float), (3.0 : Float), (4.0 : Float)]

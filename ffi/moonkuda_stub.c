@@ -64,6 +64,10 @@ typedef int (*fn_cuMemAlloc_v2)(void **, size_t);
 typedef int (*fn_cuMemFree_v2)(void *);
 typedef int (*fn_cuMemcpyHtoD_v2)(void *, const void *, size_t);
 typedef int (*fn_cuMemcpyDtoH_v2)(void *, const void *, size_t);
+typedef int (*fn_cuMemcpyHtoDAsync_v2)(void *, const void *, size_t, void *);
+typedef int (*fn_cuMemcpyDtoHAsync_v2)(void *, const void *, size_t, void *);
+typedef int (*fn_cuMemHostAlloc)(void **, size_t, unsigned int);
+typedef int (*fn_cuMemFreeHost)(void *);
 typedef int (*fn_cuMemsetD8_v2)(void *, size_t, unsigned char);
 typedef int (*fn_cuLaunchKernel)(void *, unsigned int, unsigned int,
                                   unsigned int, unsigned int, unsigned int,
@@ -95,6 +99,10 @@ static fn_cuModuleGetFunction p_cuModuleGetFunction;
 static fn_cuMemAlloc_v2 p_cuMemAlloc_v2;
 static fn_cuMemFree_v2 p_cuMemFree_v2;
 static fn_cuMemcpyHtoD_v2 p_cuMemcpyHtoD_v2;
+static fn_cuMemcpyHtoDAsync_v2 p_cuMemcpyHtoDAsync_v2;
+static fn_cuMemcpyDtoHAsync_v2 p_cuMemcpyDtoHAsync_v2;
+static fn_cuMemHostAlloc p_cuMemHostAlloc;
+static fn_cuMemFreeHost p_cuMemFreeHost;
 static fn_cuMemcpyDtoH_v2 p_cuMemcpyDtoH_v2;
 static fn_cuMemsetD8_v2 p_cuMemsetD8_v2;
 static fn_cuLaunchKernel p_cuLaunchKernel;
@@ -138,6 +146,10 @@ int moonku_init_driver(void) {
     LOAD(cuMemFree_v2);
     LOAD(cuMemcpyHtoD_v2);
     LOAD(cuMemcpyDtoH_v2);
+    LOAD(cuMemcpyHtoDAsync_v2);
+    LOAD(cuMemcpyDtoHAsync_v2);
+    LOAD(cuMemHostAlloc);
+    LOAD(cuMemFreeHost);
     LOAD(cuMemsetD8_v2);
     LOAD(cuLaunchKernel);
     LOAD(cuStreamCreate);
@@ -263,6 +275,62 @@ int moonku_cu_memcpy_h2d(uint64_t dst, const void *src, size_t bytes) {
 
 int moonku_cu_memcpy_d2h(void *dst, uint64_t src, size_t bytes) {
     return p_cuMemcpyDtoH_v2(dst, (void *)(uintptr_t)src, bytes);
+}
+
+/* Byte-level D2H: the staging payload is raw quantized weight bytes, so the
+ * read-back must not reinterpret them as F32. */
+int moonku_cu_memcpy_d2h_bytes(uint8_t *dst, uint64_t src, size_t bytes) {
+    return p_cuMemcpyDtoH_v2(dst, (void *)(uintptr_t)src, bytes);
+}
+
+/* Stream-ordered copies: enqueued on stream, complete asynchronously.
+ * Pair with event_record + event_synchronize on the same stream. */
+int moonku_cu_memcpy_h2d_async(uint64_t dst, const void *src, size_t bytes,
+                                uint64_t stream) {
+    if (!p_cuMemcpyHtoDAsync_v2) return -996;
+    return p_cuMemcpyHtoDAsync_v2((void *)(uintptr_t)dst, src, bytes,
+                                  (void *)(uintptr_t)stream);
+}
+
+int moonku_cu_memcpy_d2h_async(void *dst, uint64_t src, size_t bytes,
+                                uint64_t stream) {
+    if (!p_cuMemcpyDtoHAsync_v2) return -996;
+    return p_cuMemcpyDtoHAsync_v2(dst, (void *)(uintptr_t)src, bytes,
+                                  (void *)(uintptr_t)stream);
+}
+
+/* Page-locked host memory. Flags: CU_MEMHOSTALLOC_PORTABLE = 0x01,
+ * CU_MEMHOSTALLOC_DEVICEMAP = 0x02. Pinned memory lets the H2D copy DMA
+ * at full PCIe rate instead of going through a pageable staging copy. */
+int moonku_cu_host_alloc(uint64_t *out, size_t bytes, unsigned int flags) {
+    if (!p_cuMemHostAlloc) return -996;
+    void *hp = NULL;
+    int rc = p_cuMemHostAlloc(&hp, bytes, flags);
+    if (rc != 0) return rc;
+    *out = (uint64_t)(uintptr_t)hp;
+    return rc;
+}
+
+int moonku_cu_host_free(uint64_t ptr) {
+    if (!p_cuMemFreeHost) return -996;
+    return p_cuMemFreeHost((void *)(uintptr_t)ptr);
+}
+
+/* Byte-oriented pinned staging: the weight payload is raw quantized GGUF
+ * bytes, not F32, so the staging buffer is addressed as bytes. */
+int moonku_cu_host_write(uint64_t host_ptr, const uint8_t *src, size_t bytes) {
+    if (!host_ptr || !src) return -1;
+    memcpy((void *)(uintptr_t)host_ptr, src, bytes);
+    return 0;
+}
+
+/* Async H2D of a byte range out of the pinned staging buffer. */
+int moonku_cu_host_h2d_async(uint64_t host_ptr, uint64_t dst, size_t bytes,
+                             uint64_t stream) {
+    if (!p_cuMemcpyHtoDAsync_v2) return -996;
+    return p_cuMemcpyHtoDAsync_v2((void *)(uintptr_t)dst,
+                                  (const void *)(uintptr_t)host_ptr, bytes,
+                                  (void *)(uintptr_t)stream);
 }
 
 int moonku_cu_memset(uint64_t ptr, size_t offset, unsigned char value,

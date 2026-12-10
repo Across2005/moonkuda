@@ -44,6 +44,25 @@ pub extern "C" fn moonku_cu_memcpy_h2d(dst : UInt64, src : FixedArray[Float], by
 #borrow(dst)
 pub extern "C" fn moonku_cu_memcpy_d2h(dst : FixedArray[Float], src : UInt64, bytes : Int64) -> Int = "moonku_cu_memcpy_d2h"
 
+#borrow(src)
+pub extern "C" fn moonku_cu_memcpy_h2d_async(dst : UInt64, src : FixedArray[Float], bytes : Int64, stream : UInt64) -> Int = "moonku_cu_memcpy_h2d_async"
+
+#borrow(dst)
+pub extern "C" fn moonku_cu_memcpy_d2h_async(dst : FixedArray[Float], src : UInt64, bytes : Int64, stream : UInt64) -> Int = "moonku_cu_memcpy_d2h_async"
+
+#borrow(dst)
+pub extern "C" fn moonku_cu_memcpy_d2h_bytes(dst : FixedArray[Byte], src : UInt64, bytes : Int64) -> Int = "moonku_cu_memcpy_d2h_bytes"
+
+#borrow(out)
+pub extern "C" fn moonku_cu_host_alloc(out : FixedArray[UInt64], bytes : Int64, flags : UInt) -> Int = "moonku_cu_host_alloc"
+
+pub extern "C" fn moonku_cu_host_free(ptr : UInt64) -> Int = "moonku_cu_host_free"
+
+#borrow(src)
+pub extern "C" fn moonku_cu_host_write(host_ptr : UInt64, src : FixedArray[Byte], bytes : Int64) -> Int = "moonku_cu_host_write"
+
+pub extern "C" fn moonku_cu_host_h2d_async(host_ptr : UInt64, dst : UInt64, bytes : Int64, stream : UInt64) -> Int = "moonku_cu_host_h2d_async"
+
 pub extern "C" fn moonku_cu_memset(ptr : UInt64, offset : Int64, value : Byte, bytes : Int64) -> Int = "moonku_cu_memset"
 
 #borrow(params)

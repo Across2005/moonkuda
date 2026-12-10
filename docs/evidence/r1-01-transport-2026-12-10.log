@@ -1,0 +1,38 @@
+=== r1-01-transport-2026-12-10.log — C ABI 异步传输层（R1-01） ===
+仓库 HEAD(改前): 9db1c6b
+
+[1] C ABI 扩展（ffi/moonkuda_stub.c）
+    新增驱动符号: cuMemcpyHtoDAsync_v2 / cuMemcpyDtoHAsync_v2 / cuMemHostAlloc / cuMemFreeHost
+    新增入口:
+      moonku_cu_memcpy_h2d_async(dst, src, bytes, stream)
+      moonku_cu_memcpy_d2h_async(dst, src, bytes, stream)
+      moonku_cu_host_alloc(out, bytes, flags)      flags: 0x01 PORTABLE, 0x02 DEVICEMAP
+      moonku_cu_host_free(ptr)
+      moonku_cu_host_write(host_ptr, src_bytes, bytes)   字节级写入 pinned staging
+      moonku_cu_host_h2d_async(host_ptr, dst, bytes, stream)  从 pinned 直传
+      moonku_cu_memcpy_d2h_bytes(dst, src, bytes)   字节级读回（量化权重不是 F32）
+    沿用现有 LOAD(name) 宏模式（typedef + static + LOAD + wrapper）。
+
+[2] 踩坑记录：驱动导出名是 cuMemFreeHost，不是 cuMemHostFree
+    首次实现写成 cuMemHostFree => GetProcAddress 返回 NULL => 入口返回 -996
+    （二进制核对: nvcuda.dll 内 cuMemFreeHost 存在, cuMemHostFree 不存在）
+    修正后 pinned_free 正常返回 0。
+
+[3] 新包 src/engine/（L13 重写的第一步）
+    src/engine/moon.pkg: pkgtype(kind="library") + import ffi @ffi
+    src/engine/transport.mbt: 传输层（设备内存 / pinned staging / 流序拷贝 / 事件）
+    transport_init 返回 Result：驱动或设备缺失时 Err(NoDriver/NoDevice/NoContext)，
+    **不回退 CPU**（L0-01）。
+
+[4] 验证
+    moon check --target native --deny-warn -> exit=0
+    moon test  --target native             -> Total tests: 81, passed: 81, failed: 0
+    moon build --target native             -> exit=0
+    新增测试「pinned staging + async H2D round-trips byte-exactly」在真实 RTX 5060 上通过：
+      dev_alloc(256B) -> pinned_alloc(256B) -> pinned_write(256B 量化字节) -> 
+      pinned_h2d_async(stream) -> event_record/event_sync -> d2h_bytes -> 逐字节相等 ->
+      dev_free / pinned_free。无驱动时优雅跳过。
+
+[5] 为何需要这些入口
+    流过式权重面（R3）的前提：权重以量化字节形态在 pinned staging 中排队，
+    异步 H2D 与计算重叠；事件用于槽位就绪信号；字节级读写支持非 F32 载荷。

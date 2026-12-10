@@ -1,0 +1,6 @@
+// MoonKUDA unified inference engine (L13 rewrite): architecture-driven layer loop,
+// unified op layer (GPU production / CPU oracle), streaming weight plane.
+import {
+  "across2005/moonkuda/ffi" @ffi,
+}
+pkgtype(kind: "library")

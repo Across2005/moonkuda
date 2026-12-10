@@ -1,0 +1,62 @@
+# L11 P2-02/P2-09 证据：qwen4exp SSM 复用差异表 + MTP 归属裁决（2026-12-10）
+
+## 1. SSM 路径复用评估（P2-02）
+
+对照三方：引擎 src/ssm.mbt ssm_step、qwen4exp GGUF 实际张量（blk.0 全键探针）、
+fork src/models/qwen4exp.cpp + delta-net-base（只读参考）。
+
+| # | 项 | 引擎（qwen35 路径） | qwen4exp 实际 | 判定 |
+| --- | --- | --- | --- | --- |
+| 1 | SSM 核心张量 | ssm_a / ssm_beta_alpha(融合) / ssm_conv1d / ssm_dt.bias / ssm_out | 同名全齐（blk.0 探针） | ✅ 复用 |
+| 2 | beta/alpha 融合或拆分 | 双支持（融合 attn_qkv_gate/ssm_beta_alpha + 拆分） | 融合式 | ✅ 复用 |
+| 3 | ssm_norm 语义 | ssm_step 后段：读出缩放向量（gated 前逐元素乘） | fork: create {head_v_dim}（读出缩放） | ✅ 语义相同 |
+| 4 | conv 窗口序 | C5 修复后 [oldest..newest]（对照 ggml） | conv_kernel=4 同族 | ✅ 复用 |
+| 5 | **输入归一化** | ssm_step 内查 `attn_norm.weight`，缺失即整层 no-op（return hidden） | **blk.0 无 attn_norm**；输入条件来自 HC hc_mix（hc_attn_norm 分组 RMSNorm + 低秩门控） | ❌ **阻塞差异** |
+| 6 | **残差拓扑** | 单流 residual（hidden+proj） | **DSV4 式超连接**：hc=4 流（hc_dim=8192=4×2048, low_rank=256），2*sigmoid(inject) 加权合成；**无 output_norm**（终端 output_hc 混合器承担） | ❌ **阻塞差异** |
+| 7 | PLE 注入 | 无 | ple.layers=[1]，blk.1.ple_conv1d +全局 per_layer_token_embd（IQ4_NL 10GB 级，须按行切片=P2-10） | ❌ 新增通路 |
+
+**结论**：SSM 数值核心（delta/conv/gate/读出）可复用，但不能以现 ssm_step 直接调用——
+输入归一化职责移交 HC hc_mix。改造缝（P2-07 实现时落地，本次先备好 seam）：
+ssm_step 拆为 `ssm_step(snap,layer,hidden,st)`（原样保留：查 attn_norm，缺失返回 hidden，行为不变）
++ `ssm_step_core(snap,layer,hidden,st,norm_w: Array[Float]?)`（norm_w=None 时直接以 hidden 为已归一化输入，
+早退语义返回原输入）。qwen4exp 前向调 core(None)，0.8B/2B 走原 wrapper——单变量、68/68 与 Paris 作回归。
+
+## 2. P2-09 裁决：blk.40 = MTP 块，不参与 trunk 前向
+
+证据链：
+
+- GGUF 元数据：`qwen4exp.nextn_predict_layers = 1`，`block_count = 41`；
+- fork llama-model.cpp：2929 行注释 “The Nextn block is never attended by the trunk graph”；
+  MTP 图以 `il = hparams.n_layer()` 取层并断言 nextn 张量齐全（enorm/hnorm/eh_proj/hc_head_*）；
+- 张量探针：blk.40 独有 nextn.* 六件套（eh_proj/enorm/hnorm/hc_head_down/hc_head_norm/hc_head_up），
+  且其 attn 张量属 MTP 草稿块；trunk 层 = blk.0..39（30 SSM + 10 attention，与层型探针列表吻合）；
+- 主图终端：循环后 `build_hc_mix(output_hc_norm, output_hc_down, output_hc_up)` 作最终归一化
+  （“there is no output_norm: the final hyper-connection mixer carries it”），再接 output.weight。
+
+**裁决**：引擎前向循环 = **40 层 trunk（0..39）**，blk.40 的 nextn.* 仅属 MTP 草稿路径（单遍生成不用）；
+终端 = output_hc 三件套 + output.weight（无 output_norm）。注意 gidx 头 layers=41=block_count，
+前向实现必须按 nextn_predict_layers 截断，C1-META 不改（元数据本身正确）。
+
+## 3. P2-04/10 预取的元数据原值（后续实现按 fork build_ple/build_hc 解读）
+
+    hyper_connection.count=4, low_rank=256（hc_attn_down 实测 [8192,260]，与 lr=256 差 4——读 fork
+    create_tensor 精确定义后解读，记录为待查项）
+    ple.layers=[1]; ple.conv_kernel=4; ple.ngram_size=3; ple.heads_per_ngram=8
+    ple.head_offsets=[0,10000019,...,150002747]（16 项，指向 per_layer_token_embd 行区）
+    ple.layer_multipliers=[23703573157769,20109073645365,8052911324071]（原始整型，语义待 P2-04 对照）
+    ple.eos_token_id=248044, ple.image_token_id=248056
+
+## 4. 架构全景（P2 实现的图纸）
+
+    输入: token_embd → res_hc = hc(=4) 份拷贝
+    每层 il∈[0,40):
+      if is_ple(il): res_hc = build_ple(recr, ple_emb, res_hc, il)      # 仅 il=1
+      cur = hc_mix(res_hc, hc_attn_norm/down/up/inject)                 # 分组 RMSNorm+低秩门控+流均值
+      if is_recr(il): cur = build_layer_attn_linear(recr, cur)          # 30 个 SSM 层（delta-net）
+      else:           cur = build_layer_attn(..., sections, il)         # 10 个 attention 层（rope+indexer）
+      res_hc = hc_combine(res_hc, cur, inject)                          # 2*sigmoid 加权
+      cur = hc_mix(res_hc, hc_ffn_norm/down/up/inject)
+      cur = build_layer_ffn(cur)                                        # MoE 256 top-8 + shared
+      res_hc = hc_combine(res_hc, cur, inject)
+    终端: hc_mix(output_hc_*) → output.weight → logits
+    MTP(blk.40/nextn.*): 单遍生成不用

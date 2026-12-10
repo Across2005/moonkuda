@@ -189,11 +189,12 @@ fn l2norm(x : Array[Float], out : Array[Float], eps : Float) -> Unit {
 }
 
 ///| One SSM layer forward for a single token. `mut state` advances the conv ring.
-pub fn ssm_step(
+fn ssm_step_core(
   snap : LazySnapshot,
   layer : Int,
   hidden : Array[Float],
   st : SsmState,
+  norm_w : FixedArray[Float]?,  // None = input already normalized (qwen4exp feeds hc_mix output)
 ) -> Array[Float] {
   let dim = snap.dim
   let ss_dim = snap.ssm_state
@@ -203,12 +204,11 @@ pub fn ssm_step(
   let conv_dim = 2 * hk * ss_dim + hv * ss_dim
   let pre = "blk." + layer.to_string() + "."
 
-  let norm_w = match lazy_tensor(snap, pre + "attn_norm.weight") {
-    Some(w) => w
-    None => return hidden
-  }
   let x = ssm_zeros(dim)
-  rmsnorm(hidden, norm_w, x, snap.eps)
+  match norm_w {
+    Some(w) => rmsnorm(hidden, w, x, snap.eps)
+    None => for i in 0..<dim { x[i] = hidden[i] }
+  }
 
   // qkv projection and z gate: qwen35 GGUF stores them either fused
   // (attn_qkv_gate.weight = [dim, conv_dim + n_z], as in Qwen3.8) or split
@@ -379,4 +379,20 @@ pub fn ssm_step(
   let out_h = ssm_zeros(dim)
   for i in 0..<dim { out_h[i] = res[i] + fo[i] }
   out_h
+}
+
+///| qwen35-style entry: apply the layer input norm, then run the core.
+///| A missing attn_norm keeps the historical no-op behavior (returns hidden),
+///| so existing callers behave byte-identically to before the split.
+pub fn ssm_step(
+  snap : LazySnapshot,
+  layer : Int,
+  hidden : Array[Float],
+  st : SsmState,
+) -> Array[Float] {
+  let pre = "blk." + layer.to_string() + "."
+  match lazy_tensor(snap, pre + "attn_norm.weight") {
+    Some(w) => ssm_step_core(snap, layer, hidden, st, Some(w))
+    None => hidden
+  }
 }

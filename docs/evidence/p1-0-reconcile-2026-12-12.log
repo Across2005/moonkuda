@@ -1,0 +1,75 @@
+=== p1-0-reconcile-2026-12-12.log — P1-0 三件对账（设备带宽 W / 层清单 / head_dim） ===
+仓库 HEAD(改前): 8a2ac6e（蓝图口径同步）
+
+[1] P1-0 (2)(3) 层清单与 head_dim 对账 —— PASS
+    命令：moon test --target native（新增 src/engine/reconcile_test.mbt）
+    实测输出：
+        P1-0 RECONCILE: arch=qwen35 layers=24 (declared 25) attn_layers=24 ssm_layers=18
+                       dim=1024 heads=8/2 head_dim=256 ffn=3584 ctx=262144
+                       weight_bytes=800881920
+
+    (3) head_dim = 256，来源是 GGUF 自己的 attention.key_length / value_length。
+        **早前计划里写的「embedding_length / head_count = 128」是错的**：
+        该式只对标准 MHA 成立，而本架构的 query 投影比 head 维宽
+        （attn_q = [1024, 4096] = 16×256，而 attn_output = [2048, 1024] = 8×256，
+         这是 Qwen3-Next 的 gated attention 结构）。
+        MKW1 快照头写的 head_dim=256 才是对的，两次 e2e 日志里的 128 是错的。
+        计划表的 R-1 处置规则「以 GGUF KV 为准」成立，按该规则取值即 256。
+        已在测试里把错误的推导值 128 一并钉住，防止有人再引入它。
+
+    (2) 层清单：GGUF 声明 block_count = 25，attention.recurrent_layers 也有 25 个
+        标志位（full-attention 在 3,7,11,15,19,23,24），但张量清单只带 24 个
+        blk.* 层（0–23）——**第 25 层声明了却没有张量**。
+        三个 0.8B GGUF 变体（Q8_0 / Q8_0-ollama40 / F16）全部如此，
+        所以不是某个变体的导出事故，而是这份模型文件本身缺第 25 层。
+        已核对：前 24 层的张量派生分类与 metadata 的 recurrent_layers[0..23]
+        **逐层一致**（测试 recurrent_flags_agree 断言通过），
+        故循环界取张量清单实测值 = 24，1 层差已被解释并记录。
+        计划 P1-0 的门禁条件（「能解释 block_count 的 1 层差，否则阻断」）已满足。
+
+[2] P1-0 (1) 设备带宽 W 实测 —— PASS
+        P1-0 BANDWIDTH: bytes=134217728 iters=20 d2d=147.4381 GB/s (18.206656 ms)
+                          h2d_pinned=25.801575 GB/s (104.0384 ms)
+        P1-0 BANDWIDTH: bytes=536870912 iters=20 d2d=137.92697 GB/s (77.84858 ms)
+                          h2d_pinned=26.440662 GB/s (406.0949 ms)
+
+    结论：
+      * W（设备内拷贝速率）= 138–147 GB/s。拷贝的**总线流量是 2 倍**
+        （读+写），即 276–295 GB/s，与本卡 128-bit GDDR7 的理论峰值
+        384–448 GB/s 在 62–77% 的拷贝效率区间内自洽。
+      * PCIe（pinned H2D）= 25.8–26.4 GB/s，低于计划里引用的 31.5 GB/s。
+
+    按实测重算各口径上界（每 token 权重字节取 §2.4 的 GGUF 实测值）：
+      0.8B 全驻显存：0.801 GB ÷ 138 GB/s = 5.81 ms → 约 172 tok/s
+        （若按总线读流量 276 GB/s 计则 2.90 ms → 约 344 tok/s）
+        ⇒ P1-9 的验收门槛「≥ 50 tok/s」留有充分裕度，且门槛不因实测上界更高而放松。
+      hy-mt3 分层驻留：专家 1.150 GB ÷ 26.4 GB/s = 43.6 ms → 约 22.9 tok/s
+      hy-mt3 零常驻（对照）：2.498 GB ÷ 26.4 GB/s = 94.7 ms → 约 10.6 tok/s
+        ⇒ 分层驻留仍把上界从 10.6 抬到 22.9 tok/s（约 2.2 倍），
+          「推翻零常驻」这个决策的收益成立，只是绝对值比计划里引用的
+          31.5 GB/s 口径低约 16%。
+
+[3] 实现过程中踩到并修掉的两处（都是会静默出错的坑）
+    a) GGUF 头的大小：metadata 块里含 tokenizer 词表，本模型到 10.44 MiB
+       才结束（tokenizer.ggml.tokens 有 248320 个字符串，merges 有 247587 个）。
+       最初只读 4 MiB 头 → 解析越界 → MoonBit panic（0xc0000409）。
+       现已：头部读取按 16 MiB 分配，且每个读取都做边界检查，
+       越界时返回 None 而不是 panic（畸形文件不得让引擎崩）。
+    b) MoonBit 的 Int 是 32 位：`bytes.to_int() * iters` 在 134 MiB × 20 时
+       溢出，实测出 -100.663284 GB/s（与手算的 -1610612736/0.016/1e9 完全吻合）。
+       现在字节总量在 Float 里构造，并加了 BW_MAX_BYTES 上限。
+    c) 计时源：GetTickCount64 分辨率约 15.6 ms，比一次快拷贝的窗口还粗，
+       会把耗时读成 0。改用 CUDA event 在设备时间线上计时。
+
+[4] 本轮新增文件
+    src/engine/gguf.mbt          GGUF 读取器（metadata + 张量索引，边界安全）
+    src/engine/reconcile.mbt      对账结果结构与逐层一致性判定
+    src/engine/reconcile_test.mbt P1-0 断言（层清单 / head_dim / 带宽）
+    src/engine/bench_bw.mbt       设备与 PCIe 带宽微基准（CUDA event 计时）
+    ffi/moonkuda_stub.c           新增 moonku_cu_memcpy_d2d_async（D2D 拷贝）
+    ffi/ffi.mbt                   对应 extern 声明
+
+[5] 门禁
+    moon check --target native --deny-warn -> exit=0
+    moon test  --target native             -> Total tests: 92, passed: 92, failed: 0
+    moon build --target native             -> exit=0

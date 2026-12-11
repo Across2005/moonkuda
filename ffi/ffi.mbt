@@ -53,6 +53,11 @@ pub extern "C" fn moonku_cu_memcpy_d2h_async(dst : FixedArray[Float], src : UInt
 #borrow(dst)
 pub extern "C" fn moonku_cu_memcpy_d2h_bytes(dst : FixedArray[Byte], src : UInt64, bytes : Int64) -> Int = "moonku_cu_memcpy_d2h_bytes"
 
+///| Device-to-device copy on a stream. Used to measure the device memory bus
+///| (the W bandwidth the residency budget is sized against) and to re-lay out
+///| resident weights on device without a host round-trip.
+pub extern "C" fn moonku_cu_memcpy_d2d_async(dst : UInt64, src : UInt64, bytes : Int64, stream : UInt64) -> Int = "moonku_cu_memcpy_d2d_async"
+
 #borrow(out)
 pub extern "C" fn moonku_cu_host_alloc(out : FixedArray[UInt64], bytes : Int64, flags : UInt) -> Int = "moonku_cu_host_alloc"
 

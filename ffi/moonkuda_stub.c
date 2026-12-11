@@ -66,6 +66,7 @@ typedef int (*fn_cuMemcpyHtoD_v2)(void *, const void *, size_t);
 typedef int (*fn_cuMemcpyDtoH_v2)(void *, const void *, size_t);
 typedef int (*fn_cuMemcpyHtoDAsync_v2)(void *, const void *, size_t, void *);
 typedef int (*fn_cuMemcpyDtoHAsync_v2)(void *, const void *, size_t, void *);
+typedef int (*fn_cuMemcpyDtoDAsync_v2)(void *, const void *, size_t, void *);
 typedef int (*fn_cuMemHostAlloc)(void **, size_t, unsigned int);
 typedef int (*fn_cuMemFreeHost)(void *);
 typedef int (*fn_cuMemsetD8_v2)(void *, size_t, unsigned char);
@@ -101,6 +102,7 @@ static fn_cuMemFree_v2 p_cuMemFree_v2;
 static fn_cuMemcpyHtoD_v2 p_cuMemcpyHtoD_v2;
 static fn_cuMemcpyHtoDAsync_v2 p_cuMemcpyHtoDAsync_v2;
 static fn_cuMemcpyDtoHAsync_v2 p_cuMemcpyDtoHAsync_v2;
+static fn_cuMemcpyDtoDAsync_v2 p_cuMemcpyDtoDAsync_v2;
 static fn_cuMemHostAlloc p_cuMemHostAlloc;
 static fn_cuMemFreeHost p_cuMemFreeHost;
 static fn_cuMemcpyDtoH_v2 p_cuMemcpyDtoH_v2;
@@ -148,6 +150,7 @@ int moonku_init_driver(void) {
     LOAD(cuMemcpyDtoH_v2);
     LOAD(cuMemcpyHtoDAsync_v2);
     LOAD(cuMemcpyDtoHAsync_v2);
+    LOAD(cuMemcpyDtoDAsync_v2);
     LOAD(cuMemHostAlloc);
     LOAD(cuMemFreeHost);
     LOAD(cuMemsetD8_v2);
@@ -296,6 +299,17 @@ int moonku_cu_memcpy_d2h_async(void *dst, uint64_t src, size_t bytes,
                                 uint64_t stream) {
     if (!p_cuMemcpyDtoHAsync_v2) return -996;
     return p_cuMemcpyDtoHAsync_v2(dst, (void *)(uintptr_t)src, bytes,
+                                  (void *)(uintptr_t)stream);
+}
+
+/* Device-to-device copy. Two uses: measuring the device memory bus (the W
+ * bandwidth the residency budget is sized against), and re-laying out
+ * resident weights on device without a host round-trip. */
+int moonku_cu_memcpy_d2d_async(uint64_t dst, uint64_t src, size_t bytes,
+                                uint64_t stream) {
+    if (!p_cuMemcpyDtoDAsync_v2) return -996;
+    return p_cuMemcpyDtoDAsync_v2((void *)(uintptr_t)dst,
+                                  (void *)(uintptr_t)src, bytes,
                                   (void *)(uintptr_t)stream);
 }
 

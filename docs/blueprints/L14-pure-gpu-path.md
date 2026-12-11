@@ -194,11 +194,12 @@
 - [ ] **步骤 P0-3**：从真实 `hy-mt3-30b-a3b-q4km.gguf` 取 Q4_K 与 Q6_K 专家各一，设备融合 GEMV 对拍权威 host
       Pass：测试输出 `REALEXPERT q4k=<rel> q6k=<rel>`，两值均 < 1e-5（**必须来自真实文件，不得用合成块**）
 - [ ] **步骤 P0-4**：实现 LM head 的设备化路径（vocab 分块 + 设备融合 GEMV），host 不再逐 token 读磁盘算点积
-      Pass：`moonku_gguf_lm_head` 在新引擎路径中零命中（grep 命中数 = 0），且 token id 与既有实现一致
+      Pass：`Select-String -Path 'src/engine/*.mbt' -Pattern 'moonku_gguf_lm_head' | Measure-Object` 命中数 = 0（新引擎包零命中）；且新旧路径 ≥6 token 的 token id 逐位相同
+      （注：旧路径 `src/hy_v3.mbt:468` 与 `src/full_forward.mbt:320` 仍会调用该 FFI，R5 归档后仓库内才要求全局零命中 —— 本步只约束 `src/engine/`）
 - [ ] **步骤 P1-1**：写 `arch_spec.mbt`（hy_v3 全部结构要素数据化）与 `tensor_names.mbt`（模板+别名解析）
       Pass：ArchSpec 字段断言测试全过（48 层、dim2048、32/4 头、hd128、128/8 专家、rope 11158840、NEOX、sigmoid+bias）
 - [ ] **步骤 P1-2**：写 `layer_exec.mbt` 统一层循环（dense 与 moe 同一条循环）
-      Pass：`grep -c '层循环定义点' ` 结果 = 1，且 ≥6 token 的 token id 序列与既有 `hy_v3.mbt` 逐位相同
+      Pass：`Select-String -Path 'src/engine/*.mbt' -Pattern 'fn exec_layer' | Measure-Object` 命中数 = 1（层循环定义点唯一）；且 ≥6 token 的 token id 序列与既有 `src/hy_v3.mbt` 逐位相同
 - [ ] **步骤 P1-3**：路由 logits 与层激活全部留在设备（host 只读回 128 float 做 top-k）
       Pass：埋点显示 host 侧层激活数组数 = 0，路由 logits 的 GEMV 在设备执行
 - [ ] **步骤 P2-1**：实现 `weights_dev.mbt` 的 RAM LRU（缓存原始量化字节）+ pinned staging + slot 环
@@ -208,7 +209,7 @@
 - [ ] **步骤 P3-1**：写 `engine.mbt` 统一生成入口，服务面切到 `engine_scope=device-stream`
       Pass：无 GPU 时非零码退出并打印原因；`engine_scope` 字段如实为 `device-stream`
 - [ ] **步骤 P3-2**：GPU 档 vs 强制 CPU 档对照（各 3 轮取中位数）
-      Pass：**GPU 档中位数 ≥ 强制 CPU 档中位数 × 2**（当前为 0.94×，即 GPU 零贡献）
+      Pass：**GPU 档中位数 ≥ 强制 CPU 档中位数 × 2**（阈值来源：**本项目自定** —— 取 2× 是要求「加速显著大于轮间噪声 ±12%」的最小裕度；当前实测为 0.94×，即 GPU 零贡献）
 - [ ] **步骤 P4-1**：旧前向归档到 `docs/archive/<日期>/`（保留不删），服务只走新引擎
       Pass：`grep` 层循环定义点 = 1；归档目录含旧文件与 SHA256 清单
 - [ ] **步骤 P4-2**：申报书更新为新引擎实测数据，删除旧 host-only 口径

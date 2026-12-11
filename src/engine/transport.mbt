@@ -10,6 +10,8 @@ pub enum TransportError {
   NoContext
   NoHostAlloc
   NoStream
+  ///| Operation not supported by the loaded driver (e.g. no async copy).
+  Unsupported(String)
 }
 
 ///| Human-readable reason, used by the engine entry point to report why the
@@ -21,6 +23,7 @@ pub fn transport_error_string(e : TransportError) -> String {
     NoContext => "CUDA context creation failed"
     NoHostAlloc => "pinned host allocation failed"
     NoStream => "stream creation failed"
+    Unsupported(msg) => "unsupported transport operation: " + msg
   }
 }
 
@@ -64,7 +67,7 @@ pub fn pinned_alloc(bytes : Int64, flags : UInt,
 }
 
 ///| Free pinned host memory.
-pub fn pinned_free(ptr : UInt64) -> Int {
+pub fn pinned_release(ptr : UInt64) -> Int {
   @ffi.moonku_cu_host_free(ptr)
 }
 
@@ -158,7 +161,7 @@ test "pinned staging + async H2D round-trips (skipped without driver)" {
       // byte-exact round-trip of the quantized-byte payload
       for i in 0..<256 { assert_eq(back[i], payload[i]) }
       assert_eq(dev_free(dev), 0)
-      assert_eq(pinned_free(host), 0)
+      assert_eq(pinned_release(host), 0)
     }
   }
 }

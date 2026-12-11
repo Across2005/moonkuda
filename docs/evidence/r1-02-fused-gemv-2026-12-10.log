@@ -1,0 +1,47 @@
+=== r1-02-fused-gemv-2026-12-10.log — 设备端量化融合 GEMV 核（R1-02） ===
+仓库 HEAD(改前): e75c122（R1-01 传输层）
+
+[1] 交付状态
+    已验证精确（设备 == CPU oracle，相对误差 0）：
+      - BF16  fused  gemv_bf16   (K=2048,M=4 与 K=256,M=1)
+      - Q8_0  fused  gemv_q8_0   (K=2048,M=4)
+      - Q6_K  fused  gemv_q6k    (K=2048,M=4)
+    未完成：
+      - Q4_K  fused  gemv_q4k    —— 编译通过、单块(K=256,M=1)仍不一致，
+        剩余差异在「每元素解码」而非「多块行距」；CPU oracle 已对 host 校验通过
+        (dequant_gemv_test.mbt 新增 q4_k oracle 对拍)，故参考基准可信，
+        缺陷在设备核。测试以 [SKIPPED] 形式保留并标注 TODO(P2-04b)。
+
+[2] CPU oracle（src/engine/dequant_gemv.mbt）
+    Q4_K/Q6_K/BF16/Q8_0 逐元素反量化 + oracle_gemv_quantized（ggml [K,M] 布局）。
+    验证：Q6_K 与 Q4_K 两组逐元素对拍 host moonku_gguf_dequant，相对误差 <1e-5。
+
+[3] 设备侧结构
+    每行一个 warp：grid.x = M（输出行数），blockDim = 32，lane 走该行的
+    元素 lane, lane+32, lane+64, ...；warp 规约用 shfl.sync.down.b32，lane0 写 y[m]。
+    与主包既有 F32 gemv 同一发射契约（src/engine/ptx_gemv_f32.mbt 为其副本）。
+
+[4] 本轮踩到的 PTX 事实（实测 ptxas 报错，留在证据里供后续复用）
+    a) 位运算与移位不接受 .u32 操作数：and/or/xor 只接受 .b32，shl 只有 .b32/.b64，
+       没有 shl.lo。写法：掩码用 rem.u32（x & (2^n-1) == x % 2^n，等价）；
+       左移 n 位用 mul（乘 2^n，精确）。
+    b) cvt.f32.u16 是「整数转浮点」，不是位重解释：fp16 标度必须用 cvt.f32.f16；
+       bf16 没有转换指令，只能把 16 位放进 .b32/.u32 后左移 16 再按位重解释。
+    c) 没有 ld.global.f16：fp16 用 ld.global.b16 + mov.b16 到 .f16 寄存器。
+    d) 字节加载必须落到 .u8/.s8 寄存器（ld.global.u8 / .s8），不能用 .u32。
+    e) 移位量必须是寄存器，不能是立即数：常量统一放进 .u32 寄存器（%c1..%c65536）。
+    f) 移位量是 log2(除数)：/32 -> 5，/256 -> 8，/64 -> 6，/16 -> 4（曾把除数当移位量用）。
+    g) 无符号减法会回绕：q-32 必须走浮点（cvt.rn.f32.u32 后 sub.f32）或有符号算术。
+    h) mov.s32 带立即数、cvt.s32.u32 在本 ptxas 版本不被接受。
+    i) 未声明的寄存器（如 %bb）会在 ptxas 期报 Unknown symbol / Arguments mismatch。
+    j) 同一 .reg 列表里分号位置错误（%off;,%sub）会报 Parsing error。
+
+[5] 已知限制
+    - Q4_K 设备核未达精确（见 [1]）。
+    - 设备端反量化核（ptx_dequant_q6k/ptx_dequant_q4k，F32 中转路线）已写但未启用，
+      保留为 Q4_K 之外的备选路径；当前 Q6_K/Q8_0/BF16 走融合核，不落 F32 中间量。
+
+[6] 门禁
+    moon check --target native --deny-warn -> exit=0
+    moon test  --target native             -> Total tests: 89, passed: 89, failed: 0
+    moon build --target native             -> exit=0

@@ -32,12 +32,26 @@ pub struct GgufBoolArrayKv {
   values : Array[Bool]
 }
 
+///| One float-valued metadata key (e.g. rope.freq_base).
+pub struct GgufFloatKv {
+  key : String
+  value : Float
+}
+
+///| One integer-array metadata key (e.g. rope.dimension_sections).
+pub struct GgufIntArrayKv {
+  key : String
+  values : Array[Int]
+}
+
 ///| GGUF metadata: architecture, integer KV values, tensor index.
 pub struct GgufMeta {
   path : String
   arch : String
   kv_ints : Array[GgufIntKv]
+  kv_floats : Array[GgufFloatKv]
   kv_bool_arrays : Array[GgufBoolArrayKv]
+  kv_int_arrays : Array[GgufIntArrayKv]
   tensors : Array[GgufTensor]
   data_offset : Int64
 }
@@ -48,6 +62,22 @@ pub fn gguf_int(m : GgufMeta, key : String) -> Int {
     if kv.key == key { return kv.value }
   }
   -1
+}
+
+///| Look up a float metadata value. Returns -1.0 when the key is absent.
+pub fn gguf_float(m : GgufMeta, key : String) -> Float {
+  for kv in m.kv_floats {
+    if kv.key == key { return kv.value }
+  }
+  (-1.0 : Float)
+}
+
+///| Look up an integer-array metadata value.
+pub fn gguf_int_array(m : GgufMeta, key : String) -> Array[Int] {
+  for kv in m.kv_int_arrays {
+    if kv.key == key { return kv.values }
+  }
+  []
 }
 
 ///| Look up a boolean-array metadata value.
@@ -199,6 +229,22 @@ fn gg_skip_value(b : FixedArray[Byte], p : Int, t : Int) -> Int {
   }
 }
 
+///| Read an integer array value, returning (values, new_position).
+fn gg_rd_int_array(b : FixedArray[Byte], p : Int) -> (Array[Int], Int) {
+  if !gg_ok(b, p, 12) { return ([], -1) }
+  let et = gg_rd_u32(b, p)
+  let cnt = gg_rd_u64(b, p + 4).to_int()
+  let w = gg_scalar_width(et)
+  if w == 0 || cnt < 0 { return ([], -1) }
+  if !gg_ok(b, p + 12, w * cnt) { return ([], -1) }
+  let vals : Array[Int] = []
+  for i in 0..<cnt {
+    let (v, _) = gg_rd_scalar(b, p + 12 + i * w, et)
+    vals.push(v)
+  }
+  (vals, p + 12 + w * cnt)
+}
+
 ///| Read a boolean array value, returning (values, new_position).
 fn gg_rd_bool_array(b : FixedArray[Byte], p : Int) -> (Array[Bool], Int) {
   if !gg_ok(b, p, 12) { return ([], -1) }
@@ -230,7 +276,9 @@ pub fn read_gguf_meta(path : String, head_bytes : Int) -> GgufMeta? {
   let mut p = 24
   let mut arch = ""
   let kvs : Array[GgufIntKv] = []
+  let floats : Array[GgufFloatKv] = []
   let bools : Array[GgufBoolArrayKv] = []
+  let int_arrays : Array[GgufIntArrayKv] = []
   for _ in 0..<n_kv {
     if !gg_ok(buf, p, 8) { return None }
     let nlen = gg_rd_u64(buf, p).to_int()
@@ -247,14 +295,25 @@ pub fn read_gguf_meta(path : String, head_bytes : Int) -> GgufMeta? {
       arch = gg_ascii(buf, p + 8, slen)
       p = p + 8 + slen
     } else if vtype == 9 {
-      let (vals, np) = gg_rd_bool_array(buf, p)
-      if np < 0 {
-        p = gg_skip_value(buf, p, vtype)
-        if p < 0 { return None }
+      let (bvals, bnp) = gg_rd_bool_array(buf, p)
+      if bnp >= 0 {
+        bools.push({ key: key, values: bvals })
+        p = bnp
       } else {
-        bools.push({ key: key, values: vals })
-        p = np
+        let (ivals, inp) = gg_rd_int_array(buf, p)
+        if inp >= 0 {
+          int_arrays.push({ key: key, values: ivals })
+          p = inp
+        } else {
+          p = gg_skip_value(buf, p, vtype)
+          if p < 0 { return None }
+        }
       }
+    } else if vtype == 6 {
+      if !gg_ok(buf, p, 4) { return None }
+      let bits = gg_rd_u32(buf, p)
+      floats.push({ key: key, value: Float::reinterpret_from_int(bits) })
+      p = p + 4
     } else if vtype == 0 || vtype == 1 || vtype == 2 || vtype == 3 || vtype == 4 ||
               vtype == 5 || vtype == 10 || vtype == 11 {
       let (v, np) = gg_rd_scalar(buf, p, vtype)
@@ -298,7 +357,9 @@ pub fn read_gguf_meta(path : String, head_bytes : Int) -> GgufMeta? {
     path: path,
     arch: arch,
     kv_ints: kvs,
+    kv_floats: floats,
     kv_bool_arrays: bools,
+    kv_int_arrays: int_arrays,
     tensors: tensors,
     data_offset: data_off.to_int64(),
   })
@@ -335,14 +396,28 @@ pub fn contains_int(a : Array[Int], v : Int) -> Bool {
   false
 }
 
-///| Distinct layer indices that carry block tensors (blk.N.*).
+///| Sort an Int array ascending (insertion sort into a fresh array).
+pub fn sort_ints(a : Array[Int]) -> Array[Int] {
+  let out : Array[Int] = []
+  for v in a {
+    let mut i = out.length()
+    while i > 0 && out[i - 1] > v { i = i - 1 }
+    out.insert(i, v)
+  }
+  out
+}
+
+///| Distinct layer indices that carry block tensors (blk.N.*), ascending.
+///| The GGUF stores tensors in lexicographic layer order (0, 1, 10, 11, ...,
+///| 19, 2, 20, ...), so this list MUST be sorted before it is used to index
+///| anything: otherwise a layer silently gets another layer's structure.
 pub fn gguf_layer_indices(m : GgufMeta) -> Array[Int] {
   let seen : Array[Int] = []
   for t in m.tensors {
     let v = layer_of(t.name)
     if v >= 0 && !contains_int(seen, v) { seen.push(v) }
   }
-  seen
+  sort_ints(seen)
 }
 
 ///| Layer indices whose tensors include an attention projection.

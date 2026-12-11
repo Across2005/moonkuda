@@ -1,0 +1,50 @@
+=== p1-1-arch-spec-2026-12-12.log — P1-1 架构描述与张量名解析（qwen35 混合架构） ===
+仓库 HEAD(改前): 6765172（P1-0 三件对账）
+
+[1] 交付内容
+    src/engine/arch_spec.mbt      ArchSpec（层类型序列 + 结构要素），全部由 GGUF 推导
+    src/engine/tensor_names.mbt   按「角色」解析张量名，候选列表即别名机制
+    src/engine/role_report.mbt    解析诊断：报告某层哪些角色没解析出来
+    src/engine/join.mbt           字符串拼接（engine 包不引 debug 依赖）
+    src/engine/arch_spec_test.mbt P1-1 断言
+
+[2] 实测输出
+        P1-1 ARCH: arch=qwen35 layers=24 (full_attn=6 recurrent=18) dim=1024 ffn=3584
+                   heads=8/2 head_dim=256 ctx=262144 vocab=248320 tied=true
+                   rope_base=10000000 rope_dims=64 ssm_state=128 kv_per_token=12288B
+
+[3] 架构描述（全部来自 GGUF，不硬编码任何模型名）
+    层数 24（取张量清单，不取 block_count）；纯注意力层 6、recurrent(SSM) 层 18
+    dim 1024 / ffn 3584 / heads 8-2 / head_dim 256 / ctx 262144 / vocab 248320
+    embedding 与 LM head 绑定（GGUF 无 output.weight）
+    rope: base 1e7, 旋转维 64
+    SSM: state_size 128, conv_kernel 4, group_count 16, dt_rank 16, inner_size 2048
+    KV cache 每 token 12,288 B（= 2(K,V) × 2 kv head × 256 head_dim × 2 B × 6 个注意力层）
+
+[4] 张量名解析：按角色 + 候选名（别名机制）
+    每个角色带一组候选名，取文件中第一个存在的。已支持的别名：
+      * ssm_beta_alpha 融合形 vs ssm_beta/ssm_alpha 拆分形
+      * attn_qkv_gate 融合投影 vs attn_q/attn_k/attn_v 分离形
+      * attn_output vs attn_proj vs attn_o
+      * ffn_gate vs ffn_gate_up
+    本架构无独立 ffn_norm：**前馈前的归一化就是 post_attention_norm**，
+    故 FfnNorm 角色的候选顺序为 post_attention_norm -> ffn_norm。
+    24 层全部解析成功（测试逐层断言每个张量名都能在文件里查到）。
+
+[5] 本轮抓到的两个「不会报错但会静默算错」的问题
+    a) **GGUF 的张量是按字典序存层号的**：实际顺序是
+       0,1,10,11,12,13,14,15,16,17,18,19,2,20,21,22,23,3,4,5,6,7,8,9。
+       最初 ArchSpec 按「文件出现顺序」建层类型表，于是第 15 层拿到了第 1 层的
+       类型（recurrent），层 15 的注意力张量解析全部落空。
+       现在层清单按层号升序排序，且 ArchSpec 显式携带 layer_ids，
+       张量名一律按层号解析。测试已钉住：layer_ids 严格升序、
+       layer 15 是纯注意力层、layer 0 是 recurrent 层。
+    b) **本架构没有 ffn_norm**：前馈前的归一化复用 post_attention_norm。
+       按「层有 attn_norm / ffn_norm / post_attention_norm」三段去找会解析失败。
+       已把 FfnNorm 角色的候选改为 post_attention_norm 优先。
+
+[6] 门禁
+    moon check --target native --deny-warn -> exit=0
+    moon test  --target native             -> Total tests: 94, passed: 94, failed: 0
+    moon build --target native             -> exit=0
+    pwsh tools/verify_all.ps1              -> VERIFY-ALL: PASS

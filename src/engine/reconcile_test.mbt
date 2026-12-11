@@ -4,18 +4,8 @@
 ///| wrong head_dim does not crash the engine — it silently produces wrong
 ///| numbers — so each is pinned here.
 
-///| The GGUF lives outside the repository (it is an 800 MB model artifact), so
-///| its absence is reported explicitly as a skip rather than a silent pass.
-fn qwen08b_available() -> Bool {
-  let pb = FixedArray::make(@engine.QWEN08B_GGUF.length(), (0 : Byte))
-  for i in 0..<@engine.QWEN08B_GGUF.length() {
-    pb[i] = @engine.QWEN08B_GGUF[i].to_byte()
-  }
-  @ffi.moonku_file_size(pb, @engine.QWEN08B_GGUF.length()) > 0L
-}
-
 test "P1-0 (2)(3): qwen08b gguf reconciles the layer inventory and head_dim" {
-  if !qwen08b_available() {
+  if !@engine.qwen08b_gguf_present() {
     println("P1-0 SKIP: gguf not present at " + @engine.QWEN08B_GGUF)
     assert_eq(true, true)
     return

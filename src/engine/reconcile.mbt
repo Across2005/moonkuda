@@ -59,6 +59,14 @@ pub fn reconciled_head_dim(r : Reconciled) -> Int {
   if r.key_length > 0 { r.key_length } else { r.value_length }
 }
 
+///| True when the 0.8B GGUF is present on this machine.
+///| The model file lives outside the repository (it is an 800 MB artifact), so
+///| tests report its absence explicitly instead of passing silently.
+pub fn qwen08b_gguf_present() -> Bool {
+  let pb = gg_path_bytes(QWEN08B_GGUF)
+  @ffi.moonku_file_size(pb, QWEN08B_GGUF.length()) > 0L
+}
+
 ///| Read the GGUF and reconcile the facts the plan depends on.
 pub fn reconcile_qwen08b(path : String) -> Reconciled? {
   match read_gguf_meta(path, GGUF_HEAD_BYTES) {

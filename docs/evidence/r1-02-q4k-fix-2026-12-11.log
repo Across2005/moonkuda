@@ -1,0 +1,45 @@
+=== r1-02-q4k-fix-2026-12-11.log — Q4_K 设备融合核缺陷闭合（R1-02 收尾） ===
+仓库 HEAD(改前): d88e720（R1-02：BF16/Q8_0/Q6_K 三核已验证精确）
+
+[1] 缺陷定位（静态分析 + 单一变量验证）
+    症状：Q4_K 设备融合核与 CPU oracle 不一致；单块 (K=256, M=1) 亦不一致，
+          故缺陷不在多块行距，而在「每元素解码」。
+    根因：Q4_K 块的 ggml 布局是 d(fp16)@0, dmin(fp16)@2, scales[12]@4, qs[128]@16。
+          设备核把 scales 表读在块基址 +j 处（即 +0 偏移），实际应读在 +4 处。
+          于是每元素的 (scale, min) 对全部取错字节。
+    其余映射经逐条比对与 ggml 一致，未改：
+      - 字节序：q 字节 = qs[grp*32 + lane]，grp = (i&255)>>6
+      - 半字节选择：half = ((i&255)>>5)&1，half==0 取低 4 位、half==1 取高 4 位
+      - scale/min 对索引：j = grp*2 + half（与 get_scale_min_k4 的 is/is+1 语义一致）
+      - j>=4 的 6bit 打包：(sc[j+4]&0xF)|((sc[j-4]>>6)<<4) 与 (sc[j+4]>>4)|((sc[j]>>6)<<4)
+
+[2] 修复（一次只改一个变量）
+    引入 %sb = pA + blk + 4 作为 scale 表基址；仅把 6 处 scale 读改为
+    add.u64 %pa,%sb,%off64；q 字节读仍用 %bb（qs@16 不变）。
+    改后四个融合核全部与 CPU oracle 逐位精确。
+
+[3] 设备侧结构（不变）
+    每行一个 warp：grid.x = M（输出行数），blockDim = 32，lane 走该行元素
+    lane, lane+32, lane+64, ...；warp 规约用 shfl.sync.down.b32，lane0 写 y[m]。
+    与主包既有 F32 gemv 同一发射契约。
+
+[4] 门禁（真实 RTX 5060）
+    moon check --target native --deny-warn -> exit=0
+    moon test  --target native             -> Total tests: 89, passed: 89, failed: 0
+    moon test  --target native --verbose    ->
+        test src/engine/kernels_ptx_test.mbt:55  ("fused gemv q4_k single block (K=256, M=1)") ok
+        test src/engine/kernels_ptx_test.mbt:166 ("fused gemv bf16 matches the cpu oracle (K=2048, M=4)") ok
+        test src/engine/kernels_ptx_test.mbt:175 ("fused gemv q8_0 matches the cpu oracle (K=2048, M=4)") ok
+        test src/engine/kernels_ptx_test.mbt:184 ("fused gemv q6_k matches the cpu oracle (K=2048, M=4)") ok
+        test src/engine/kernels_ptx_test.mbt:193 ("fused gemv q4_k matches the cpu oracle (K=2048, M=4)") ok
+        test src/engine/kernels_ptx_test.mbt:202 ("fused gemv bf16 small case (K=256, M=1)") ok
+        test src/engine/dequant_gemv_test.mbt:5  ("oracle q4_k matches host dequant on a real block") ok
+        test src/engine/dequant_gemv_test.mbt:27 ("oracle q6_k matches host dequant on a real block") ok
+    moon build --target native             -> exit=0
+    注：Q4_K 两项测试此前为 [SKIPPED] 占位断言，现已改为真实对拍；
+        修复前同一断言会红（与 oracle 不一致），故通过即为真实 GPU 路径生效。
+
+[5] R1-02 交付状态（更新）
+    已验证精确（设备 == CPU oracle，相对误差 0，真实 GPU）：
+      BF16 / Q8_0 / Q6_K / Q4_K  —— 四个融合核全部精确
+    保留未启用：设备端反量化核 ptx_dequant_q6k / ptx_dequant_q4k（F32 中转备选路线）。

@@ -18,7 +18,7 @@ pub const PTX_GEMV_Q4K : String =
   " .reg .f16 %d16,%dm16;\n" +
   " .reg .b16 %b16;\n" +
   " .reg .u8 %ub;\n" +
-  " .reg .u64 %pA,%px,%py,%pa,%pb,%bb,%off64; .reg .f32 %a,%x,%sum,%tf,%d,%dm,%sf,%mf,%qm;\n" +
+  " .reg .u64 %pA,%px,%py,%pa,%pb,%bb,%sb,%off64; .reg .f32 %a,%x,%sum,%tf,%d,%dm,%sf,%mf,%qm;\n" +
   " mov.u32 %c1,1; mov.u32 %c2,2; mov.u32 %c4,4; mov.u32 %c5,5; mov.u32 %c6,6; mov.u32 %c7,7; mov.u32 %c8,8; mov.u32 %c15,15; mov.u32 %c16,16; mov.u32 %c24,24; mov.u32 %c31,31; mov.u32 %c32,32; mov.u32 %c34,34; mov.u32 %c63,63; mov.u32 %c64,64; mov.u32 %c128,128; mov.u32 %c144,144; mov.u32 %c192,192; mov.u32 %c208,208; mov.u32 %c210,210; mov.u32 %c255,255; mov.u32 %c256,256; mov.u32 %c65536,65536;\n" +
   " ld.param.u64 %pA,[p_A]; ld.param.u64 %px,[p_x]; ld.param.u64 %py,[p_y]; ld.param.u32 %k,[p_k];\n" +
   " mov.u32 %lane,%laneid; mov.u32 %bid,%ctaid.x; mov.f32 %sum,0f00000000;\n" +
@@ -27,7 +27,7 @@ pub const PTX_GEMV_Q4K : String =
   " mov.u32 %i,%lane;\n" +
   "DOT: setp.ge.u32 %p,%i,%k; @%p bra ENDDOT;\n" +
   " mov.u32 %blk,%i; shr.u32 %blk,%blk,%c8; mul.lo.u32 %blk,%blk,%c144;\n" +
-  " add.u32 %blk,%blk,%row; cvt.u64.u32 %bb,%blk; add.u64 %bb,%pA,%bb;\n" +
+  " add.u32 %blk,%blk,%row; cvt.u64.u32 %bb,%blk; add.u64 %bb,%pA,%bb; add.u32 %off,%blk,%c4; cvt.u64.u32 %off64,%off; add.u64 %sb,%pA,%off64;\n" +
   " mov.u32 %t,%i; rem.u32 %t,%t,%c256; shr.u32 %t,%t,%c5;\n" +
   " mov.u32 %grp,%t; shr.u32 %grp,%grp,%c1; mov.u32 %j,%t;\n" +
   " mov.u32 %qoff,%lane; mul.lo.u32 %u,%grp,%c32; add.u32 %qoff,%qoff,%u; add.u32 %qoff,%qoff,%c16;\n" +
@@ -35,19 +35,19 @@ pub const PTX_GEMV_Q4K : String =
   " rem.u32 %u,%t,%c2; setp.ne.u32 %p,%u,0; @%p bra QLOW;\n" +
   " rem.u32 %q,%uby,%c16; bra QNIB;\n" +
   "QLOW: shr.u32 %q,%uby,%c4; rem.u32 %q,%q,%c16;\n" +
-  "QNIB: mov.u32 %off,%j; cvt.u64.u32 %off64,%off; add.u64 %pa,%bb,%off64; ld.global.u8 %ub,[%pa]; cvt.u32.u8 %s,%ub;\n" +
+  "QNIB: mov.u32 %off,%j; cvt.u64.u32 %off64,%off; add.u64 %pa,%sb,%off64; ld.global.u8 %ub,[%pa]; cvt.u32.u8 %s,%ub;\n" +
   " mov.u32 %off2,%j; add.u32 %off2,%off2,%c4; cvt.u64.u32 %off64,%off2;\n" +
-  " add.u64 %pa,%bb,%off64; ld.global.u8 %ub,[%pa]; cvt.u32.u8 %m,%ub;\n" +
+  " add.u64 %pa,%sb,%off64; ld.global.u8 %ub,[%pa]; cvt.u32.u8 %m,%ub;\n" +
   " setp.ge.u32 %p,%j,%c4; @%p bra QHI2;\n" +
   " rem.u32 %s,%s,%c64; rem.u32 %m,%m,%c64; bra QSC;\n" +
   "QHI2: mov.u32 %off2,%j; add.u32 %off2,%off2,%c4; cvt.u64.u32 %off64,%off2;\n" +
-  " add.u64 %pa,%bb,%off64; ld.global.u8 %ub,[%pa]; cvt.u32.u8 %s,%ub; rem.u32 %s,%s,%c16;\n" +
+  " add.u64 %pa,%sb,%off64; ld.global.u8 %ub,[%pa]; cvt.u32.u8 %s,%ub; rem.u32 %s,%s,%c16;\n" +
   " mov.u32 %off3,%j; sub.u32 %off3,%off3,%c4; cvt.u64.u32 %off64,%off3;\n" +
-  " add.u64 %pa,%bb,%off64; ld.global.u8 %ub,[%pa]; cvt.u32.u8 %u,%ub;\n" +
+  " add.u64 %pa,%sb,%off64; ld.global.u8 %ub,[%pa]; cvt.u32.u8 %u,%ub;\n" +
   " shr.u32 %u,%u,%c6; mul.lo.u32 %u,%u,%c16; add.u32 %s,%s,%u;\n" +
   " mov.u32 %off4,%j; add.u32 %off4,%off4,%c4; cvt.u64.u32 %off64,%off4;\n" +
-  " add.u64 %pa,%bb,%off64; ld.global.u8 %ub,[%pa]; cvt.u32.u8 %m,%ub; shr.u32 %m,%m,%c4;\n" +
-  " mov.u32 %off5,%j; cvt.u64.u32 %off64,%off5; add.u64 %pa,%bb,%off64;\n" +
+  " add.u64 %pa,%sb,%off64; ld.global.u8 %ub,[%pa]; cvt.u32.u8 %m,%ub; shr.u32 %m,%m,%c4;\n" +
+  " mov.u32 %off5,%j; cvt.u64.u32 %off64,%off5; add.u64 %pa,%sb,%off64;\n" +
   " ld.global.u8 %ub,[%pa]; cvt.u32.u8 %u,%ub;\n" +
   " shr.u32 %u,%u,%c6; mul.lo.u32 %u,%u,%c16; add.u32 %m,%m,%u;\n" +
   "QSC: mov.u32 %off6,%blk; cvt.u64.u32 %off64,%off6; add.u64 %pa,%pA,%off64;\n" +

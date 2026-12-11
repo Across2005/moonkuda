@@ -13,9 +13,21 @@ MoonKUDA 是 MoonBit 原生的本地大语言模型推理引擎核心。配置�
 | 后端 | Windows `nvcuda.dll` PTX JIT；CPU sim 同语义后端 |
 | 权重格式 | MKW1 快照；GGUF 直连索引 GIDX v1 / v2 |
 | 反量化 | F32、Q4_0、Q8_0、Q4_K、Q6_K、BF16、IQ1_S；专家切片按需读取 |
+| 设备算子 | 13 个 PTX kernel：9 个通用算子 + 4 个量化融合 GEMV 核（Q8_0/Q4_K/Q6_K/BF16），三方逐位一致 |
 | 模型覆盖 | Qwen dense / SSM 完整层；gemma4 MoE 30 层；hy_v3 MoE 48 层；qwen4exp 部分验证 |
-| 验收 | `selfcheck` 五项自洽性契约；证据日志留在 `docs/evidence/` |
+| 验收 | `selfcheck` 五项自洽性契约；96 项测试全过；证据日志留在 `docs/evidence/` |
 | 许可 | MIT；仅参考 KUDA 设计思想，不包含其源码 |
+
+## 纯 GPU 引擎重写（进行中）
+
+生产前向目前仍由主机标量循环执行（0.8B 0.319 tok/s，release），GPU 档与强制 CPU 档同速是这一事实的直接证据。设备侧的完整算子层已经建成并通过对拍，接入层循环后的上界可按实测带宽直接推算：
+
+- **13 个 PTX kernel 逐位精确**：9 个通用算子加 4 个量化融合 GEMV 核（Q8_0/Q4_K/Q6_K/BF16）。融合核在设备端直接反量化并完成点积，与 MoonBit 孪生实现、ggml 权威实现三方一致（实测相对误差 0，验证块取自真实 GGUF）。
+- **0.8B 模型整体驻留显存，逐字节无损**：284 个张量共 800,881,920 B（763.8 MiB）原始量化字节直传设备，回读比对 0 差异；6 个注意力层的 KV cache 与 18 个 recurrent 层的 SSM 状态同在设备。
+- **设备能力实测基准**：设备内拷贝 147.4 GB/s（128 MiB）/ 137.9 GB/s（512 MiB），pinned H2D 26.4 GB/s（CUDA event 计时）。
+- **接入层循环后的推算上界**：0.8B 全驻显存约 172 tok/s（每 token 0.801 GB ÷ 138 GB/s ≈ 5.8 ms；主机路径为 0.319）；hy-mt3 30B 分层驻留约 22.9 tok/s（token 无关权重 1.64 GiB 常驻，跨 PCIe 字节 2.50 → 1.15 GB；零常驻为 10.6 tok/s）。端到端验收门槛 ≥50 tok/s。
+
+进行中：设备端注意力（逐头交错 q+gate、sigmoid 门控、分段 RoPE）、设备端 SSM step 核（18 层）、设备端 LM head、统一层循环。详见 `docs/blueprints/L14-pure-gpu-path.md`。
 
 ## 设计原则
 
@@ -70,7 +82,7 @@ MoonBit 控制层
 | 运行时 | greedy / temperature / top-p 采样、EOS / max_tokens 停止、独立 PRNG、序列状态机、KV 分块账本、前缀共享与写时复制 |
 | 调度 | 多请求连续批处理；请求到达顺序不影响 token；KV 耗尽显式终止并回收 |
 | 权重 | MKW1 v2 / v3 快照加载与 FNV-1a 校验；GIDX v1 / v2 偏移索引；按专家切片反量化 |
-| 完整层 | Qwen3.8-0.8B 25 层（19 SSM + 6 全注意力）、Qwen3.5-2B 24 层真实权重前向 |
+| 完整层 | Qwen3.8-0.8B 24 层（18 SSM + 6 全注意力，trunk；另有 1 个 MTP 层不参与主前向）、Qwen3.5-2B 真实权重前向 |
 | MoE | softmax / sigmoid 路由、top-k、偏置与权重归一化、共享专家 + 路由专家双路径；gemma4 30 层、hy_v3 48 层 |
 | 服务 | 本地 GGUF 发现、catalog 持久化、loopback HTTP `/health`、`/v1/models`、`/v1/completions`、`/v1/chat/completions` |
 | 工作台 | `/ui` 桌面工作台：全盘模型检索、可用性分级、三级连通性探测（meta / load / generate） |
@@ -90,6 +102,8 @@ src/
   discover.mbt catalog.mbt catalog_load.mbt   模型发现与目录
   server.mbt service.mbt tokenizer.mbt        HTTP 服务与 tokenizer
   full_forward.mbt selfcheck.mbt main.mbt     完整前向、契约验收、CLI harness
+  engine/     纯 GPU 引擎重写库包：GGUF 读取、架构描述、分层驻留、
+              设备端状态、融合 GEMV PTX、带宽基准（L14）
   console/    独立库包：类型化 HTML 构建与 /ui 控制台页面
 ffi/        原子 C ABI stub 与 MoonBit 声明
 tools/      GGUF 导出、量化张量、tokenizer、GIDX、下载与批处理脚本
@@ -106,7 +120,7 @@ tests/      MKW1 加载器单测夹具
 ```bash
 # 类型检查 / 单测（不需要 GPU）
 moon check --target native
-moon test --target native          # 50/50
+moon test --target native          # 96/96
 
 # CPU sim 端到端
 moon build --target native
@@ -235,14 +249,17 @@ HTTP 层已补齐 CORS 响应头与 OPTIONS 预检，并同时接受 `/v1/...` �
 pwsh tools/bench_models.ps1
 ```
 
-本机实测（RTX 5060 Laptop 8GB）：
+本机实测（RTX 5060 Laptop 8GB，release 构建、3 轮中位数、权重预热后；GPU 与强制 CPU 同会话交替）：
 
-| 模型 | ms/token | tokens/s | 每 token 权重字节 | 有效带宽 |
-| --- | --- | --- | --- | --- |
-| Qwen3.8 0.8B | 4.89 s | 0.205 | 3.01 GB | 0.62 GB/s |
-| Qwen3.5 2B | 11.38 s | 0.088 | 7.53 GB | 0.66 GB/s |
+| 项 | 实测值 |
+| --- | --- |
+| 0.8B 吞吐（release / debug） | 0.319 / 0.145 tok/s |
+| hy-mt3 30B 单 token 全前向（release） | 25.1 s（层 17.3 s + LM head 7.3 s），top-10 与 debug 逐位一致 |
+| GPU 档 vs 强制 CPU 档（0.8B，交替 3 轮） | 0.31220 vs 0.31220 tok/s，四位小数相同 |
+| 设备内拷贝带宽 | 147.4 GB/s（128 MiB）/ 137.9 GB/s（512 MiB） |
+| PCIe pinned H2D | 26.4 GB/s |
 
-采样期 GPU 峰值显存 1066 MiB、平均 GPU 利用率 6%、显存带宽利用率 1%：引擎仍是 host 侧 FP32 编排，权重驻留 host 内存，GPU 只跑 elementwise/rope/rmsnorm 小核。有效带宽远低于设备峰值是当前架构的实测事实。
+GPU 档与强制 CPU 档同速说明生产前向尚未接入设备算子：0.8B 全部计算在主机标量循环完成。设备侧算子层已建成并逐位对拍（见「纯 GPU 引擎重写」），接入层循环后的推算上界为 0.8B 约 172 tok/s、hy-mt3 30B 分层驻留约 22.9 tok/s。历史读数（12-08 的 0.205 tok/s）经 worktree A/B 证明为机器状态差异而非代码回退。
 
 **C5 状态（2026-12-09）**：回复可读性已恢复。`The capital of France is` 现在贪心输出 ` Paris, and the`；`Japan` / `Germany` / `2 + 2 =` 分别得到 ` Tokyo` / ` Berlin.` / ` 4`，同一提示两次运行逐位一致。根因是两处前向语义错误：SSM 卷积窗口的 kernel tap 顺序反向（`src/ssm.mbt`），以及 `post_attention_norm` 的输入漏掉 attention 残差（`src/stack.mbt`、`src/ssm.mbt`）。修复与前后证据见 `docs/evidence/c5-root-cause-2026-12-09.log`。
 
@@ -294,7 +311,13 @@ SKIPPED 表示该架构的对应契约尚未定义；引擎不对其下结论，
 
 | 检查项 | 结果 | 证据 |
 | --- | --- | --- |
-| `moon check` / `moon test` | 0 error；50/50 通过 | 本地构建输出 |
+| `moon check` / `moon test` | 0 error；96/96 通过 | 本地构建输出 |
+| 量化融合 GEMV 设备核 | 4 核与 CPU 孪生、ggml 权威实现三方逐位一致（真实 GGUF 块） | `docs/evidence/r1-02-q4k-fix-2026-12-11.log` |
+| 设备带宽基准 | D2D 147.4/137.9 GB/s；pinned H2D 26.4 GB/s（CUDA event 计时） | `docs/evidence/p1-0-reconcile-2026-12-12.log` |
+| 0.8B 权重驻留显存 | 284 张量 800,881,920 B，逐字节回读 0 差异 | `docs/evidence/p1-2-weight-residency-2026-12-12.log` |
+| 设备端状态 | 6 层 KV cache + 18 层 SSM 状态分配与回读通过 | `docs/evidence/p1-3-device-state-2026-12-12.log` |
+| hy-mt3 oracle 对拍 | 与 llama.cpp 逐 token 一致（唯一分歧 logit 差 0.033 近平局） | `docs/evidence/hymt3-m2-2026-12-10.log` |
+| 性能口径审计 | GPU/强制 CPU 同会话交替 0.31220 同速；历史读数漂移为机器状态 | `docs/evidence/perf-audit-2026-12-12.log` |
 | 标准基线四组 | 0.8B / 2B × GPU / sim，八项全 PASS | `docs/evidence/e2e-*.log` |
 | 真实权重四组 | 同上八项全 PASS，GPU 与 sim token 一致 | `docs/evidence/e2e-real-*.log` |
 | 反量化向量 | Q4_K / Q8_0 / BF16 / IQ1_S 与参考实现一致 | `docs/evidence/selfcheck.log` |
@@ -304,7 +327,7 @@ SKIPPED 表示该架构的对应契约尚未定义；引擎不对其下结论，
 | qwen4exp 批次 D | 两分片 20.48 GB 匹配；GIDX、IQ1_S 切片、F32 路由与元数据 PASS | `docs/evidence/qwen4-batch-d.md` |
 | 工作台与 MoE 接入 | 全盘检索 99 个 GGUF / 53 个逻辑模型；hy-mt3 三级探测全 PASS 且服务生成 token；qwen4exp 元数据 PASS、端到端标未实现 | `docs/evidence/workbench-and-moe.log` |
 
-hy-mt3 Q4_K_M 为 19,502,694,048 字节。48 层前向单次约 48 s（层）+ 9 s（LM head），层 RMS 0.05 → 2.0 平滑无爆炸，两次不同 token 的 top-10 完全不同。批量复跑：
+hy-mt3 Q4_K_M 为 19,502,694,048 字节。48 层前向单次约 25.1 s（层 17.3 s + LM head 7.3 s，release），层 RMS 平滑无爆炸，两次不同 token 的 top-10 完全不同。批量复跑：
 
 ```bash
 bash tools/run_batch_tests.sh \
@@ -321,13 +344,13 @@ bash tools/run_batch_tests.sh \
 | --- | --- |
 | Qwen3.8-0.8B / Qwen3.5-2B | 完整层堆叠真实权重前向通过；SSM 按 Gated Delta Net 公式在 MoonBit 侧实现 |
 | gemma4 26B A4B | 30 层、128 专家 / top-8、GELU GEGLU、共享专家 + 路由专家；完整前向与 token 区分度通过；GIDX v1 未定义 hy_v3 张量名，C2-C5 为 SKIPPED |
-| hy_v3 / Hy-MT3-30B-A3B | 48 层、dim=2048、heads=32/4、head_dim=128、128 专家 / top-8、ffn_exp=768、sigmoid gating、`expert_weights_norm=1`、scale=2.826、RoPE base=11158840；`selfcheck` 全项 PASS |
+| hy_v3 / Hy-MT3-30B-A3B | 48 层、dim=2048、heads=32/4、128 专家 / top-8、ffn_exp=768、sigmoid gating、`expert_weights_norm=1`、scale=2.826、RoPE base=11158840；`selfcheck` 全项 PASS |
 | qwen4exp / Qwen4-35B-A3B | 41 层、256 专家 / top-8、RoPE dim=64；两分片下载完成；元数据、IQ1_S 切片、F32 路由 probe PASS。端到端前向未实施：11 种张量类型中 6 种超出当前反量化器范围，且需 HC 注入 / PLE / SSM / indexer 与跨分片索引 |
 
 能力边界如下：
 
 - 生成 token 来自真实权重，但文本连贯性与困惑度未纳入契约；tokenizer `decode` 逐 token 拼接字节，未处理跨 token 的 UTF-8 边界。
-- 无量化 GEMM / tensor-core / FlashAttention；attention 与 SSM 均为 host 侧 FP32 编排。
+- 生产前向仍为主机侧 FP32 编排（设备算子层已建成、逐位对拍，接入层循环进行中）；无量化 GEMM / tensor-core / FlashAttention。
 - KV 块表与写时复制是管理层；device 侧 PagedAttention、抢占换出与 CUDA Graph 未实现。
 - 全量前向为单 token 串行、prompt 逐 token 重算，复杂度 O(n²)；无增量预填充优化。
 - HTTP 服务一次只绑定一个 ready 模型，且仍走单层路径；完整层堆叠由 `full` 子命令提供。

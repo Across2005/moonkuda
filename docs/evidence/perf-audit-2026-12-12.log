@@ -1,7 +1,8 @@
-=== perf-audit-2026-12-12.log — 「hy3 46 tok/s」核查 + 回退审计 ===
+=== perf-audit-2026-12-12.log — 「hy3 46 tok/s」核查 + 回退审计（A/B 定案） ===
 核查动机：用户记忆 hy-mt3 曾跑出 46 tok/s，怀疑 2026-12-11 的改动把引擎搞坏。
-结论：**没有搞坏**。46 是「秒/token」不是 tok/s；hy-mt3 当前比记录的基线更快；
-     0.8B bench 的历史数字今天不可复现，但**旧代码今天跑出来一样慢**，故不是代码回退。
+结论：**没有搞坏**。46 是「秒/token」不是 tok/s；A/B 证明当前 HEAD 与当初记录
+     46 s 的那个提交**同速甚至略快**；0.8B bench 的历史数字今天不可复现，
+     但旧代码今天跑出来一样慢，故不是代码回退。
 
 [1] 「46」的出处（逐条查证，非推测）
     docs/evidence/hymt3-m2-2026-12-10.log:96
@@ -10,44 +11,72 @@
         "单 token 全前向 40.1 s（48 层）+ LM head 5.6 s ≈ 46 s/token"
     docs/MoonKUDA项目申报书.md:123
         "CLI 单 token全前向约 46 s"（release 口径另记 26.4 s）
-    ⇒ 46 的单位是**秒/token**（≈0.022 tok/s），不是 tok/s。
-      「46 tok/s」比该引擎的实际能力快约 2000 倍，与任何一次实测都不符。
+    ⇒ 46 的单位是**秒/token**（≈0.022 tok/s）。「46 tok/s」比该引擎的实际能力
+      快约 2000 倍，与任何一次实测都不符。
 
-[2] hy-mt3 当前实测（同权重、同 token、同 prompt，2026-12-12）
+[2] hy-mt3 A/B（worktree 对拍「记录 46 s 的那个提交」ece6ab6 vs 当前 HEAD）
+    做法：git worktree add <tmp> ece6ab6 → 分别编译 debug 与 release →
+          用同一份 hy-mt3.gidx 跑 hyfull 628，各 3 轮 → 删除 worktree。
     命令：src.exe hyfull docs/evidence/moonkuda/weights/hy-mt3.gidx 628
-    debug ：LAYERS 48 done in 41094 ms + LM HEAD 8766 ms = 49943 ms
-    release：LAYERS 48 done in 17265 ms + LM HEAD 7313 ms = 25105 ms
-    token id（两构建一致）：[317, 82, 1889, 7918, 248, 1248, 71, 68, 24079, 2045]
 
-    与记录基线对比（release 同口径）：
-        基线 26.4 s（层 19.6 s + LM head 6.9 s）  ← ff0585b
-        当前 25.1 s（层 17.3 s + LM head 7.3 s）  ← 更快 4.9%
-    ⇒ hy-mt3 路径**未被搞坏**，release 口径比基线更快。
+    debug   （层 / LM head，3 轮）
+        ece6ab6 基线：40250/39750/39844 ms  +  8437/8532/8437 ms
+                       前向中位 39844            LM head 中位 8437     合计中位 48281 ms
+        HEAD        ：39296/39406/39828 ms  +  8860/8844/8578 ms
+                       前向中位 39406            LM head 中位 8844     合计中位 48250 ms
+    release （层 / LM head，3 轮）
+        ece6ab6 基线：17171/17344/18234 ms  +  7313/7500/7125 ms
+                       前向中位 17344            LM head 中位 7313     合计中位 24657 ms
+        HEAD        ：17422/17437/17641 ms  +  6937/6938/7156 ms
+                       前向中位 17437            LM head 中位 6938     合计中位 24375 ms
 
-[3] 代码层回退审计（worktree A/B，同机同权重同 prompt）
-    做法：git worktree add <tmp> e8fb632（2026-12-08 提交，即 0.205 tok/s 那次的代码），
-          编译 debug 后用**同一个** qwen08b-full.bin 跑 bench，随后删除 worktree。
-    结果（各 3 轮，bench --tokens 8 --rounds 1）：
-        旧代码 e8fb632（今天编译）：0.14480 / 0.14422 / 0.14443  → 中位数 0.1444
-        当前 HEAD 35842c9          ：0.14480 / 0.14508 / 0.14554  → 中位数 0.1450
-    ⇒ 旧代码与新代码今天跑出来**完全同速**（差 0.4%）。12-08 记录的 0.2046
-      在今天不可复现，属机器状态差异（当日 4.886 s/token vs 今天 6.92 s/token，
-      同一份代码、同一份权重、同一个 prompt=[1,2,3]、同样 8 token），
-      而非代码被改慢。排查过的环境项：CPU 平均负载 14.1%（不忙）、
-      权重文件全量预热后磁盘读 3.79 GB/s（已缓存，不是磁盘瓶颈）、
-      12-08 与 HEAD 的 bench prompt 均为 [1,2,3]（同工作量）。
-      未能定位到单一环境因子（疑与 CPU 睿频/电源状态有关），但**代码侧已排除**。
+    ⇒ debug 48.28 s vs 48.25 s（差 0.06%）；release 24.66 s vs 24.38 s（HEAD 更快 1.1%）。
+      **两个口径上当前 HEAD 与「46 s 基线提交」同速；前向部分 HEAD 反而略快。**
+      记录在案的 46 s（debug）/ 26.4 s（release）今天测不出，
+      因为那两个数字是 12-10 当天机器状态下的读数（同机同代码今天给 48.3 s / 24.7 s）。
+    token id（debug 与 release 一致，且与 M-2 对拍记录一致）：
+        [317, 82, 1889, 7918, 248, 1248, 71, 68, 24079, 2045]
 
-[4] 顺带更正：昨日 L14 蓝图中的 bench 数字
-    昨日写入 L14 的 0.08182 tok/s（GPU 档 3 轮中位数）是**冷缓存**下的读数，
-    会被误读为引擎变慢。今日补测：
-        debug   冷缓存 0.08182 → 全量预热后 0.1450
-        release 3 轮中位数 0.3186（记录基线 0.294，更快）
-    ⇒ 该数字已作废，L14 §1.2 的 bench 表按本日志更新。
+[3] 0.8B bench A/B（worktree 对拍「记录 0.205 tok/s 的那个提交」e8fb632）
+    命令：src.exe bench docs/evidence/moonkuda/weights/qwen08b-full.bin --tokens 8 --rounds 1
+        e8fb632（今天编译）：0.14480 / 0.14422 / 0.14443  → 中位 0.1444
+        HEAD               ：0.14480 / 0.14508 / 0.14554  → 中位 0.1450
+    ⇒ 旧代码与新代码今天跑出来同速（差 0.4%）。**12-08 记录的 0.2046 不可复现，
+      但不是代码被改慢。**
+    排查过的环境项（均已排除为唯一原因）：
+        - bench prompt：12-08 与 HEAD 均为 [1,2,3]（同工作量）
+        - 页缓存：把 3 GB 权重文件全量预热后 debug 档仍为 0.1440（冷缓存时 0.0818）
+        - 磁盘：预热后读速 3.79 GB/s，非磁盘瓶颈
+        - CPU 负载：平均 14.1%，不忙
+        - 电源计划：平衡（381b4222-…）
+      未定位到单一环境因子（疑与睿频/主机状态相关），但**代码侧已用 worktree A/B 排除**。
 
-[5] 门禁
+[4] GPU 档 vs 强制 CPU 档（release 构建，**同一会话内交替**跑，各 3 轮）
+        GPU 档：0.31295 / 0.31181 / 0.31220  → 中位 0.31220
+        CPU 档：0.31220 / 0.31162 / 0.31220  → 中位 0.31220
+    ⇒ **两者四位小数完全相同**。这是「生产路径零 GPU 执行」最干净的证据：
+      启用 GPU 后端与强制 CPU 的吞吐一模一样。
+      （早前跨时段的 0.145 vs 0.087 对照会误导，已弃用。）
+
+[5] 「mimo」的痕迹排查
+    git branch -a：仅本地 main 与远端 gitlink/origin，无其他分支
+    git stash list：空
+    git worktree list：仅主仓
+    git log --all --format='%an|%ae'：全部为 Across2005 <across2005@users.noreply.github.com>
+    git log --all 检索 'mimo'：0 命中
+    ⇒ 仓库里**不存在名为 mimo 的作者或提交**。该称呼指向的是会话/模型，
+      其改动就落在上述提交里（作者字段用的是 git 配置的用户身份）。
+
+[6] 门禁
     moon check --target native --deny-warn -> exit=0
     moon test  --target native             -> Total tests: 90, passed: 90, failed: 0
     moon build --target native             -> exit=0
     moon build --target native --release   -> exit=0
     pwsh tools/verify_all.ps1              -> VERIFY-ALL: PASS
+
+[7] 本轮改动范围
+    - docs/evidence/perf-audit-2026-12-12.log（本文件，新增）
+    - docs/blueprints/L14-pure-gpu-path.md：bench 表改为「release + 3 轮中位数 + 预热后」，
+      并把 GPU/CPU 对照换成同会话交替结果（0.31220 vs 0.31220）
+    - docs/MoonKUDA项目申报书.md：0.8B 行改用可复现的 0.145 / 0.319 tok/s，
+      hy-mt3 行补 25.1 s 复测值与「46 的单位是秒/token」说明，风险表数字同步

@@ -129,9 +129,11 @@ pub fn event_sync(e : UInt64) -> Int {
 }
 // ---- transport tests ----
 
-test "pinned staging + async H2D round-trips (skipped without driver)" {
+test "pinned staging + async H2D round-trips on the real device" {
   match transport_init() {
-    Err(_) => { assert_eq(true, true) }  // no driver: transport is opt-in
+    // No driver: the transport was NOT verified.  Failing loudly keeps a
+    // driver-less run from masquerading as a verified transport layer.
+    Err(_) => { assert_eq("no CUDA driver: transport NOT verified", "transport verified") }
     Ok(_) => {
       let out = FixedArray::make(1, 0UL)
       let bytes = 256

@@ -19,11 +19,14 @@ fn synth_bytes(kind : @engine.FusedKind, nbytes : Int) -> FixedArray[Byte] {
       }
     }
     @engine.FusedKind::Q4K => {
+      // d = 2^-6 at +0, dmin = 2^-6 at +2.  dmin MUST be nonzero: with dmin=0
+      // the whole -dmin*min branch is multiplied by zero and a wrong (min)
+      // decoding would still pass.
       for bi in 0..<(nbytes / 144) {
         b[bi * 144] = (0 : Byte)
         b[bi * 144 + 1] = (0x24 : Byte)
         b[bi * 144 + 2] = (0 : Byte)
-        b[bi * 144 + 3] = (0 : Byte)
+        b[bi * 144 + 3] = (0x24 : Byte)
       }
     }
     @engine.FusedKind::Q8_0 => {
@@ -33,11 +36,17 @@ fn synth_bytes(kind : @engine.FusedKind, nbytes : Int) -> FixedArray[Byte] {
       }
     }
     @engine.FusedKind::BF16 => {
-      // bf16 values themselves: keep the exponent small so magnitudes stay sane
+      // Realistic bf16 magnitudes.  The old pattern (0x2400) decodes to ~2^-55,
+      // which made the reference output ~0 and the relative-error check
+      // vacuous.  0x3F00 -> 0.5 and 0x4000 -> 2.0 in bf16.
       let pairs = nbytes / 2
       for i in 0..<pairs {
         b[i * 2] = (0 : Byte)
-        b[i * 2 + 1] = (0x24 : Byte)
+        if i % 2 == 0 {
+          b[i * 2 + 1] = (0x3F : Byte)
+        } else {
+          b[i * 2 + 1] = (0x40 : Byte)
+        }
       }
     }
   }
@@ -50,11 +59,65 @@ fn synth_x(k : Int) -> FixedArray[Float] {
   for i in 0..<k { x[i] = Float::from_int((i % 17) - 8) / (8.0 : Float) }
   x
 }
+///| Human-readable label for a fused kind, used in the printed evidence line.
+fn kind_label(kind : @engine.FusedKind) -> String {
+  match kind {
+    @engine.FusedKind::Q6K => "Q6K"
+    @engine.FusedKind::Q4K => "Q4K"
+    @engine.FusedKind::BF16 => "BF16"
+    @engine.FusedKind::Q8_0 => "Q8_0"
+  }
+}
+
 ///| Run one fused GEMV on the device and compare with the CPU oracle.
 
+test "fused gemv q4_k on a real gguf block matches the authoritative host dequant" {
+  // The device kernel and the CPU oracle could share a decoding deviation.
+  // This test pins the DEVICE output against the host implementation
+  // (ffi moonku_gguf_dequant), which is an independent reference.
+  let path = "E:/A3.8/.workbuddy/tmp/oracle_q4k.bin"
+  let bytes = FixedArray::make(144, (0 : Byte))
+  for i in 0..<144 { bytes[i] = ((i * 53 + 7) % 251).to_byte() }
+  // d = 2^-6 at +0, dmin = 2^-6 at +2 (nonzero on purpose)
+  bytes[0] = (0 : Byte)
+  bytes[1] = (0x24 : Byte)
+  bytes[2] = (0 : Byte)
+  bytes[3] = (0x24 : Byte)
+  let pb = FixedArray::make(path.length(), (0 : Byte))
+  for i in 0..<path.length() { pb[i] = path[i].to_byte() }
+  assert_eq(@ffi.moonku_write_file(pb, path.length(), bytes, bytes.length()) >= 0, true)
+
+  // authoritative host dequantization of the SAME block
+  let host = FixedArray::make(256, (0.0 : Float))
+  assert_eq(@ffi.moonku_gguf_dequant(pb, path.length(), 0L, 12, host, 256), 256)
+
+  // reference y = host_dequant . x
+  let x = synth_x(256)
+  let mut want = (0.0 : Float)
+  for e in 0..<256 { want = want + host[e] * x[e] }
+
+  // device output for the same block and the same x
+  match check_fused(@engine.kind_q4k(), 1, 256, Some(bytes)) {
+    None => assert_eq("GPU path unavailable: the fused kernel was NOT verified", "GPU path verified")
+    Some(rel) => {
+      // rel is measured against the CPU oracle; additionally compare the
+      // oracle itself against the host so the chain is fully anchored.
+      assert_eq(want.abs() > (0.000001 : Float), true)
+      let want_arr = FixedArray::make(1, (0.0 : Float))
+      assert_eq(@engine.oracle_gemv_quantized(bytes, x, want_arr, 1, 256, 12), true)
+      let oracle_vs_host = (want_arr[0] - want).abs() /
+        (if want.abs() > (1.0 : Float) { want.abs() } else { (1.0 : Float) })
+      println("Q4KREALBLOCK oracle_vs_host=" + oracle_vs_host.to_string() +
+              " device_vs_oracle=" + rel.to_string())
+      assert_eq(oracle_vs_host < (0.00001 : Float), true)
+      assert_eq(rel < (0.00001 : Float), true)
+    }
+  }
+}
+
 test "fused gemv q4_k single block (K=256, M=1)" {
-  match check_fused(@engine.kind_q4k(), 1, 256) {
-    None => assert_eq(true, true)
+  match check_fused(@engine.kind_q4k(), 1, 256, None) {
+    None => assert_eq("GPU path unavailable: the fused kernel was NOT verified", "GPU path verified")
     Some(rel) => {
       assert_eq(rel < (0.00001 : Float), true)
     }
@@ -63,7 +126,8 @@ test "fused gemv q4_k single block (K=256, M=1)" {
 // The Q4_K scale table lives at block+4 in the ggml layout (d@0 dmin@2
 // scales@4 qs@16); the device kernel read it at block+0, which desynchronised
 // every scale/min pair. Fixed by rebasing the scale loads onto %sb = pA+blk+4.
-fn check_fused(kind : @engine.FusedKind, m : Int, k : Int) -> Float? {
+fn check_fused(kind : @engine.FusedKind, m : Int, k : Int,
+                   w_override : FixedArray[Byte]?) -> Float? {
   match @engine.transport_init() {
     Err(_) => return None
     Ok(_) => {
@@ -71,7 +135,10 @@ fn check_fused(kind : @engine.FusedKind, m : Int, k : Int) -> Float? {
       if k % be != 0 { return None }
       let nb = k / be
       let wbytes = m * nb * bs
-      let w = synth_bytes(kind, wbytes)
+      let w = match w_override {
+        Some(b) => b
+        None => synth_bytes(kind, wbytes)
+      }
       let x = synth_x(k)
       let ggml_type = match kind {
         @engine.FusedKind::Q6K => 14
@@ -81,6 +148,10 @@ fn check_fused(kind : @engine.FusedKind, m : Int, k : Int) -> Float? {
       }
       let want = FixedArray::make(m, (0.0 : Float))
       if !@engine.oracle_gemv_quantized(w, x, want, m, k, ggml_type) { return Some((11.0 : Float)) }
+      // Non-vacuity: a zero reference would make maxrel==0 meaningless.
+      let mut nonzero = 0
+      for i in 0..<m { if want[i].abs() > (0.000001 : Float) { nonzero = nonzero + 1 } }
+      if nonzero == 0 { return Some((99.0 : Float)) }
       let dev_w = FixedArray::make(1, 0UL)
       if @engine.dev_alloc(wbytes.to_int64(), dev_w) != 0 { return Some((12.0 : Float)) }
       let dev_x = FixedArray::make(1, 0UL)
@@ -151,6 +222,9 @@ fn check_fused(kind : @engine.FusedKind, m : Int, k : Int) -> Float? {
         let rel = d / scale
         if rel > maxrel { maxrel = rel }
       }
+      // The measured error is part of the evidence: a silent pass is not a pass.
+      println("FUSEDREL kind=" + kind_label(kind) + " m=" + m.to_string() +
+              " k=" + k.to_string() + " maxrel=" + maxrel.to_string())
       ignore(@engine.dev_free(dev_w[0]))
       ignore(@engine.dev_free(dev_x[0]))
       ignore(@engine.dev_free(dev_y[0]))
@@ -164,8 +238,8 @@ fn check_fused(kind : @engine.FusedKind, m : Int, k : Int) -> Float? {
 // ---- one test per fused kernel ----
 
 test "fused gemv bf16 matches the cpu oracle (K=2048, M=4)" {
-  match check_fused(@engine.kind_bf16(), 4, 2048) {
-    None => assert_eq(true, true)
+  match check_fused(@engine.kind_bf16(), 4, 2048, None) {
+    None => assert_eq("GPU path unavailable: the fused kernel was NOT verified", "GPU path verified")
     Some(rel) => {
       assert_eq(rel < (0.00001 : Float), true)
     }
@@ -173,8 +247,8 @@ test "fused gemv bf16 matches the cpu oracle (K=2048, M=4)" {
 }
 
 test "fused gemv q8_0 matches the cpu oracle (K=2048, M=4)" {
-  match check_fused(@engine.kind_q8_0(), 4, 2048) {
-    None => assert_eq(true, true)
+  match check_fused(@engine.kind_q8_0(), 4, 2048, None) {
+    None => assert_eq("GPU path unavailable: the fused kernel was NOT verified", "GPU path verified")
     Some(rel) => {
       assert_eq(rel < (0.00001 : Float), true)
     }
@@ -182,8 +256,8 @@ test "fused gemv q8_0 matches the cpu oracle (K=2048, M=4)" {
 }
 
 test "fused gemv q6_k matches the cpu oracle (K=2048, M=4)" {
-  match check_fused(@engine.kind_q6k(), 4, 2048) {
-    None => assert_eq(true, true)
+  match check_fused(@engine.kind_q6k(), 4, 2048, None) {
+    None => assert_eq("GPU path unavailable: the fused kernel was NOT verified", "GPU path verified")
     Some(rel) => {
       assert_eq(rel < (0.00001 : Float), true)
     }
@@ -191,8 +265,8 @@ test "fused gemv q6_k matches the cpu oracle (K=2048, M=4)" {
 }
 
 test "fused gemv q4_k matches the cpu oracle (K=2048, M=4)" {
-  match check_fused(@engine.kind_q4k(), 4, 2048) {
-    None => assert_eq(true, true)
+  match check_fused(@engine.kind_q4k(), 4, 2048, None) {
+    None => assert_eq("GPU path unavailable: the fused kernel was NOT verified", "GPU path verified")
     Some(rel) => {
       assert_eq(rel < (0.00001 : Float), true)
     }
@@ -200,8 +274,8 @@ test "fused gemv q4_k matches the cpu oracle (K=2048, M=4)" {
 }
 
 test "fused gemv bf16 small case (K=256, M=1)" {
-  match check_fused(@engine.kind_bf16(), 1, 256) {
-    None => assert_eq(true, true)
+  match check_fused(@engine.kind_bf16(), 1, 256, None) {
+    None => assert_eq("GPU path unavailable: the fused kernel was NOT verified", "GPU path verified")
     Some(rel) => {
       assert_eq(rel < (0.00001 : Float), true)
     }

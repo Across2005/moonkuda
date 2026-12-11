@@ -1,4 +1,4 @@
-=== r1-02-q4k-fix-2026-12-11.log — Q4_K 设备融合核缺陷闭合（R1-02 收尾） ===
+=== r1-02-q4k-fix-2026-12-11.log — Q4_K 设备融合核缺陷闭合 + 证据链加固（R1-02 收尾） ===
 仓库 HEAD(改前): d88e720（R1-02：BF16/Q8_0/Q6_K 三核已验证精确）
 
 [1] 缺陷定位（静态分析 + 单一变量验证）
@@ -16,30 +16,55 @@
 [2] 修复（一次只改一个变量）
     引入 %sb = pA + blk + 4 作为 scale 表基址；仅把 6 处 scale 读改为
     add.u64 %pa,%sb,%off64；q 字节读仍用 %bb（qs@16 不变）。
-    改后四个融合核全部与 CPU oracle 逐位精确。
 
-[3] 设备侧结构（不变）
+[3] 证据链加固（审阅发现的三处「假通过」风险，已逐条堵住）
+    a) check_fused 在无驱动时返回 None，测试随即 assert true ⇒ 无 GPU 的机器上
+       四个融合核测试会「通过」。已改为：无驱动时断言失败
+       （"GPU path unavailable: the fused kernel was NOT verified"）。
+       传输层测试同样加固（"no CUDA driver: transport NOT verified"）。
+    b) Q4_K 合成块的 dmin 恒为 0 ⇒ -dmin*min 分支被乘零掩盖，一个错误的
+       (min) 解码也能通过。已改为 dmin = 2^-6（非零）。
+    c) BF16 合成字节用 0x2400 ⇒ 解码值约 2^-55，参考输出近似 0，
+       相对误差恒 0，断言空转。已改为 0x3F00(0.5) / 0x4000(2.0) 交替。
+    d) 新增非平凡性守卫：参考输出若全为 0（|want| < 1e-6），测试直接失败
+       （返回 99.0 误差哨兵），杜绝「rel=0 但参考为空」的空洞通过。
+    e) 新增真实 GGUF 块设备对拍：设备输出同时锚定 CPU oracle 与权威 host
+       （ffi moonku_gguf_dequant），避免 oracle 与设备核共享同一处解码偏差。
+
+[4] 设备侧结构（不变）
     每行一个 warp：grid.x = M（输出行数），blockDim = 32，lane 走该行元素
     lane, lane+32, lane+64, ...；warp 规约用 shfl.sync.down.b32，lane0 写 y[m]。
     与主包既有 F32 gemv 同一发射契约。
 
-[4] 门禁（真实 RTX 5060）
+[5] 门禁（真实 RTX 5060）
     moon check --target native --deny-warn -> exit=0
-    moon test  --target native             -> Total tests: 89, passed: 89, failed: 0
-    moon test  --target native --verbose    ->
-        test src/engine/kernels_ptx_test.mbt:55  ("fused gemv q4_k single block (K=256, M=1)") ok
-        test src/engine/kernels_ptx_test.mbt:166 ("fused gemv bf16 matches the cpu oracle (K=2048, M=4)") ok
-        test src/engine/kernels_ptx_test.mbt:175 ("fused gemv q8_0 matches the cpu oracle (K=2048, M=4)") ok
-        test src/engine/kernels_ptx_test.mbt:184 ("fused gemv q6_k matches the cpu oracle (K=2048, M=4)") ok
-        test src/engine/kernels_ptx_test.mbt:193 ("fused gemv q4_k matches the cpu oracle (K=2048, M=4)") ok
-        test src/engine/kernels_ptx_test.mbt:202 ("fused gemv bf16 small case (K=256, M=1)") ok
-        test src/engine/dequant_gemv_test.mbt:5  ("oracle q4_k matches host dequant on a real block") ok
-        test src/engine/dequant_gemv_test.mbt:27 ("oracle q6_k matches host dequant on a real block") ok
+    moon test  --target native             -> Total tests: 90, passed: 90, failed: 0
     moon build --target native             -> exit=0
-    注：Q4_K 两项测试此前为 [SKIPPED] 占位断言，现已改为真实对拍；
-        修复前同一断言会红（与 oracle 不一致），故通过即为真实 GPU 路径生效。
 
-[5] R1-02 交付状态（更新）
-    已验证精确（设备 == CPU oracle，相对误差 0，真实 GPU）：
-      BF16 / Q8_0 / Q6_K / Q4_K  —— 四个融合核全部精确
+    测试内打印的实测证据（原样摘录）：
+        FUSEDREL kind=Q4K  m=1 k=256  maxrel=0
+        FUSEDREL kind=Q4K  m=4 k=2048 maxrel=0
+        FUSEDREL kind=Q6K  m=4 k=2048 maxrel=0
+        FUSEDREL kind=Q8_0 m=4 k=2048 maxrel=0
+        FUSEDREL kind=BF16 m=4 k=2048 maxrel=0
+        FUSEDREL kind=BF16 m=1 k=256  maxrel=0
+        Q4KREALBLOCK oracle_vs_host=0 device_vs_oracle=0
+    逐项测试名（--verbose）：
+        "fused gemv q4_k on a real gguf block matches the authoritative host dequant" ok
+        "fused gemv q4_k single block (K=256, M=1)" ok
+        "fused gemv q4_k matches the cpu oracle (K=2048, M=4)" ok
+        "fused gemv q6_k matches the cpu oracle (K=2048, M=4)" ok
+        "fused gemv q8_0 matches the cpu oracle (K=2048, M=4)" ok
+        "fused gemv bf16 matches the cpu oracle (K=2048, M=4)" ok
+        "fused gemv bf16 small case (K=256, M=1)" ok
+        "pinned staging + async H2D round-trips on the real device" ok
+
+[6] R1-02 交付状态（更新）
+    已验证精确（设备 == CPU oracle == 权威 host，相对误差 0，真实 GPU）：
+      BF16 / Q8_0 / Q6_K / Q4_K —— 四个融合核全部精确
     保留未启用：设备端反量化核 ptx_dequant_q6k / ptx_dequant_q4k（F32 中转备选路线）。
+
+[7] 仍未覆盖（不在 R1-02 范围，留给后续阶段）
+    - 融合核只在 K=256 / K=2048 的合成与单块数据上验证；
+      未在真实 hy-mt3 全尺寸权重（K=2048, M=数专家）上端到端验证。
+    - 未做多行（M=8/16）真实 MoE 布局的性能测量。

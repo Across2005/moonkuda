@@ -1,0 +1,47 @@
+=== p1-3-followup-2026-12-12.log — P1-0/P1-2 的复核更正与加固 ===
+
+[1] 更正：第 25 层不是「缺失的层」，是 MTP 层
+    早前证据（本文件 P1-0 段）写「三个 GGUF 变体都缺 blk.24，文件本身缺层」——**作废**。
+    fork 的 models/qwen35.cpp 给出正解：
+      * `case 24: type = n_embd == 1024 ? LLM_TYPE_0_8B : ...` ⇒ 0.8B 的 trunk 就是 24 层
+      * `nextn_flags(ml)` 分 trunk_flags / mtp_flags，`load_block_mtp(il)` 单独加载 MTP 块
+      * `is_recr_impl[i] = (i < hparams.n_layer()) && ((i+1) % full_attention_interval != 0)`
+        ⇒ 只有 trunk 层参与 recurrent 判定
+      * GGUF 的 `qwen35.nextn_predict_layers = 1` ⇒ 24 + 1 = 25，对上 block_count
+      * fork 注释：「MTP layers are dense attention-only and must be flagged non-recurrent」
+        与 recurrent_layers[24] = false 完全吻合
+    ⇒ block_count 是 n_layer_all（含 MTP），n_layer() = 24 是 trunk。**24 个 trunk 层是完整的**，
+      「文件缺层」的说法不成立，P1-9 的「token id 与 host 路径逐位相同」可以达成。
+      证据文件与 L14 §2.9.3 已同步更正。
+
+[2] 新查明：qwen35 的 gated attention 精确语义（P1-4 的设计输入）
+    fork models/qwen35.cpp 的 build_layer_attn：
+      * q 张量宽度 = n_embd_head_k * n_head * 2 = 256*8*2 = 4096（attn_q = [1024, 4096]）
+      * **按头交错**：头 h 的 q 在元素 [h*512, h*512+256)，gate 在 [h*512+256, h*512+512)
+        （由 ggml_view_3d 的 nb1 = esize*256*2 与 gate 视图 offset = esize*256 确定）
+      * attn_q_norm / attn_k_norm 是 head_dim=256 上的 RMS，只作用在 q / k 部分，rope 之前
+      * Q 与 K 都过 MRoPE（rope.dimension_sections=[11,11,10,0]，dimension_count=64，base 1e7）
+      * `attn_gated = attn_pregate * sigmoid(gate)`，在输出投影 wo 之前；wo = [2048, 1024]
+      * recurrent 层：attn_qkv_gate = [q(2048) | k(2048) | v(2048) | z(2048)] = 8192，
+        conv_dim = 6144，z = ssm_inner = 2048
+
+    **既有 src/block.mbt 对 0.8B 的注意力是错的，不可直接复用**：
+      real_inputs 取 attn_q.weight 的前 2048 行并当作 8 头 × 256 连续排列，
+      既没有按头拆出 gate，也没有施加 sigmoid(gate) 相乘。
+      在交错布局下，前 2048 行 = 头0.q、头0.gate、头1.q……连 q 本身也是错的。
+      它的 e2e-block 测试之所以 PASS，是因为 host 参考 ref_forward 用了同样的错误形状
+      —— **该 PASS 只证明「设备 = host 参考」，不证明「设备 = 模型」**。
+      ⇒ P1-4 必须按上表语义重写，并新增「对模型」的断言（与 llama.cpp oracle 的 token id 一致）。
+
+[3] P1-2 加固：字节精确性从 1 个张量扩到 3 个
+    原先只抽查 blk.0.ffn_gate.weight。现在抽查首张上传、末张上传与一个中层权重：
+        P1-2 VERIFY: token_embd.weight bytes=270172160 mismatches=0
+        P1-2 VERIFY: blk.23.attn_k_norm.weight bytes=1024 mismatches=0
+        P1-2 VERIFY: blk.0.ffn_gate.weight bytes=3899392 mismatches=0
+    token_embd 是最大张量（257.6 MiB）兼 LM head，单独覆盖它意义最大。
+
+[4] 门禁
+    moon check --target native --deny-warn -> exit=0
+    moon test  --target native             -> Total tests: 96, passed: 96, failed: 0
+    moon build --target native             -> exit=0
+    pwsh tools/verify_all.ps1              -> VERIFY-ALL: PASS

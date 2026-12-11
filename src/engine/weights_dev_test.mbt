@@ -58,29 +58,36 @@ test "P1-2: the whole 0.8B weight set reaches the device byte-exact" {
   // the whole model is 800,881,920 bytes of quantized payload
   assert_eq(w.total_bytes, 800881920)
 
-  // byte-exactness: read one tensor back from the device and compare with
-  // the file bytes, element by element
-  let probe = "blk.0.ffn_gate.weight"
-  match @engine.resident_get(w, probe) {
-    None => {
-      println("P1-2 FAIL: " + probe + " is not resident")
-      assert_eq(probe + " resident", probe + " not resident")
-      return
-    }
-    Some(rt) => {
-      let t = match @engine.gguf_tensor(m, probe) { Some(x) => x; None => return }
-      let n = @engine.tensor_bytes(t)
-      assert_eq(rt.bytes, n)
-      let filebuf = FixedArray::make(n, (0 : Byte))
-      assert_eq(@engine.read_tensor_bytes(m, t, filebuf), n)
-      let devbuf = FixedArray::make(n, (0 : Byte))
-      assert_eq(@engine.dev_read_bytes(rt.dev, devbuf, n.to_int64()), 0)
-      let mut diff = 0
-      for i in 0..<n {
-        if filebuf[i] != devbuf[i] { diff = diff + 1 }
+  // byte-exactness: probe the FIRST uploaded, the LAST uploaded and the
+  // LARGEST tensor, so the check covers the start, the end and the bulk of
+  // the upload rather than one arbitrary tensor
+  let probes = [
+    names[0],
+    names[names.length() - 1],
+    "blk.0.ffn_gate.weight",
+  ]
+  for probe in probes {
+    match @engine.resident_get(w, probe) {
+      None => {
+        println("P1-2 FAIL: " + probe + " is not resident")
+        assert_eq(probe + " resident", probe + " not resident")
+        return
       }
-      println("P1-2 VERIFY: " + probe + " bytes=" + n.to_string() + " mismatches=" + diff.to_string())
-      assert_eq(diff, 0)
+      Some(rt) => {
+        let t = match @engine.gguf_tensor(m, probe) { Some(x) => x; None => return }
+        let n = @engine.tensor_bytes(t)
+        assert_eq(rt.bytes, n)
+        let filebuf = FixedArray::make(n, (0 : Byte))
+        assert_eq(@engine.read_tensor_bytes(m, t, filebuf), n)
+        let devbuf = FixedArray::make(n, (0 : Byte))
+        assert_eq(@engine.dev_read_bytes(rt.dev, devbuf, n.to_int64()), 0)
+        let mut diff = 0
+        for i in 0..<n {
+          if filebuf[i] != devbuf[i] { diff = diff + 1 }
+        }
+        println("P1-2 VERIFY: " + probe + " bytes=" + n.to_string() + " mismatches=" + diff.to_string())
+        assert_eq(diff, 0)
+      }
     }
   }
   @engine.free_resident(w)

@@ -207,11 +207,29 @@
 ### 2.9.3 0.8B 模型事实（GGUF 直读，取代早前推导值）
 
 - **head_dim = 256**，来源是 GGUF 自己的 `attention.key_length` / `value_length`。**早前写的「embedding_length / head_count = 128」是错的** —— 该式只对标准 MHA 成立，本架构 query 投影比 head 维宽（`attn_q` = [1024, 4096] = 16×256，而 `attn_output` = [2048, 1024] = 8×256，Qwen3-Next gated attention 结构）。MKW1 快照头的 256 才是对的。
-- **层清单 = 24 层（blk.0–23）**，但 `block_count` 声明 25、`attention.recurrent_layers` 也有 25 个标志位：**第 25 层声明了却没有张量**。三个 0.8B GGUF 变体（Q8_0 / Q8_0-ollama40 / F16）**全部如此**，是模型文件本身缺层，不是单个变体的导出事故。前 24 层的张量派生分类与 `recurrent_layers[0..23]` **逐层一致**，故循环界取张量清单实测值 = 24，1 层差已被解释并记录。
+- **层清单 = 24 个 trunk 层（blk.0–23）**，而 `block_count` 声明 25、`attention.recurrent_layers` 也有 25 个标志位。**第 25 层是 MTP（多 token 预测）层，不是缺失的层**：fork 的 `qwen35.cpp` 里 `case 24: n_embd==1024 → LLM_TYPE_0_8B`（0.8B 的 trunk 就是 24 层），`nextn_flags` 把 trunk 与 MTP 分开加载，`is_recr_impl[i] = (i < hparams.n_layer()) && ...`（只有 trunk 层参与 recurrent 判定），GGUF 的 `nextn_predict_layers = 1` 对上 24+1=25，fork 注释亦明说 MTP 层是 dense attention-only、必须标记为非 recurrent（与 `recurrent_layers[24] = false` 吻合）。**⇒ 24 个 trunk 层是完整的，循环界取张量清单实测值 = 24。**
+  （早前证据文件里「文件缺第 25 层」的说法**已作废**，见 `docs/evidence/p1-0-reconcile-2026-12-12.log` 的更正段。）
 - 混合结构：**24 层全部含注意力路径**，其中 **18 层额外含 SSM 路径**，**6 层（L3/7/11/15/19/23）为纯注意力层**。
 - 权重总量 800,881,920 B（763.8 MiB）；每 token 权重流量 = 层 506 MiB + LM head 257.6 MiB = 763.8 MiB。
 - KV cache（head_dim=256 修正后）：每注意力层每 token 2(K,V)×2 kv head×256×2 B(fp16) = 2048 B，× 6 层 = 12,288 B/token。
 - GGUF 头有 **10.44 MiB**（tokenizer 词表在 metadata 里），头部读取必须按此尺寸分配；解析必须边界安全，越界返回 None 而非 panic。
+
+### 2.9.4 qwen35 gated attention 的精确语义（P1-4 的设计输入，来自 fork）
+
+fork `models/qwen35.cpp` 的 `build_layer_attn` 给出权威语义：
+
+| 项 | 事实 |
+|---|---|
+| q 张量宽度 | `n_embd_head_k * n_head * 2` = 256×8×2 = **4096**（`attn_q` = [1024, 4096]） |
+| **布局** | **按头交错**：头 h 的 q 在元素 `[h*512, h*512+256)`，其 gate 在 `[h*512+256, h*512+512)`（fork 用 `ggml_view_3d` 的 `nb1 = esize*256*2` 与 gate 视图的 `offset = esize*256` 确定） |
+| 归一化 | `attn_q_norm`（RMS，head_dim=256）只作用在 **q 部分**，rope 之前；`attn_k_norm` 同理只作用在 k |
+| rope | Q/K 都过 **MRoPE**，`rope.dimension_sections = [11,11,10,0]`，`rope.dimension_count = 64`，base 1e7 |
+| gate | `attn_gated = attn_pregate * sigmoid(gate)`，**在输出投影 `wo` 之前**；`wo` = [2048, 1024]（8×256 → 1024） |
+| recurrent 层 | `attn_qkv_gate` = [q(2048) \| k(2048) \| v(2048) \| z(2048)] = 8192；`conv_dim` = 6144，`z` = `ssm_inner` = 2048 |
+
+**⚠️ 既有 `src/block.mbt` 对 0.8B 的注意力是错的，不可直接复用**：`real_inputs` 取 `attn_q.weight` 的**前 2048 行**并当作 8 头×256 连续排列，既没有按头拆出 gate，也没有施加 `sigmoid(gate)` 相乘。在上面的交错布局下，前 2048 行 = 头 0 的 q、头 0 的 gate、头 1 的 q……所以它的 q 也是错的。其 e2e-block 测试之所以 PASS，是因为 host 参考 `ref_forward` 用了同样的错误形状 —— **该 PASS 只证明「设备 = host 参考」，不证明「设备 = 模型」**。
+
+⇒ P1-4 必须按上表的语义重新实现，并新增一条**对模型**（而非对 host 参考）的断言：设备注意力的 top-1 token id 必须与 llama.cpp oracle 一致。
 
 ## 3. 阶段顺序与依赖
 

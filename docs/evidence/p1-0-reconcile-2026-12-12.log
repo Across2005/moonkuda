@@ -20,8 +20,20 @@
     (2) 层清单：GGUF 声明 block_count = 25，attention.recurrent_layers 也有 25 个
         标志位（full-attention 在 3,7,11,15,19,23,24），但张量清单只带 24 个
         blk.* 层（0–23）——**第 25 层声明了却没有张量**。
-        三个 0.8B GGUF 变体（Q8_0 / Q8_0-ollama40 / F16）全部如此，
-        所以不是某个变体的导出事故，而是这份模型文件本身缺第 25 层。
+        三个 0.8B GGUF 变体（Q8_0 / Q8_0-ollama40 / F16）全部如此。
+
+        **【2026-12-12 复核更正】** 早先这里写成「这份模型文件本身缺第 25 层」——**这是错的**。
+        fork 的 qwen35.cpp 给出正解：block_count 是 **n_layer_all**（含 MTP 层），
+        而 **n_layer() = 24**（trunk 层数），第 25 层是 **MTP（多 token 预测）层**：
+          - `case 24: type = n_embd == 1024 ? LLM_TYPE_0_8B : ...` ⇒ 0.8B 的 trunk 就是 24 层
+          - `nextn_flags(ml)` 分出 trunk_flags / mtp_flags，`load_block_mtp(il)` 单独加载 MTP 块
+          - `is_recr_impl[i] = (i < hparams.n_layer()) && ...` ⇒ 只有 trunk 层参与 recurrent 判定
+          - GGUF 里的 `qwen35.nextn_predict_layers = 1` ⇒ 24 + 1 = 25，对上了
+          - fork 注释明说「MTP layers are dense attention-only and must be flagged non-recurrent」，
+            这与 recurrent_layers[24] = false 完全吻合
+        ⇒ **24 个 trunk 层是完整的，第 25 层是 MTP 层，它本来就不带 blk.* 张量。**
+          「文件缺层」的说法作废；P1-9 的「token id 与 host 路径逐位相同」是可以达成的。
+          本条更正同时把证据文件与 L14 §2.9.3 改掉。
         已核对：前 24 层的张量派生分类与 metadata 的 recurrent_layers[0..23]
         **逐层一致**（测试 recurrent_flags_agree 断言通过），
         故循环界取张量清单实测值 = 24，1 层差已被解释并记录。

@@ -102,7 +102,7 @@
 | L0-01 | 生产路径无驱动/初始化失败时非零码退出并打印原因，禁止回退 CPU | cmd | 用户拍板 |
 | L0-02 | 生产路径零 CPU 等价算子：host 不得出现与 op_layer 等价的标量实现 | read | 用户拍板 |
 | L0-03 | 数值不回归：新引擎与既有实现逐 token id 相同 | cmd | 既有 hy-mt3 口径 |
-| L0-04 | 权重零常驻：显存常驻不含权重张量；峰值 ≤ 空闲 − 512 MiB | cmd | 用户拍板（流过式） |
+| L0-04 | **分层驻留**：显存常驻含 token 无关权重（注意力+LM head+embedding）与热专家，其余权重经 RAM→PCIe 流过；峰值 ≤ 空闲 − 512 MiB | cmd | 用户 2026-12-12 拍板（分层驻留，推翻早前「零常驻」） |
 | L0-05 | 每断言完成即提交；证据落 `docs/evidence/` 带日期 | read | 既有纪律 |
 | L0-06 | 门禁全绿：check --deny-warn / test / build / verify_all | cmd | 既有纪律 |
 | L0-07 | 旧代码先归档再下线（`docs/archive/<日期>/`），不删除 | read | AGENTS.md 硬规则 5 |
@@ -136,7 +136,7 @@
 
 | # | 断言 | 通道 |
 |---|---|---|
-| R3-01 | 权重零常驻：显存常驻不含权重张量（仅激活+KV+slot 环）；峰值 ≤ 空闲 − 512 MiB | cmd（显存映射埋点 + nvidia-smi 采样） |
+| R3-01 | **分层驻留**：Tier 0 = token 无关权重常驻显存（hy-mt3 为注意力 732 MiB + LM head 472 MiB + embedding 472 MiB = 1.64 GiB）；Tier 1 = 热专家显存 LRU；Tier 2 = 主机 RAM LRU（原始量化字节）；Tier 3 = NVMe。每 token 跨 PCIe 字节 = Tier 0/1 未命中部分。峰值 ≤ 空闲 − 512 MiB | cmd（显存映射埋点 + nvidia-smi 采样） |
 | R3-02 | 有序调度：每层专家按 ID 升序去重后上传/计算/累加；上传序 == 计算序 == 累加序；单 stream 无 atomics | cmd（事件序日志断言单调） |
 | R3-03 | 跨层预取：层 L 计算期间层 L+1 的权重已进入 staging（时间戳交错） | cmd |
 | R3-04 | 槽位环：单次设备端权重分配 ≤ 256 MiB；K×slot ≤ 256 MiB | cmd |
@@ -171,23 +171,31 @@
 - L2-01：申报书表述是否「先说结论、无防御性措辞」。
 - L2-02：ArchSpec 的抽象是否足以支撑 qwen4exp 接入（不阻塞 hy_v3，但需人工判断扩展成本）。
 
+## 2.8 2026-12-12 拍板：三项设计决策（推翻早前口径）
+
+| 决策 | 内容 | 对本文档的影响 |
+|---|---|---|
+| **分层驻留**（推翻「权重零常驻」） | token 无关权重（注意力 + LM head + embedding）常驻显存，热专家显存 LRU，其余经 RAM→PCIe 流过 | L0-04 与 R3-01 已改为分层驻留口径；hy-mt3 每 token 跨 PCIe 字节由 2.50 GB 降到 1.15 GB（专家部分） |
+| **0.8B 先行** | 先打通 0.8B 全驻留纯 GPU 路径（权重 763.8 MiB 可全驻显存），再做 30B 流式供给链 | 阶段顺序由「先 R1 算子层 → R2 统一层循环 → R3 流式」改为「**P1 = 0.8B 全驻留（§3.1 P1-0..P1-9）**，P2 = hy-mt3 分层驻留」 |
+| **「GPU 算完写盘」的落点** | 只用于 prefill 批量化（一次权重 pass 算 N token）与 KV cache 落盘（长上下文）；decode 路径不落盘 | 新增 P1-8（prefill 批量化）与 KV 落盘要求；§2.6 已记录「decode 每 token 落盘 logits」被否决及其理由 |
+
 ## 3. 阶段顺序与依赖
+
+> **权威路径以 canonical `plan.md` 为准**（P1-0..P1-9 / P2-1..P2-8 / P3-1..P3-4 的逐条 Pass 条件在那里）。本节只给阶段关系与理由。
 
 | 阶段 | 内容 | 依赖 | 产出 |
 |---|---|---|---|
-| **P0**（本轮） | 消解蓝图冲突口径（OQ-1）；R1-03/04 算子层接线与真实权重端到端 | — | `src/engine/op_layer.mbt` 扩展 + `weights_dev.mbt` 雏形 |
-| P1 | R2 ArchSpec + 统一层循环（hy_v3），含 LM head 与路由 logits 设备化 | P0 | `arch_spec.mbt` / `tensor_names.mbt` / `layer_exec.mbt` |
-| P2 | R3 流式权重面：RAM LRU + pinned + slot 环 + 跨层预取 + 有序调度 | P1 | `weights_dev.mbt` 完善 + 埋点 |
-| P3 | R4 引擎入口 + 服务面切换 | P2 | `engine.mbt` + service 改指 |
-| P4 | R5 归档下线 + 申报书更新 + 门禁收口 | P3 | `docs/archive/` + 申报书 |
+| **P1** | **0.8B 全驻留纯 GPU 路径**：P1-0 三件对账（设备带宽 W / 层清单对账 / head_dim 断言）→ ArchSpec+qwen35 张量名 → GGUF Q8_0 原始字节驻留显存 → 设备端 KV+SSM 状态 → 设备端注意力 → 设备端 SSM step → 设备端 LM head → 统一层循环与生成入口 → prefill 批量化 → 端到端验收 | — | `src/engine/{gguf,arch_spec,tensor_names,weights_dev,ssm_dev,attn_dev,lmhead_dev,layer_exec,engine}.mbt` |
+| **P2** | **hy-mt3 30B 分层驻留**：RAM LRU + pinned staging + slot 环 + 跨层预取 + 有序调度 + Tier 0 常驻 + 设备端 MoE 路由 + KV 落盘 | P1 | `src/engine/weights_dev.mbt` 完善 + `src/engine/moe_dev.mbt` + 埋点 |
+| **P3** | 服务面切换（`engine_scope=device-resident` / `device-stream`）+ 旧前向归档下线 + 申报书更新 + 门禁收口 | P2 | `docs/archive/` + 申报书 + `src/engine/engine.mbt` 接管服务 |
 
-**为什么 P0 单独存在**：R1 已造出设备算子，但生产路径零接入。**先证明「设备算子接真实权重仍然精确」（R1-03c），再谈架构抽象**，否则 ArchSpec 会建立在一个未经真实权重验证的算子层之上。
+**为什么 P1-0 阻塞其余全部步骤**：显存带宽 W 未实测 ⇒ 所有 tok/s 上界没有依据；层清单 `block_count=25` 与实测 24 层不一致 ⇒ 层循环界可能错（静默漏层）；head_dim 128/256 冲突 ⇒ GQA 组映射可能全错。三者都是「错了但不会报错」的错误，必须先钉死。
 
-**为什么 P1 在 P2 之前**：层循环决定「哪些张量、什么顺序」被请求，权重面才据此设计 staging 槽位与预取深度。反序会返工。
+**为什么 0.8B 在 hy-mt3 之前**：0.8B 的 763.8 MiB 权重能全驻显存，供给链退化为零 PCIe 流量，能最快兑现「GPU 真的快」并把设备端算子（注意力/SSM/LM head/KV）一次验证干净；hy-mt3 的流式供给链可以复用这些算子，只多了权重调度层。
 
 **为什么 P3 在 P2 之后**：服务面切换前旧路径始终可用；P2 的 TPOT 数字是 P3 的验收依据。
 
-**并行可能性**：P1 的 `arch_spec.mbt`/`tensor_names.mbt`（纯数据定义）与 P0 的 `op_layer.mbt`（接口）写入域互斥，可并行。
+**并行可能性**：P1 的 `arch_spec.mbt`/`tensor_names.mbt`（纯数据定义）与 `weights_dev.mbt`（设备驻留）写入域互斥，可并行。
 
 ### 3.1 分步验收（每步一句 Pass，末步恒为 Verify）
 

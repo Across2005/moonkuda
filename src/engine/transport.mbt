@@ -123,6 +123,11 @@ pub fn event_record(e : UInt64, stream : UInt64) -> Int {
   @ffi.moonku_cu_event_record(e, stream)
 }
 
+///| Write raw bytes to the device (synchronous).
+pub fn dev_write_bytes(dev : UInt64, src : FixedArray[Byte], bytes : Int64) -> Int {
+  @ffi.moonku_cu_memcpy_h2d_bytes(dev, src, bytes)
+}
+
 ///| Read raw bytes back from the device (used to verify that the bytes that
 ///| arrived are the bytes that were sent).
 pub fn dev_read_bytes(dev : UInt64, out : FixedArray[Byte], bytes : Int64) -> Int {

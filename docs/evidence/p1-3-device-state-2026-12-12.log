@@ -1,0 +1,41 @@
+=== p1-3-device-state-2026-12-12.log — P1-3 设备端运行时状态（KV cache + SSM 状态） ===
+仓库 HEAD(改前): 5e5c87d（P1-2 权重常驻）
+
+[1] 交付内容
+    src/engine/state_dev.mbt      设备端状态分配：6 个注意力层的 KV cache、
+                                  18 个 recurrent 层的卷积环 + delta 状态
+    src/engine/state_dev_test.mbt P1-3 断言（形状、尺寸、逐字节回读）
+    src/engine/transport.mbt      新增 dev_write_bytes（设备原始字节写入）
+    ffi/ffi.mbt                   对应 extern（与 F32 变体同一 C 入口）
+
+[2] 实测输出
+        P1-3 STATE: kv_layers=6 (stride=1024 f32/token, capacity=4096)
+                   conv_layers=18 (ring=24576 f32)
+                   delta_layers=18 (state=262144 f32) total_bytes=121307136
+        P1-3 KVSLOT: mismatches=0
+
+[3] 状态尺寸（与 host 侧 src/ssm.mbt 的实现逐式对齐，不是另算的）
+    conv_dim  = 2*group_count*state_size + time_step_rank*state_size
+              = 2*16*128 + 16*128 = 6144
+    conv ring = conv_kernel * conv_dim = 4 * 6144 = 24576 f32
+    delta     = value_heads * state_size * state_size = 16*128*128 = 262144 f32
+    KV stride = 2(K,V) * kv_heads * head_dim = 2*2*256 = 1024 f32 / token / 注意力层
+    每个 recurrent 层状态 = (24576 + 262144) * 4 B = 1.15 MB；18 层共 20.6 MB
+    4096 token 的 KV cache 共 96 MiB
+
+[4] 为什么状态必须在设备上
+    若 KV cache 与 SSM 状态留在 host，每层每 token 都要把状态上传一次——
+    正是分层驻留要消除的那种搬运。18 个 recurrent 层的 delta 状态每层每 token
+    1 MiB，48 层合计就是每 token 数十 MiB 的纯搬运开销。
+
+[5] 本轮修掉的一处越界
+    测试里向设备写 KV 槽位时传了 4096 字节，而 host 端数组只有 1024 字节，
+    C 侧 memcpy 因此越界读 host 内存 → 进程崩（0xc0000409）。
+    改为按数组实际长度传字节数。这类错误在 MoonBit 侧没有边界检查，
+    所以字节数必须由调用方自己保证。
+
+[6] 门禁
+    moon check --target native --deny-warn -> exit=0
+    moon test  --target native             -> Total tests: 96, passed: 96, failed: 0
+    moon build --target native             -> exit=0
+    pwsh tools/verify_all.ps1              -> VERIFY-ALL: PASS

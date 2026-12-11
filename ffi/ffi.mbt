@@ -53,6 +53,11 @@ pub extern "C" fn moonku_cu_memcpy_d2h_async(dst : FixedArray[Float], src : UInt
 #borrow(dst)
 pub extern "C" fn moonku_cu_memcpy_d2h_bytes(dst : FixedArray[Byte], src : UInt64, bytes : Int64) -> Int = "moonku_cu_memcpy_d2h_bytes"
 
+///| Copy raw bytes to the device (synchronous). The C entry point is the same
+///| one the F32 variant uses; only the host-side element type differs.
+#borrow(src)
+pub extern "C" fn moonku_cu_memcpy_h2d_bytes(dst : UInt64, src : FixedArray[Byte], bytes : Int64) -> Int = "moonku_cu_memcpy_h2d"
+
 ///| Device-to-device copy on a stream. Used to measure the device memory bus
 ///| (the W bandwidth the residency budget is sized against) and to re-lay out
 ///| resident weights on device without a host round-trip.

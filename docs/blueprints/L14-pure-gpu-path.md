@@ -42,11 +42,40 @@
 | **LM head 整个 vocab×dim 点积在 host CPU**，且每 token 从磁盘 fread + 逐块反量化 | `ffi/moonkuda_stub.c:2447` `moonku_gguf_lm_head`；`src/hy_v3.mbt:468` | 该 C 函数只做文件 IO 与标量累加，无任何 CUDA 调用 |
 | 专家权重按需反量化在 host | `ffi/moonkuda_stub.c:2409` `moonku_gguf_dequant_expert`；`src/lazy_weights.mbt:205` | 同上 |
 | 注意力权重逐层反量化在 host | `src/lazy_weights.mbt:184` `moonku_gguf_dequant` | 同上 |
-| 六条前向全部无 GPU 调用 | `src/{full_forward,hy_v3,qwen4exp,gemma4,ssm,moe}.mbt` | `ku_launch` 在这 6 个文件中零命中 |
+| 六条前向全部无 GPU 调用 | `src/{full_forward,hy_v3,qwen4exp,gemma4,ssm,moe}.mbt` | `ku_launch|moonku_cu_` 在这 6 个文件中的实测命中数 **全为 0**（2026-12-11 逐文件复核） |
 | KV cache 在 host | `src/hy_v3.mbt` KV 缓冲 | host 侧分配 |
 | 路由 top-k 在 host，且需读回 logits | `src/hy_v3.mbt:88-98` | 计划允许（读回 128 float），但不得夹带等价标量 GEMV |
 
-**结论**：R1 已把「设备算子」造出来，但**没有任何一条生产前向把它接上**。所以当前 `bench` 的 0.294 tok/s 与 `MOONKUDA_FORCE_SIM=1` 的 0.307 tok/s 几乎相同 —— GPU 对生产吞吐零贡献。这是推进路径的起点，也是唯一真正要解决的问题。
+**结论**：R1 已把「设备算子」造出来，但**没有任何一条生产前向把它接上**。
+
+**今日实测（2026-12-11，qwen08b-full.bin，8 token，1 round，同一构建）**：
+
+| 档位 | tok/s | ms/token | 有效带宽 | first_token_ids |
+|---|---|---|---|---|
+| GPU 可用（默认） | **0.14035** | 7125 | 0.422 GB/s | [15,1,198,2,3] |
+| `MOONKUDA_FORCE_SIM=1`（强制 CPU） | **0.14152** | 7066 | 0.426 GB/s | [15,1,198,2,3] |
+
+GPU 档比强制 CPU 档**还慢 0.8%**，token id 完全相同 —— 这是「生产路径零 GPU 执行」的决定性证据：**GPU 对生产吞吐的贡献为零，且强制 CPU 并不慢**。0.42 GB/s 的有效带宽也正是 host F32 访存的量级，不是任何 GPU 路径的量级。
+
+> 口径更正：早前记录过的「0.294 vs 0.307 tok/s」来自更早的构建与不同权重档，已被本次同构建对照测量取代。**后续一切吞吐结论以本表为准**。
+
+### 1.2.1 权重字节实测（hy-mt3，GGUF 直读，2026-12-11）
+
+权威来源：`models/moe/hy-mt3-30b-a3b-q4km.gguf`（19,502,694,048 字节，766 个张量，arch=hy_v3）。
+
+| 项 | 形态 | 字节 | 每 token 流量 |
+|---|---|---|---|
+| `output.weight`（LM head） | [2048, 120832] BF16 | 494,927,872（472 MiB） | **472 MiB**（每 token 必算） |
+| `token_embd.weight` | [2048, 120832] BF16 | 494,927,872（472 MiB） | 首次 embedding 1 次 |
+| 每 MoE 层全部 128 专家（gate+up Q4_K / down Q6_K） | 3 张量 | 391,643,136（374 MiB） | 每专家 3,059,712 B × 8 专家 × 47 层 = **1.07 GiB** |
+| 每层注意力权重（q Q6_K / k,v Q8_0 / output Q6_K） | 4 张量 | 15,990,784（15.3 MiB） | × 47 层 = **717 MiB** |
+
+**修正后的每 token 权重流量** = 专家 1.07 GiB + 注意力 717 MiB + LM head 472 MiB ≈ **2.96 GB**
+（早前流量表的 2.49 GB/token **未含 LM head**，本表以 GGUF 实测为准。）
+
+**这组数字的含义**：按 PCIe Gen5 x8 ≈31.5 GB/s 口径，单 token 光搬权重就需 ≈94 ms；
+按显存 179.2 GB/s 口径需 ≈16.5 ms。**因此「纯 GPU」的收益不在算子本身，而在把这条
+搬运流水线做到有序、重叠、且不被 host 反量化拖慢** —— 这正是 R3 的重心。
 
 ### 1.3 口径澄清：什么算「纯 GPU」
 - **算子数学 100% 在设备**：attention / FFN / 路由 logits / 采样 / 反量化全部在设备执行。
@@ -75,7 +104,7 @@
 |---|---|---|
 | R1-03a | op_layer 暴露统一 op 接口；每个 op 有 CPU oracle 孪生且各有单测 | cmd |
 | R1-03b | 设备 GEMV 批量：M=8（MoE 路由宽度）一次 launch，结果与 CPU oracle 最大相对误差 ≤1e-5 | cmd（真实 GPU） |
-| R1-03c | **真实权重端到端**：从真实 hy-mt3 GGUF 取一个专家（Q4_K/Q6_K 各一），设备融合 GEMV 结果与 `moonku_gguf_dequant` 权威 host 逐值一致（≤1e-5），非仅合成块 | cmd |
+| R1-03c | **真实权重端到端**：从真实 hy-mt3 GGUF（`models/moe/hy-mt3-30b-a3b-q4km.gguf`，19,502,694,048 字节）取一个专家（Q4_K/Q6_K 各一），设备融合 GEMV 结果与 `moonku_gguf_dequant` 权威 host 逐值一致（≤1e-5），非仅合成块 | cmd |
 | R1-03d | 设备 GEMV 吞吐 ≥ 内存带宽口径的 50%（即单专家 2.83 MiB 权重反量化+点积的设备耗时 ≤ 理论值 2 倍） | cmd（计时埋点） |
 | R1-04 | LM head 设备化前置：vocab×dim 点积可在设备执行（分块 + 设备侧融合 GEMV），host 不再逐 token 读磁盘算点积 | cmd |
 | R1-05 | 既有 9 个 PTX kernel 行为不变（回归不退） | cmd |
@@ -152,8 +181,16 @@
 
 ## 4. Open questions（不阻塞开工，交付时一并上报）
 
-- **OQ-1**：两份蓝图口径冲突（L13 §3.4「注意力权重常驻显存」vs canonical plan「权重零常驻」）。**若被回答就会改变 R3 全部断言**。建议：以 canonical plan 为准，改写 L13 §3.4 并加指针。
-- **OQ-2**：LM head（vocab×dim，hy-mt3 约 1.4 GB 量化）是**每 token 都要算**的最大单点。它走「每次从 RAM 流到设备再算」还是「分块常驻设备」？前者符合流过式但每 token 传 1.4 GB（PCIe 口径 ≈44 ms），后者违背 L0-04。建议前者，并把 LM head 纳入 R3-01 的「不含权重」统计，但**必须**在 R3-07 的 TPOT 预算里显式计入这 44 ms（现有 2.49 GB/token 流量表已含注意力 1.38 GB，但 LM head 的 1.4 GB 是否计入需复核）。
+- **OQ-1（已于 2026-12-11 处置）**：两份蓝图口径冲突（L13 §3.4「注意力权重常驻显存」vs canonical plan「权重零常驻」）。**处置**：以 canonical plan 为准，L13 §3.4 的 R3-02 已标注作废并指向本文件，L13 顶部已加口径优先级指针，L13 §2 表格的注意力权重行与专家字节数已按 GGUF 实测更新。**冲突已消除，R3 断言不再有第二种口径**。
+- **OQ-2**：LM head 是**每 token 都要算**的最大单点。其形态由 GGUF 实测确定：
+  `output.weight` = **[2048, 120832]，ggml type 30 (BF16)，494,927,872 字节（472 MiB）**。
+  它走「每次从 RAM 流到设备再算」还是「分块常驻设备」？前者符合流过式但每 token 传 472 MiB
+  （PCIe Gen5 x8 ≈31.5 GB/s 口径 ≈15 ms），后者违背 L0-04（但 472 MiB 相对 6.9 GiB 空闲显存是可行的）。
+  **建议**：按用户拍板的流过式走「流到设备算」，并把 LM head 的 472 MiB/token **显式计入**
+  R3-07 的 TPOT 预算 —— 早前流量表的 2.49 GB/token 未含此项（该表按 47 层注意力+专家计，
+  未含 LM head），修正后每 token 流量 ≈ 2.49 GB + 0.47 GB ≈ **2.96 GB**。
+  （注意：`ffi/moonkuda_stub.c:2445` 注释里的「1.4GB table」是旧 Q6_K 口径，与当前
+  BF16 实测 472 MiB 不符，以 GGUF 实测为准。）
 - **OQ-3**：路由 top-k 在 host（读回 128 float）是 plan 允许的例外，但「读回再选」本身有同步开销（每层一次 D2H + stream sync ≈ 47 次/token）。是否允许把 top-k 也放设备（设备端 top-8）？这会改变 R2-07 的断言措辞。
 - **OQ-4**：qwen4exp 的 HC/PLE 接入排在 P1 之后独立阶段，是否与 P2 并行取决于 P1 的实际抽象成本。
 

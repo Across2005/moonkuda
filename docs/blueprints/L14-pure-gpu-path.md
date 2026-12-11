@@ -48,16 +48,18 @@
 
 **结论**：R1 已把「设备算子」造出来，但**没有任何一条生产前向把它接上**。
 
-**今日实测（2026-12-11，qwen08b-full.bin，8 token，1 round，同一构建）**：
+**今日实测（2026-12-11，qwen08b-full.bin，8 token/轮，3 轮取中位数，同一构建）**：
 
-| 档位 | tok/s | ms/token | 有效带宽 | first_token_ids |
+| 档位 | 3 轮实测 tok/s | 中位数 | ms/token | first_token_ids |
 |---|---|---|---|---|
-| GPU 可用（默认） | **0.14035** | 7125 | 0.422 GB/s | [15,1,198,2,3] |
-| `MOONKUDA_FORCE_SIM=1`（强制 CPU） | **0.14152** | 7066 | 0.426 GB/s | [15,1,198,2,3] |
+| GPU 可用（默认） | 0.08182 / 0.08154 / 0.08461 | **0.08182** | 12222 | [15,1,198,2,3] |
+| `MOONKUDA_FORCE_SIM=1`（强制 CPU） | 0.09125 / 0.08351 / 0.08733 | **0.08733** | 11451 | [15,1,198,2,3] |
 
-GPU 档比强制 CPU 档**还慢 0.8%**，token id 完全相同 —— 这是「生产路径零 GPU 执行」的决定性证据：**GPU 对生产吞吐的贡献为零，且强制 CPU 并不慢**。0.42 GB/s 的有效带宽也正是 host F32 访存的量级，不是任何 GPU 路径的量级。
+两组 token id 完全相同；GPU 档中位数与强制 CPU 档**在噪声范围内重合（方向为 GPU 略慢 6.3%，而轮间波动本身达 12%）**。有效带宽仅 0.25–0.27 GB/s，正是 host F32 访存的量级，不是任何 GPU 路径的量级。
 
-> 口径更正：早前记录过的「0.294 vs 0.307 tok/s」来自更早的构建与不同权重档，已被本次同构建对照测量取代。**后续一切吞吐结论以本表为准**。
+**结论**：**GPU 对生产吞吐的贡献为零，且强制 CPU 并不慢**。这是「生产路径零 GPU 执行」的直接证据 —— 判定依据是「GPU 档不优于强制 CPU 档」这一方向性事实，**不依赖两档之间那 6% 的具体差值**（轮间噪声 ±12% 已覆盖该差值）。
+
+> 口径更正：早前记录过的「0.294 vs 0.307 tok/s」来自更早的构建与不同权重档；本表的 3 轮中位数取代它们。**后续一切吞吐结论以本表为准，且任何 GPU-vs-CPU 对照必须多轮取中位数**。
 
 ### 1.2.1 权重字节实测（hy-mt3，GGUF 直读，2026-12-11）
 
@@ -66,16 +68,20 @@ GPU 档比强制 CPU 档**还慢 0.8%**，token id 完全相同 —— 这是「
 | 项 | 形态 | 字节 | 每 token 流量 |
 |---|---|---|---|
 | `output.weight`（LM head） | [2048, 120832] BF16 | 494,927,872（472 MiB） | **472 MiB**（每 token 必算） |
-| `token_embd.weight` | [2048, 120832] BF16 | 494,927,872（472 MiB） | 首次 embedding 1 次 |
-| 每 MoE 层全部 128 专家（gate+up Q4_K / down Q6_K） | 3 张量 | 391,643,136（374 MiB） | 每专家 3,059,712 B × 8 专家 × 47 层 = **1.07 GiB** |
-| 每层注意力权重（q Q6_K / k,v Q8_0 / output Q6_K） | 4 张量 | 15,990,784（15.3 MiB） | × 47 层 = **717 MiB** |
+| `token_embd.weight` | [2048, 120832] BF16 | 494,927,872（472 MiB） | 仅首次 embedding 用 1 次 |
+| 每 MoE 层全部 128 专家（gate+up Q4_K / down Q6_K） | 3 张量 | 391,643,136（373.5 MiB） | 每专家 3,059,712 B × 8 专家 × **47 个 MoE 层** = **1,150,451,712 B（1097 MiB）** |
+| 每层注意力权重（q Q6_K / k,v Q8_0 / output Q6_K） | 4 张量 | 15,990,784（15.25 MiB） | × **48 层**（含 dense 层 0，它也有注意力） = **767,557,632 B（732 MiB）** |
+| 层 0 的 dense FFN（gate/up/down BF16） | 3 张量 | 84,934,656（81 MiB） | **81 MiB**（每 token 必算） |
 
-**修正后的每 token 权重流量** = 专家 1.07 GiB + 注意力 717 MiB + LM head 472 MiB ≈ **2.96 GB**
-（早前流量表的 2.49 GB/token **未含 LM head**，本表以 GGUF 实测为准。）
+**每 token 权重流量合计 = 1,150,451,712 + 767,557,632 + 84,934,656 + 494,927,872 = 2,497,871,872 B ≈ 2.50 GB**
 
-**这组数字的含义**：按 PCIe Gen5 x8 ≈31.5 GB/s 口径，单 token 光搬权重就需 ≈94 ms；
-按显存 179.2 GB/s 口径需 ≈16.5 ms。**因此「纯 GPU」的收益不在算子本身，而在把这条
-搬运流水线做到有序、重叠、且不被 host 反量化拖慢** —— 这正是 R3 的重心。
+> 口径提示：早前流量表写「2.49 GB/token」，**数值巧合但构成完全不同** —— 它把注意力算成 1.38 GB（实测 732 MiB）且**漏掉了 LM head 472 MiB 与 dense 层 81 MiB**。两者误差方向相反才凑到相近的总数。本表以 GGUF 直读为准。
+
+**层数事实**：`blk.*` 索引为 0–47 共 **48 层**；层 0 为 dense（有 `ffn_gate/up/down`、无专家），层 1–47 为 MoE（16 个张量/层）。
+
+**这组数字的含义**：按 PCIe Gen5 x8 ≈31.5 GB/s 口径，单 token 光搬权重就需 ≈79 ms；
+按显存 179.2 GB/s 口径需 ≈13.9 ms（@300 GB/s 口径 ≈8.3 ms）；按 NVMe 0.81 GB/s 则需 ≈3.08 s。
+**因此「纯 GPU」的收益不在算子本身，而在把这条搬运流水线做到有序、重叠、且不被 host 反量化拖慢** —— 这正是 R3 的重心。
 
 ### 1.3 口径澄清：什么算「纯 GPU」
 - **算子数学 100% 在设备**：attention / FFN / 路由 logits / 采样 / 反量化全部在设备执行。
@@ -179,6 +185,37 @@ GPU 档比强制 CPU 档**还慢 0.8%**，token id 完全相同 —— 这是「
 
 **并行可能性**：P1 的 `arch_spec.mbt`/`tensor_names.mbt`（纯数据定义）与 P0 的 `op_layer.mbt`（接口）写入域互斥，可并行。
 
+### 3.1 分步验收（每步一句 Pass，末步恒为 Verify）
+
+- [ ] **步骤 P0-1**：扩展 `src/engine/op_layer.mbt` 为统一 op 接口，并为每个 op 补 CPU oracle 孪生与单测
+      Pass：`moon test --target native` 全过，且 op 数量 ≥ 6（gemv / rmsnorm / rope / silu / softmax / attention 路由）
+- [ ] **步骤 P0-2**：设备融合 GEMV 以 M=8（MoE 路由宽度）单次 launch 跑通
+      Pass：测试内打印 `FUSEDREL kind=<K> m=8 k=2048 maxrel=0`，且 `maxrel` < 1e-5
+- [ ] **步骤 P0-3**：从真实 `hy-mt3-30b-a3b-q4km.gguf` 取 Q4_K 与 Q6_K 专家各一，设备融合 GEMV 对拍权威 host
+      Pass：测试输出 `REALEXPERT q4k=<rel> q6k=<rel>`，两值均 < 1e-5（**必须来自真实文件，不得用合成块**）
+- [ ] **步骤 P0-4**：实现 LM head 的设备化路径（vocab 分块 + 设备融合 GEMV），host 不再逐 token 读磁盘算点积
+      Pass：`moonku_gguf_lm_head` 在新引擎路径中零命中（grep 命中数 = 0），且 token id 与既有实现一致
+- [ ] **步骤 P1-1**：写 `arch_spec.mbt`（hy_v3 全部结构要素数据化）与 `tensor_names.mbt`（模板+别名解析）
+      Pass：ArchSpec 字段断言测试全过（48 层、dim2048、32/4 头、hd128、128/8 专家、rope 11158840、NEOX、sigmoid+bias）
+- [ ] **步骤 P1-2**：写 `layer_exec.mbt` 统一层循环（dense 与 moe 同一条循环）
+      Pass：`grep -c '层循环定义点' ` 结果 = 1，且 ≥6 token 的 token id 序列与既有 `hy_v3.mbt` 逐位相同
+- [ ] **步骤 P1-3**：路由 logits 与层激活全部留在设备（host 只读回 128 float 做 top-k）
+      Pass：埋点显示 host 侧层激活数组数 = 0，路由 logits 的 GEMV 在设备执行
+- [ ] **步骤 P2-1**：实现 `weights_dev.mbt` 的 RAM LRU（缓存原始量化字节）+ pinned staging + slot 环
+      Pass：埋点显示稳态每 token 磁盘读 ≤ 0.2 GB（当前 2.50 GB），单次设备端分配 ≤ 256 MiB
+- [ ] **步骤 P2-2**：实现跨层预取与有序调度（专家 ID 升序去重 → 按序上传/计算/累加，单 stream 无 atomics）
+      Pass：事件序日志断言「上传序 == 计算序 == 累加序」且 ID 升序单调；H2D 有效带宽 ≥ 22 GB/s
+- [ ] **步骤 P3-1**：写 `engine.mbt` 统一生成入口，服务面切到 `engine_scope=device-stream`
+      Pass：无 GPU 时非零码退出并打印原因；`engine_scope` 字段如实为 `device-stream`
+- [ ] **步骤 P3-2**：GPU 档 vs 强制 CPU 档对照（各 3 轮取中位数）
+      Pass：**GPU 档中位数 ≥ 强制 CPU 档中位数 × 2**（当前为 0.94×，即 GPU 零贡献）
+- [ ] **步骤 P4-1**：旧前向归档到 `docs/archive/<日期>/`（保留不删），服务只走新引擎
+      Pass：`grep` 层循环定义点 = 1；归档目录含旧文件与 SHA256 清单
+- [ ] **步骤 P4-2**：申报书更新为新引擎实测数据，删除旧 host-only 口径
+      Pass：申报书中的 tok/s 与 R3-07 实测为同一次测量同一口径；无第二套数字
+- [ ] **步骤 V（恒有）**：跑完整验证入口
+      Pass：`moon check --target native --deny-warn` exit 0；`moon test --target native` 全过且测试数不回退；`moon build --target native` exit 0；`pwsh tools/verify_all.ps1` 输出 `VERIFY-ALL: PASS`；`docs/evidence/` 有本次带日期的证据日志
+
 ## 4. Open questions（不阻塞开工，交付时一并上报）
 
 - **OQ-1（已于 2026-12-11 处置）**：两份蓝图口径冲突（L13 §3.4「注意力权重常驻显存」vs canonical plan「权重零常驻」）。**处置**：以 canonical plan 为准，L13 §3.4 的 R3-02 已标注作废并指向本文件，L13 顶部已加口径优先级指针，L13 §2 表格的注意力权重行与专家字节数已按 GGUF 实测更新。**冲突已消除，R3 断言不再有第二种口径**。
@@ -187,8 +224,8 @@ GPU 档比强制 CPU 档**还慢 0.8%**，token id 完全相同 —— 这是「
   它走「每次从 RAM 流到设备再算」还是「分块常驻设备」？前者符合流过式但每 token 传 472 MiB
   （PCIe Gen5 x8 ≈31.5 GB/s 口径 ≈15 ms），后者违背 L0-04（但 472 MiB 相对 6.9 GiB 空闲显存是可行的）。
   **建议**：按用户拍板的流过式走「流到设备算」，并把 LM head 的 472 MiB/token **显式计入**
-  R3-07 的 TPOT 预算 —— 早前流量表的 2.49 GB/token 未含此项（该表按 47 层注意力+专家计，
-  未含 LM head），修正后每 token 流量 ≈ 2.49 GB + 0.47 GB ≈ **2.96 GB**。
+  R3-07 的 TPOT 预算 —— 每 token 总流量按 §1.2.1 的实测分解为 **2,497,871,872 B ≈ 2.50 GB**
+  （PCIe Gen5 x8 口径 ≈79 ms/token，其中 LM head 本身占 ≈15.7 ms）。
   （注意：`ffi/moonkuda_stub.c:2445` 注释里的「1.4GB table」是旧 Q6_K 口径，与当前
   BF16 实测 472 MiB 不符，以 GGUF 实测为准。）
 - **OQ-3**：路由 top-k 在 host（读回 128 float）是 plan 允许的例外，但「读回再选」本身有同步开销（每层一次 D2H + stream sync ≈ 47 次/token）。是否允许把 top-k 也放设备（设备端 top-8）？这会改变 R2-07 的断言措辞。

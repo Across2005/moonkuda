@@ -1,0 +1,39 @@
+=== p1-2-weight-residency-2026-12-12.log — P1-2 权重常驻显存（原始量化字节直传） ===
+仓库 HEAD(改前): 59e0d7c（P1-1 架构描述与张量名解析）
+
+[1] 交付内容
+    src/engine/weights_dev.mbt      Tier 0 驻留器：按张量从 GGUF 定位读、pinned staging、
+                                    异步 H2D 上传到设备；上传顺序与所需张量清单
+    src/engine/weights_dev_test.mbt P1-2 断言（整体字节数 + 逐字节回读比对）
+    src/engine/transport.mbt        新增 dev_read_bytes（设备原始字节回读，用于校验）
+
+[2] 实测输出
+        P1-2 UPLOAD: tensors=284
+        P1-2 UPLOAD: largest tensor bytes=270172160
+        P1-2 RESIDENT: tensors=284 device_bytes=800881920
+        P1-2 VERIFY: blk.0.ffn_gate.weight bytes=3899392 mismatches=0
+
+[3] 驻留契约（这是后续所有数字的前提）
+    * 设备上保存的是**文件里的原始量化字节**（Q8_0 等），不解量化、不展开成 F32；
+      设备占用 = 文件占用 = 800,881,920 B（763.8 MiB）。
+    * 284 个张量全部上传成功，最大单张量 270,172,160 B（token_embd，257.6 MiB）。
+    * 逐字节回读校验：blk.0.ffn_gate.weight（3,899,392 B）设备内容与文件内容
+      **0 处不一致**。
+    * 上传用定位读（moonku_read_file_at）逐张量取，800 MB 的 GGUF 从不在主机上整体展开。
+
+[4] 本轮抓到的关键缺陷：pinned staging 复用与异步拷贝竞争
+    症状：字节长度全部正确（total 800,881,920 精确匹配），但逐字节比对
+          3,899,392 字节里有 3,861,574 字节不一致 —— 几乎全错。
+    根因：staging 是**同一个** pinned 缓冲，各张量的 H2D 拷贝是**异步**的；
+          循环里对 staging 做下一次 pinned_write 时，上一次的拷贝可能还没执行完，
+          于是每个张量的数据都被后继张量的数据覆盖。
+    修法：每次上传后 stream_sync(stream)，确保该张量的拷贝落地再复用 staging。
+    影响面：这是**静默错误**——长度对、总量对、程序不崩，只是每个权重都是脏的。
+          若只校验总字节数就会漏过去。正因为逐字节比对在断言里，才被抓到。
+    （P2 的流式供给链会改用多缓冲 slot 环来消除这次同步；P1 的一次性加载不需要。）
+
+[5] 门禁
+    moon check --target native --deny-warn -> exit=0
+    moon test  --target native             -> Total tests: 95, passed: 95, failed: 0
+    moon build --target native             -> exit=0
+    pwsh tools/verify_all.ps1              -> VERIFY-ALL: PASS

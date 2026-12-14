@@ -1,0 +1,42 @@
+P1-8 批量 prefill 进展与 KV 行距实验结论 — 2026-12-14
+
+## 已完成（提交 b39601b，112/112 全绿）
+- 批量 Q8_0 GEMV 核 PTX_GEMV_Q8_0_BATCH + launch2（二维 grid）+ 测试 P1-8a：
+  Y[n][m] = sum_k dequant(A[m,k]) * X[n][k]，grid.x = 输出行 m、grid.y = token n，
+  同一输出行的 N 个 block 读同一段权重 → L2 复用（一次权重 pass 算 N token）。
+  对拍：maxrel=8.94e-7（n_tok=4, n_out=64, k=1024, Q8_0）。
+
+## 未完成（诚实记录）
+- 步骤 2（注意力层多 token 路径）：草稿已写（src/engine/attn_batch.mbt），
+  **未启用、未测试**；文件头已标注 NOT ENABLED 与续作前提。
+- 步骤 3（prefill 编排 + 写盘接口）：未开始。
+- 原因：见下条「KV 行距语义」——批量路径必须与单 token 路径用同一约定，
+  否则缓存的历史 K/V 会移位；在约定定稿前接通批量路径会把已验收的
+  P1-7/P1-9 行为改坏。
+
+## KV 行距语义：本轮最重要的发现（已实测，不是推测）
+背景：设备的 KV cache 里每个头的行距（stride）决定了历史 token 的存放位置。
+原本单 token 路径（attn_fwd.mbt）写入用「当轮序列长度」、读取用「当轮序列长度」；
+本轮尝试改成「固定容量行距」（写与读都用 cache 容量），并同步改了
+attn_dev_test / layer_exec / attn_batch。
+
+实测结果：
+1. 改成容量行距后，P1-7d（host 锚点）与 P1-9c（llama.cpp oracle）**双双失配**
+   （设备 [1942,395] vs host [15,1]；设备 [95256,88,…] vs oracle [11,353,…]）。
+2. 把 P1-7c（单层对拍）的 cache 容量改成 8（序列长度仍是 4）→ 单层立刻失配
+   （maxrel 0.61）→ 证明该路径对行距敏感。
+3. 回退到「行距 = 当前序列长度」后，P1-7d 与 P1-9c **恢复一致**
+   （[15,1] 与 oracle [11,353,599,264,3296,883,279,4864]），112/112 全绿。
+
+结论：**「行距 = 当前序列长度」是本引擎与 host、llama.cpp 等价的约定**，
+容量行距反而与两者不等价。因此保留原约定，不做「修正」。
+批量路径必须沿用同一约定（写入与读取都用当轮序列长度），这是步骤 2 的前提。
+
+## 附带修正
+- 批量核的 Y 布局从 [m][n] 改为 [n][m]（token 主序）并补 p_m 参数：
+  层间传递 token 行时不需要转置；读回与 host 对齐后 maxrel 仍为 8.94e-7。
+  （该改动随本次提交一并落地，测试同步更新。）
+
+## 遗留
+- 步骤 2 / 步骤 3 待下一轮完成，续作入口：src/engine/attn_batch.mbt（NOT ENABLED）、
+  src/engine/batch_ptx.mbt（批量 GEMV 核）、docs/blueprints/L17-prefill-batch.md。

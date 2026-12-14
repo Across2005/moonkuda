@@ -1,0 +1,36 @@
+P1-9b 设备端吞吐验收 证据 — 2026-12-14
+
+## 交付
+src/engine/layer_exec_test.mbt 新增 P1-9b：24 层设备端 decode 吞吐基准
+（prefill 与 decode 分开计时，warmup 2 token 不计入，host 侧
+@ffi.moonku_time_ms 计时；同步路径保证 GPU 已完成）。
+src/engine/gen_dev.mbt 新增 gen_advance_pos / gen_pos（会话位置推进）。
+
+## 门禁（本轮实跑）
+- moon check --target native --deny-warn: exit 0
+- moon test --target native: Total tests: 110, passed: 110, failed: 0
+  - P1-9b PERF: prefill_ms=16（3 tokens）decode_ms=172（16 tokens）
+    ms_per_token=10.75 tok_per_s=93.023254
+- moon build --target native: exit 0
+- pwsh tools/verify_all.ps1: VERIFY-ALL: PASS
+
+## 验收结论
+- 验收门槛「0.8B decode ≥ 50 tok/s」：**通过，93.02 tok/s**（10.75 ms/token），
+  与 P1-0 推算上界（约 172–190 tok/s）同量级 ✓。
+- prefill 5.3 ms/token（逐 token，未批量化；P1-8 才是批量化）。
+
+## oracle 对拍：取证与阻塞
+命令：llama_oracle/bin/llama-cli.exe -m <0.8B GGUF> -p "Hello" --temp 0 -n 8
+输出：error loading model: check_tensor_dims: tensor 'blk.0.ssm_beta.weight' not found
+
+原因（本会话查证）：
+- 0.8B GGUF 用 **fused 形态**：blk.N.ssm_beta_alpha.weight [1024,32]、
+  blk.N.attn_qkv_gate.weight [1024,8192]（gguf 库直读确认）。
+- fork 的 qwen35 路径期待 **split 形态**：blk.N.ssm_beta.weight / ssm_alpha.weight
+  （与 2026-12-09 c5-root-cause 日志同因；hy-mt3 是 split 形态所以能用 oracle）。
+- fork 只有预编译二进制（E:/A3.8/llama_oracle 下无 .cpp 源码），本机无法改其张量表。
+
+因此「设备 token id == llama.cpp oracle token id」在 0.8B 上当前不可直接执行，
+两个可选口径需要用户拍板（见 P1-9 蓝图 §Open Questions）：
+A. 写 fused→split 的 GGUF 形态转换器，产出新权重文件供 oracle 加载后对拍；
+B. 本步口径改为「设备 ≡ host 全栈 + 自洽契约」，oracle 对拍标记为待转换后补。

@@ -81,6 +81,16 @@ pub fn gen_state_zero(st : DeviceStates) -> Unit {
   }
 }
 
+///| Advance the token counter of a session by one.
+pub fn gen_advance_pos(sc : GenScratch) -> Unit {
+  sc.pos = sc.pos + 1
+}
+
+///| The token counter of a session.
+pub fn gen_pos(sc : GenScratch) -> Int {
+  sc.pos
+}
+
 ///| Reset the per-layer control state of a session (ring positions and the
 ///| token counter).
 pub fn gen_reset(sc : GenScratch) -> Unit {

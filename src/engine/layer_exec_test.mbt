@@ -573,3 +573,122 @@ test "P1-7d: device greedy generation matches the host full-stack anchor" {
   @engine.free_resident(res)
   ignore(@engine.stream_destroy(stream))
 }
+
+test "P1-9b: device decode throughput on the 24-layer stack" {
+  if !@engine.qwen08b_gguf_present() { println("P1-9b SKIP"); assert_eq(true, true); return }
+  let dim = 1024
+  let ffn = 3584
+  let n_heads = 8
+  let n_kv = 2
+  let head_dim = 256
+  let q_dim = n_heads * head_dim
+  let kv_dim = n_kv * head_dim
+  let conv_dim = 6144
+  let inner = 2048
+  let ss = 128
+  let vocab = 248320
+  let eps : Float = 0.000001
+  let seq_cap = 64
+  let n_prompt = 3
+  let n_decode = 16
+  let m = match @engine.read_gguf_meta(@engine.QWEN08B_GGUF, @engine.GGUF_HEAD_BYTES) {
+    Some(x) => x; None => { assert_eq("ok", "gguf"); return }
+  }
+  let a = match @engine.arch_from_gguf(m) { Some(x) => x; None => { assert_eq("ok", "arch"); return } }
+  let kn = match @engine.load_gen_kernels() {
+    Ok(x) => x; Err(e) => { println("P1-9b load: " + @engine.transport_error_string(e)); assert_eq("ok", "load"); return }
+  }
+  let names = @engine.resident_tensor_names(m, a)
+  let mut largest = 0
+  for nm in names {
+    match @engine.gguf_tensor(m, nm) {
+      Some(t) => { let b = @engine.tensor_bytes(t); if b > largest { largest = b } }
+      None => ()
+    }
+  }
+  let res = match @engine.upload_all(m, names, largest + 1024) {
+    Ok(x) => x
+    Err(e) => { println("P1-9b upload: " + @engine.transport_error_string(e)); assert_eq("ok", "upload"); return }
+  }
+  let states = match @engine.alloc_device_states(a, seq_cap) {
+    Ok(x) => x; Err(_) => { assert_eq("ok", "states"); return }
+  }
+  @engine.gen_state_zero(states)
+  let lw : Array[@engine.LayerWeightsDev] = []
+  for i in 0..<@engine.arch_layer_count(a) {
+    match @engine.layer_weights_build(res, a, i) {
+      Some(w) => lw.push(w)
+      None => { println("P1-9b FAIL: layer " + i.to_string()); assert_eq("ok", "layer weights"); return }
+    }
+  }
+  let sc = match @engine.gen_scratch_alloc(lw.length(), dim, q_dim, kv_dim, conv_dim,
+                                        inner, 16, 16, ss, seq_cap, n_heads,
+                                        vocab, seq_cap) {
+    Ok(x) => x; Err(_) => { assert_eq("ok", "scratch"); return }
+  }
+  let st = FixedArray::make(1, 0UL)
+  guard @engine.stream_create(st) is Ok(stream) else { assert_eq("ok", "stream"); return }
+  match @engine.upload_rope_tables(sc.layer.attn, 10000000.0, 32, stream) {
+    Ok(_) => ()
+    Err(_) => { assert_eq("ok", "rope tables"); return }
+  }
+  let lmw = match @engine.lmhead_from_resident(res) {
+    Some(x) => x; None => { assert_eq("ok", "lmhead"); return }
+  }
+  // prefill: three prompt tokens
+  let p0 = @ffi.moonku_time_ms()
+  for i in 0..<n_prompt {
+    let tok = 1 + i
+    let e = @engine.embed_dev(kn.layer, lmw.token_embd, sc.layer.embed_out, tok, dim)
+    guard e is Ok(_) else { assert_eq("ok", "embed"); return }
+    let r = @engine.layer_exec_dev(kn.layer, lw, states, sc.layer, sc.layer.embed_out,
+                                sc.pos, sc.ring_pos, dim, ffn, n_heads, n_kv,
+                                head_dim, eps, stream)
+    guard r is Ok(_) else { assert_eq("ok", "layer"); return }
+    @engine.gen_advance_pos(sc)
+  }
+  let p1 = @ffi.moonku_time_ms()
+  // warmup: two more tokens, not timed
+  for _w in 0..<2 {
+    let tok = 1
+    let e = @engine.embed_dev(kn.layer, lmw.token_embd, sc.layer.embed_out, tok, dim)
+    ignore(e)
+    let r = @engine.layer_exec_dev(kn.layer, lw, states, sc.layer, sc.layer.embed_out,
+                                sc.pos, sc.ring_pos, dim, ffn, n_heads, n_kv,
+                                head_dim, eps, stream)
+    ignore(r)
+    @engine.gen_advance_pos(sc)
+  }
+  // timed decode: the LM head plus one layer stack per token
+  let d0 = @ffi.moonku_time_ms()
+  let mut last = sc.layer.ffn.out
+  for _i in 0..<n_decode {
+    let tok = match @engine.lmhead_argmax_dev(kn.lmhead, lmw, sc.lmhead, last,
+                                           dim, vocab, eps, stream) {
+      Ok(t) => t
+      Err(_) => { assert_eq("ok", "lmhead"); return }
+    }
+    let e = @engine.embed_dev(kn.layer, lmw.token_embd, sc.layer.embed_out, tok, dim)
+    guard e is Ok(_) else { assert_eq("ok", "embed"); return }
+    let r = @engine.layer_exec_dev(kn.layer, lw, states, sc.layer, sc.layer.embed_out,
+                                sc.pos, sc.ring_pos, dim, ffn, n_heads, n_kv,
+                                head_dim, eps, stream)
+    guard r is Ok(v) else { assert_eq("ok", "layer"); return }
+    last = v
+    @engine.gen_advance_pos(sc)
+  }
+  let d1 = @ffi.moonku_time_ms()
+  let prefill_ms = p1 - p0
+  let decode_ms = d1 - d0
+  let dms = Float::from_int(decode_ms.to_int())
+  let per_token = dms / Float::from_int(n_decode)
+  let tps = Float::from_int(n_decode) * 1000.0 / dms
+  println("P1-9b PERF: prefill_ms=" + prefill_ms.to_string() + " (" + n_prompt.to_string() +
+    " tokens) decode_ms=" + decode_ms.to_string() + " (" + n_decode.to_string() +
+    " tokens) ms_per_token=" + per_token.to_string() + " tok_per_s=" + tps.to_string())
+  assert_eq(tps > (0.0 : Float), true)
+  ignore(@engine.gen_scratch_free(sc))
+  @engine.free_device_states(states)
+  @engine.free_resident(res)
+  ignore(@engine.stream_destroy(stream))
+}

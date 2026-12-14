@@ -1,0 +1,42 @@
+P2-2 / P2-3 分层权重平面与传输中转 证据 — 2026-12-15
+
+## 交付
+- 新 src/engine/plane_dev.mbt：分层权重平面
+  * Tier 0：token 无关张量的常驻索引（device 指针 + 字节账）
+  * Tier 1：设备侧热专家 LRU（每个专家切片一个 device 缓冲，按 tick 淘汰）
+  * Tier 2：主机 RAM LRU（每个切片一个 **pinned** 缓冲 → 命中即零拷贝 DMA）
+  * plane_fetch_expert：Tier1 命中 → 直接返回；Tier2 命中 → pinned 直传；否则读文件
+    → 拷入 pinned → 入 Tier2 → 传设备 → 入 Tier1
+  * plane_stats / plane_free / 埋点（hits1 / hits2 / misses / evictions）
+- 新 src/engine/plane_dev_test.mbt：P2-2（字节一致 + LRU 顺序）与 P2-3（带宽）
+
+## 门禁（本轮实跑）
+- moon check --target native --deny-warn: exit 0
+- moon test --target native: Total tests: 113, passed: 113, failed: 0
+  - P2-2 PLANE: tier1=4096/8192B tier2=4096/8192B hits1=0 hits2=0 misses=1 evictions=0
+  - P2-2 PLANE2: tier1=8192/8192B tier2=8192/8192B hits1=1 hits2=0 misses=3 evictions=2
+    （切片字节逐字节一致；LRU 淘汰顺序正确：s0 被淘汰，s1/s2 保留）
+  - P2-3 H2D: bytes=56,623,104 ms=4.033 GB/s=**14.039528**
+    （切片尺寸取真实 hy-mt3 专家 gate：Q4_K [2048,768] = 6144 block × 144 B = 884,736 B；
+      64 个切片，源全部预置在 Tier 2 → 测量窗口内无磁盘读）
+- moon build --target native: exit 0
+- pwsh tools/verify_all.ps1: VERIFY-ALL: PASS
+
+## 传输路径的三轮优化（每轮都有红→绿数据）
+| 版本 | 做法 | 实测 H2D |
+|---|---|---|
+| v1 | 每次 fetch：pinned 分配 + host 拷贝 + H2D + **stream_sync** | 3.96 GB/s |
+| v2 | Tier 2 切片改用 pinned 缓冲（命中零拷贝）+ 去掉每次 stream_sync（调用方按需同步） | **14.04 GB/s** |
+| v3（未做） | 固定槽位环（预分配设备缓冲池，消除每次 dev_alloc） | 目标 ≥22 GB/s |
+
+## 未达项与根因（诚实记录）
+R3-05 的目标是稳态 H2D ≥22 GB/s（链路 Gen5 x8 的 70%）。当前 14.04 GB/s 的缺口
+已定位为**每次 fetch 的设备端分配**（64 次分配 ≈ 2 ms，与剩余耗时吻合）：
+device_alloc/free 是同步的 CUDA 调用，串行在传输窗口里。
+→ 下一轮按 R3-04 落地固定槽位环（K 个预分配 slot，K×slot ≤256 MiB：
+  K=64 × 4 MiB = 256 MiB），把设备分配移出传输窗口。
+
+## 其它口径
+- R3-04 的「单次设备端权重分配 ≤256 MiB」当前满足（每专家切片 0.84 MiB）；
+  「K×slot ≤256 MiB」需在槽位环落地后才有 K 的定义。
+- Tier 0 预算与 Tier 1 命中率（≥90%）需在 P2-4 真实 MoE 层跑通后测量。

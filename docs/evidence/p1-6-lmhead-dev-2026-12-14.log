@@ -1,0 +1,40 @@
+P1-6 设备端 LM head + 设备端 argmax 证据 — 2026-12-14
+
+## 交付
+新增 src/engine/lmhead_ptx.mbt（3 个 PTX 核：argmax_scan1/scan2/scan3）、
+src/engine/lmhead_dev.mbt（加载器 + scratch + lmhead_argmax_dev）、
+src/engine/lmhead_dev_test.mbt（真实 tied embedding 对拍 + 合成平局测试）。
+LM head = tied token_embd.weight（Q8_0，ggml [K=1024, M=248320]，270 MB，
+P1-2 已逐字节驻留）；output_norm.weight 为 F32 [1024]。
+
+## 门禁（本轮实跑）
+- moon check --target native --deny-warn: exit 0
+- moon test --target native: Total tests: 105, passed: 105, failed: 0（≥104）
+  - P1-6 REAL: dev_id=188021 host_id=188021 logits_sample_maxrel=0.0000037405605
+    top1_dev=13.863098 top1_host=13.863089
+  - P1-6b TIE: id=100（多个相等最大值 → 最小下标）
+- moon build --target native: exit 0
+- pwsh tools/verify_all.ps1: VERIFY-ALL: PASS
+
+## 蓝图偏离记录（blueprint-first §12）
+计划步骤 1 原定「两段式：块内共享内存树归约 + partials 缓冲」。实现证明该形态
+在本机不可用：共享内存树归约的结果不可解释（扫描段已验证正确，归约段却丢失
+最大值），且用 f32 位型承载索引有损（0xFFFFFFFF → 4294967296）。改为
+**分离 val/idx 平面的三级全局内存归约**（stage1 展开、stage2 1024 线程归约、
+stage3 单线程串行归约），只使用已被本仓库验证过的构造（strided scan + 严格
+大于比较 + 全局寻址重算）。计划的决策（设备端 argmax、只回传 4 字节 token id、
+平局取最小下标、阈值 1e-5）全部保持不变。
+
+## 调试过程抓到的缺陷（红→绿）
+1. ptxas 拒收 and.bpred/or.bpred → 改为谓词分支（@%p / @!%p）。
+2. shared 寻址 [shv+%ro] 被拒 → mov.u32 基址寄存器 + 单一 u32 偏移。
+3. mov.u32 %bv,%x 混用 f32 → mov.b32。
+4. shl.b64 打包 u64 有序键未生效（键高位丢失）→ 放弃打包，改分离 val/idx 平面。
+5. f32 位型索引有损（0xFFFFFFFF → 4294967296）→ 索引改用 u32 平面。
+6. **stage3 让 32 线程各扫一段却只由 thread 0 写自己的分段最优** → 真因；
+   证据：实跑 dev_id=153440 = 32×4795（恰为 thread 0 分段内最大），
+   合成平局得 0（最大值在 thread 4 分段）。改单线程串行归约后两测全过。
+7. dev_read_bytes 成功返回 0（不是字节数）→ 判据修正。
+
+## 遗留
+- tools/_probe_lm.py 等临时脚本未删除（本地安全策略拦截删除），未入库。

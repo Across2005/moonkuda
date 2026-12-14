@@ -1,0 +1,49 @@
+P1-7 统一层循环 + 生成入口 证据 — 2026-12-14
+
+## 交付
+- 新 src/engine/embed_ptx.mbt：embed_q8_0_row 核（token 行反量化，32 线程/行）
+- 新 src/engine/layer_exec.mbt：FFN 包装器（ffn_dev，7 次 launch）+ 层权重
+  构建（layer_weights_build，按角色名解析驻留表）+ 24 层统一循环
+  （layer_exec_dev：注意力层/recurrent 层分派 + FFN + 残差链）
+- 新 src/engine/gen_dev.mbt：生成入口（gen_dev_greedy）+ 状态清零（gen_state_zero）
+- 新 src/engine/layer_exec_test.mbt：4 组对拍（embed 行 / FFN / 注意力层整层 / 全栈生成）
+- 蓝图：docs/blueprints/L15-gpu-layer-loop.md
+
+## 门禁（本轮实跑）
+- moon check --target native --deny-warn: exit 0
+- moon test --target native: Total tests: 109, passed: 109, failed: 0
+  - P1-7a EMBED: maxdiff=0（设备行反量化与 host 解码逐位一致）
+  - P1-7b FFN: maxrel=5.811453e-7 res_diff=0（残差输入未被破坏）
+  - P1-7c LAYER: maxrel=0.0000013113022（注意力层+FFN 整层）
+  - P1-7d LAYERS: n=24 attn=6 recurrent=18
+  - P1-7d GEN: tokens=2:15,1（host 锚点 2:15,1）
+- moon build --target native: exit 0
+- pwsh tools/verify_all.ps1: VERIFY-ALL: PASS
+
+## host 锚点（本会话重生成）
+命令：src.exe full docs/evidence/moonkuda/weights/qwen08b-full.bin
+输出：FULL FORWARD: tokens=[15, 1]
+注：历史锚点 [83912, 20009]（2026-12-07）已随 host 侧 SSM 修复而变化，
+本轮以当前 host 输出为准；与 llama.cpp oracle 的一致性属 P1-9 门槛。
+
+## 调试抓到的缺陷（红→绿）
+1. **SwiGLU 少乘 gate**：device 写成 sigmoid(gate)*up，host 语义是
+   gate*sigmoid(gate)*up（src/stack.mbt）。分段读回定位（raw gate 差 2.6e-6、
+   sigmoid 差 1e-7、mul 差 0.918）→ 改为两步乘法（mul(g, sg) → mul(silu, u)）。
+2. KV 指针布局：DeviceStates 每层一个缓冲（K 在前、V 在后），而注意力核要
+   两个指针 → 传 kv_v = base + kv_dim*capacity*4 字节偏移。
+3. FfnScratch 增加 silu 缓冲，原始 gate 值保留可诊断（SwiGLU 输出与 gate 分离）。
+4. 层权重表缺 layer_id 字段 → 补字段并改构造函数签名。
+
+## 结构说明
+- 每 token 的 host 可见数据只有 4 字节 token id：embedding 在设备取行，logits
+  全程留在设备（P1-6 的三级归约核）。
+- 层循环复用 P1-4 注意力核、P1-5 SSM 核、P1-1 驻留表、P1-3 设备状态；
+  FFN 全部由已验证核组合（rmsnorm_rows / Q8_0 融合 GEMV / sigmoid / vec_mul /
+  vec_add）。
+- recurrent 层的 conv ring 位置由 host 侧每层计数（ring_pos）随 token 前进。
+
+## 遗留
+- 温度/top-p 采样需把 logits 回传 host（248320 f32/token），与「每 token 4 字节」
+  目标冲突；本步只做贪心，采样方案留 P1-9/P3。
+- 端到端 tok/s ≥ 50 的性能门槛属 P1-9。

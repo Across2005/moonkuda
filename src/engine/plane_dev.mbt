@@ -53,6 +53,10 @@ pub struct WeightPlane {
   tier2_budget : Int
   ///| Tier 2 byte counter.
   mut tier2_bytes : Int
+  ///| Optional slot ring backing Tier 1 (P2-3b): when attached, the device
+  ///| side of every Tier 1 entry is a preallocated slot, so the transfer
+  ///| window contains no device allocation at all.
+  mut ring : SlotRing?
   ///| Monotonic tick for the LRU order.
   mut tick : Int
   ///| Counters for the residency report.
@@ -73,6 +77,7 @@ pub fn plane_new(tier1_budget : Int, tier2_budget : Int) -> WeightPlane {
     tier2: Map([], capacity=256),
     tier2_budget: tier2_budget,
     tier2_bytes: 0,
+    ring: None,
     tick: 0,
     hits1: 0,
     hits2: 0,
@@ -238,40 +243,101 @@ pub fn plane_fetch_expert(p : WeightPlane, path : String, key : String,
       }
     }
   }
-  // upload the slice into a device buffer through the shared staging buffer
-  let out = FixedArray::make(1, 0UL)
-  if dev_alloc(slice_bytes.to_int64(), out) != 0 {
-    return Err(Unsupported("expert slice device alloc failed: " + key))
-  }
-  // the transfer is enqueued only: the caller synchronises when it needs
-  // the bytes, so consecutive slices pipeline instead of stalling
   if src_bytes.length() > 0 {
-    // the file path copied into a fresh pinned buffer (src_pin)
+    // the file path copied the bytes into a fresh pinned buffer (src_pin)
     ignore(src_bytes)
   }
-  if pinned_h2d_async(src_pin, out[0], slice_bytes.to_int64(), stream) != 0 {
-    ignore(dev_free(out[0]))
-    return Err(Unsupported("expert slice H2D failed"))
+  // device side: the slot ring (P2-3b) when attached, else the legacy
+  // per-slice allocation path (P2-2 behaviour, unchanged)
+  match p.ring {
+    Some(ring) => {
+      // acquire a slot: free stack first, else reclaim the slot of the
+      // least recently used Tier 1 entry. No dev_alloc / dev_free here.
+      let mut slot_idx = -1
+      match ring.free.pop() {
+        Some(i) => slot_idx = i
+        None => {
+          let mut victim = ""
+          let mut victim_tick = 0
+          let mut victim_dev = 0UL
+          let mut first = true
+          for (k, e) in p.tier1 {
+            if first || e.tick < victim_tick {
+              victim = k
+              victim_tick = e.tick
+              victim_dev = e.dev
+              first = false
+            }
+          }
+          if victim == "" {
+            return Err(Unsupported("slot ring full with no tier1 entry"))
+          }
+          match p.tier1.get(victim) {
+            Some(e) => {
+              p.tier1_bytes = p.tier1_bytes - e.bytes
+              p.tier1.remove(victim)
+              p.evictions = p.evictions + 1
+            }
+            None => ()
+          }
+          for i in 0..<ring.slots.length() {
+            if ring.slots[i] == victim_dev {
+              slot_idx = i
+              break
+            }
+          }
+          if slot_idx < 0 {
+            return Err(Unsupported("evicted entry has no ring slot"))
+          }
+        }
+      }
+      let dst = ring.slots[slot_idx]
+      // enqueue only: no sync, no alloc; the caller synchronises when it
+      // needs the bytes, so consecutive slices pipeline
+      if pinned_h2d_async(src_pin, dst, slice_bytes.to_int64(), stream) != 0 {
+        ring.free.push(slot_idx)
+        return Err(Unsupported("expert slice H2D failed"))
+      }
+      ring.owner.set(slot_idx, key)
+      p.tier1.set(key, { dev: dst, pinned: 0UL, bytes: slice_bytes, tick: p.tick })
+      p.tier1_bytes = p.tier1_bytes + slice_bytes
+      Ok(dst)
+    }
+    None => {
+      let out = FixedArray::make(1, 0UL)
+      if dev_alloc(slice_bytes.to_int64(), out) != 0 {
+        return Err(Unsupported("expert slice device alloc failed: " + key))
+      }
+      if pinned_h2d_async(src_pin, out[0], slice_bytes.to_int64(), stream) != 0 {
+        ignore(dev_free(out[0]))
+        return Err(Unsupported("expert slice H2D failed"))
+      }
+      while p.tier1_bytes + slice_bytes > p.tier1_budget {
+        let (victim, vbytes) = plane_evict_tier1(p)
+        if victim == "" { break }
+        ignore(vbytes)
+      }
+      if p.tier1_bytes + slice_bytes <= p.tier1_budget {
+        p.tier1.set(key, { dev: out[0], pinned: 0UL, bytes: slice_bytes, tick: p.tick })
+        p.tier1_bytes = p.tier1_bytes + slice_bytes
+      }
+      Ok(out[0])
+    }
   }
-  // tier 1 admission with eviction (the evicted device buffer is freed here)
-  while p.tier1_bytes + slice_bytes > p.tier1_budget {
-    let (victim, vbytes) = plane_evict_tier1(p)
-    if victim == "" { break }
-    ignore(vbytes)
-  }
-  if p.tier1_bytes + slice_bytes <= p.tier1_budget {
-    p.tier1.set(key, { dev: out[0], pinned: 0UL, bytes: slice_bytes, tick: p.tick })
-    p.tier1_bytes = p.tier1_bytes + slice_bytes
-  }
-  Ok(out[0])
 }
 
 ///| Free every device buffer and drop the plane contents.
 pub fn plane_free(p : WeightPlane) -> Unit {
-  for (k, e) in p.tier1 {
-    ignore(k)
-    ignore(dev_free(e.dev))
+  match p.ring {
+    Some(ring) => slot_ring_free(ring)
+    None => {
+      for (k, e) in p.tier1 {
+        ignore(k)
+        ignore(dev_free(e.dev))
+      }
+    }
   }
+  p.ring = None
   for (k, e) in p.tier2 {
     ignore(k)
     if e.pinned != 0UL { ignore(pinned_release(e.pinned)) }
@@ -296,4 +362,62 @@ fn plane_path_bytes(path : String) -> FixedArray[Byte] {
   let out = FixedArray::make(path.length(), (0 : Byte))
   for i in 0..<path.length() { out[i] = path[i].to_byte() }
   out
+}
+
+///| Fixed slot ring (P2-3b): K preallocated device buffers of slot_bytes
+///| each. Tier 1 entries live in these slots; eviction returns the slot to
+///| the free stack, so the transfer window never calls dev_alloc/dev_free.
+///| R3-04: K * slot_bytes <= 256 MiB and a single allocation <= 256 MiB.
+pub struct SlotRing {
+  ///| The K preallocated device buffers.
+  slots : Array[UInt64]
+  ///| Bytes per slot.
+  slot_bytes : Int
+  ///| Free slot indices (stack).
+  mut free : Array[Int]
+  ///| Slot index -> slice key (bookkeeping for the residency report).
+  mut owner : Map[Int, String]
+}
+
+///| Allocate the ring once (initialisation time, outside the transfer
+///| window). k * slot_bytes must stay within the 256 MiB cap.
+pub fn slot_ring_new(k : Int, slot_bytes : Int) -> Result[SlotRing, TransportError] {
+  if k * slot_bytes > 256 * 1024 * 1024 {
+    return Err(Unsupported("slot ring exceeds the 256 MiB cap"))
+  }
+  let slots : Array[UInt64] = []
+  let free : Array[Int] = []
+  for i in 0..<k {
+    let out = FixedArray::make(1, 0UL)
+    if dev_alloc(slot_bytes.to_int64(), out) != 0 {
+      for d in slots { ignore(dev_free(d)) }
+      return Err(Unsupported("slot ring alloc failed"))
+    }
+    slots.push(out[0])
+    free.push(i)
+  }
+  Ok({ slots: slots, slot_bytes: slot_bytes, free: free,
+       owner: Map([], capacity=k) })
+}
+
+///| Free every slot of the ring.
+pub fn slot_ring_free(r : SlotRing) -> Unit {
+  for d in r.slots { ignore(dev_free(d)) }
+  r.free = []
+  r.owner = Map([], capacity=8)
+}
+
+///| Total ring bytes (K * slot_bytes).
+pub fn slot_ring_bytes(r : SlotRing) -> Int {
+  r.slots.length() * r.slot_bytes
+}
+
+///| Number of free slots.
+pub fn slot_ring_free_count(r : SlotRing) -> Int {
+  r.free.length()
+}
+
+///| Attach a slot ring as the Tier 1 backing of the plane.
+pub fn plane_attach_ring(p : WeightPlane, ring : SlotRing) -> Unit {
+  p.ring = Some(ring)
 }

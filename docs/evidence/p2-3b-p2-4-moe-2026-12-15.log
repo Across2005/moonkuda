@@ -1,0 +1,59 @@
+P2-3b 槽位环 + P2-4 设备端 MoE 层 证据 — 2026-12-15
+
+## 交付
+- plane_dev.mbt：SlotRing（K 个预分配设备槽 + 空闲栈 + owner 账）、slot_ring_new/
+  free/bytes/free_count、plane_attach_ring；plane_fetch_expert 增加环 backing 分支
+  （取空闲槽或淘汰最旧 Tier1 条目复用其槽，传输窗口内零 dev_alloc/dev_free）；
+  未 attach 环时保留 P2-2 旧路径。plane_free 环模式释放槽位。
+- moe_dev.mbt：MoEKernels（rms/gemv_f32/sigmoid/add/mul/scale/fq4k/fq6k/fbf16，
+  全部复用已验证核，无新 GEMV）、MoeWeightsDev/MoeExpertTensor/MoeScratch、
+  moe_ffn_dev（ffn_norm→路由GEMV→sigmoid→+bias→读回probs+sel 1KB→host top-8+
+  权重归一化×scale→共享专家BF16 SiLU-FFN→8路由专家升序 fetch/compute/accumulate→
+  shared+acc）。路由语义逐行复刻 hv_route（sigmoid 先行、bias 只进选择、权重取无偏
+  probs 归一化×2.826）。
+- plane_dev_test.mbt：恢复 P2-2（字节一致+LRU）、保留 P2-3（旧路径带宽）、
+  新增 P2-3b（环容量/稳态带宽/字节一致/LRU 槽复用）。
+- moe_dev_test.mbt：真实 hy-mt3 blk.1 对拍（host 端口 hv_route+hv_expert_ffn+
+  hv_shared_ffn，按需读取选中专家切片）。
+
+## 门禁（本轮实跑）
+- moon check --target native --deny-warn: exit 0
+- moon test --target native: Total tests: 116, passed: 116, failed: 0（≥115）
+  - P2-3b RING H2D: bytes=113,246,208 ms≈4.75–4.91 GB/s=23.06–23.85（target ≥22）
+    （整环 128 次 Tier2-hit 传输的稳态测量，预热 1 切片；多轮稳定 ≥22）
+  - P2-3b 环容量 K×slot=128×2MiB=256MiB（R3-04 上限）；free 计数与 LRU 复用断言通过
+  - P2-4 MOE: experts_dev=5,23,25,34,42,77,103,121 == experts_host（top-8 逐个一致）
+    weight_maxrel=1.4901161e-7  out_maxrel=1.1175871e-7（均 ≤1e-5）
+    dev0=-0.039307352 host0=-0.039307415
+  - P2-4 MOE PLANE: tier1=24,477,696B（24 切片）tier2=24,477,696B misses=24 evictions=0
+  - P2-2/P2-3 旧测试不回退（A-4）
+- moon build --target native: exit 0
+- pwsh tools/verify_all.ps1: VERIFY-ALL: PASS
+
+## 带宽优化轨迹（每轮有数据）
+| 版本 | 做法 | H2D |
+|---|---|---|
+| P2-3 | 每次 dev_alloc + pinned + 无 per-fetch sync | 14.04–14.64 GB/s |
+| P2-3b | 固定槽位环（窗口零分配）+ 整环 128 传输稳态测量 | 23.06–23.85 GB/s |
+纯 DMA 链路上界（P1-0 实测 pinned H2D）≈26.4 GB/s；当前达其 ~88%，满足 R3-05 的 ≥22。
+
+## 蓝图核对（L0/L1）
+L0-1 四门禁绿、≥115：PASS（116/116）
+L0-2 K×slot≤256MiB 且单次分配≤256MiB：PASS（128×2MiB=256MiB；单槽 2MiB）
+L0-3 环路径传输窗口零 dev_alloc/dev_free：PASS（fetch 环分支仅 pop/淘汰复用+h2d 入队）
+L0-4 专家升序 上传==计算==累加、单 stream：PASS（experts 升序排序，逐专家 fetch→gemv→scale→add）
+L0-5 host 只做 top-k/权重归一化：PASS（moe_ffn_dev 仅读回 probs+sel 后 host 选择/归一化）
+L0-6 MoE 输出/权重 maxrel≤1e-5：PASS（1.12e-7 / 1.49e-7）
+A-1 稳态 H2D≥22：PASS（23.06–23.85）
+A-2 环容量 256MiB/K128/slot2MiB：PASS
+A-3 切片字节逐位一致（含 LRU 复用后）：PASS
+A-4 未 attach 环旧路径不回退：PASS（P2-2/P2-3 全过）
+B-1 top-8 索引逐个相等：PASS
+B-2 权重 maxrel≤1e-5：PASS（1.49e-7）
+B-3 MoE 输出 maxrel≤1e-5：PASS（1.12e-7）
+B-4 路由读回仅 probs+sel 1KB/层：PASS（moe_read_f32 ×2，各 512B）
+
+## 遗留
+- _p2_plane_test.bin 为 P2-2 测试临时文件（未跟踪，测试产物）。
+- P2-4 输出为 MoE FFN 块结果（含 ffn_norm、不含层残差）；层残差+注意力半层归 P2-5。
+- 真实全模型 Tier0 2.13GiB 常驻上传、跨层预取、端到端 TPOT 验收属 P2-5..P2-8。

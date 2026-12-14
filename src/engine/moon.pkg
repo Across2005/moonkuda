@@ -2,5 +2,6 @@
 // unified op layer (GPU production / CPU oracle), streaming weight plane.
 import {
   "across2005/moonkuda/ffi" @ffi,
+  "moonbitlang/core/math" @math,
 }
 pkgtype(kind: "library")

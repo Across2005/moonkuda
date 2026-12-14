@@ -30,6 +30,7 @@ pub fn transport_error_string(e : TransportError) -> String {
 ///| Initialize the CUDA driver + a context on device 0.
 ///| Returns an error instead of degrading to CPU.
 pub fn transport_init() -> Result[Unit, TransportError] {
+  if g_initialized.val { return Ok(()) }
   let load = @ffi.moonku_init_driver()
   if load != 0 { return Err(NoDriver) }
   let rc = @ffi.moonku_cu_init(0)
@@ -43,8 +44,14 @@ pub fn transport_init() -> Result[Unit, TransportError] {
   let ctx = FixedArray::make(1, 0UL)
   let xrc = @ffi.moonku_cu_ctx_create(ctx, 0, dev[0])
   if xrc != 0 { return Err(NoContext) }
+  g_initialized.val = true
   Ok(())
 }
+
+///| Set once by the first successful transport_init. Reusing the context is
+///| what keeps loaded kernel modules and device allocations valid across
+///| callers; a second context would invalidate them all (launch rc=400).
+let g_initialized : Ref[Bool] = Ref(false)
 
 ///| Allocate device memory. Returns the handle in out_id.
 pub fn dev_alloc(bytes : Int64, out_id : FixedArray[UInt64]) -> Int {

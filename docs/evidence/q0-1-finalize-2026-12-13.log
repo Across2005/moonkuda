@@ -1,0 +1,29 @@
+Q0-1 收尾（设备端完整注意力层）证据 — 2026-12-13
+
+## 根因更正
+此前记录「Q0-1b 是旧版测试残留」不成立：Q0-1b 已调 t_check_layer(1, 0)。
+真实根因：t_check_layer 的诊断打印硬编码 seq=4 索引（h0scores[1..3]、
+sprobs[7*seq+3]、sscores[1..3]、allprobs3[h]=probs[3]），seq=1 时 FixedArray
+越界 -> 0xc0000409。属测试侧缺陷，非设备缺陷。
+
+## 修复内容（attn_dev_test.mbt）
+1. allprobs3[h] = probs[3] 加 seq > 3 守卫。
+2. "Q0-1 HOST h0" 打印加 seq == 4 守卫。
+3. p3 per head / dev scores / dev probs 三段改为 seq 守卫的预构建字符串。
+4. Vslot 读回索引修正：V 布局 [kh][d][t]，应读 vslot[pos] 而非 vslot[0]
+   （修正后 dev Vslot0=0.31513816 vs host 0.3151385，一致；此前的
+   dev Vslot0=0 是打印错位，不是设备缺陷）。
+
+## 门禁证据（本轮实跑）
+- moon check --target native --deny-warn: exit 0（无警告，sv 警告已不存在）
+- moon test --target native: Total tests: 101, passed: 101, failed: 0
+  - Q0-1  SEQ4: maxrel=0.0000014305115  (<= 1e-5)
+  - Q0-1b SEQ1: maxrel=0.0000012516975  (<= 1e-5)
+  - PROBE rc=0 y0=0.9999998；PROBE-D maxrel=1.5556577e-7
+  - FUSEDREL 全 kind maxrel=0；Q4KREALBLOCK device_vs_oracle=0
+- moon build --target native: exit 0
+- pwsh tools/verify_all.ps1: VERIFY-ALL: PASS
+
+## 遗留
+- tools/_fix_*.py / _del_*.py 共 11 个临时补丁脚本仍为未跟踪文件；
+  本地安全策略拦截了 rm/Remove-Item，未删除、未入库（提交按白名单 add）。

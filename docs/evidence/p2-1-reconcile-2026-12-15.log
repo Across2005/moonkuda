@@ -1,0 +1,52 @@
+P2-1 hy-mt3 30B 资产与规格对账 — 2026-12-15
+
+## 模型
+路径：models/moe/hy-mt3-30b-a3b-q4km.gguf
+字节：19,502,694,048；张量 766；arch=hy_v3
+（另有 qwen4-35b-a3b-iq1s-00001/00002-of-00002.gguf 9.75 GB + 11.52 GB，
+ 属 P2 之后的第二架构，不在本步）
+
+## 拓扑（gguf 库直读 metadata）
+- block_count=48, embedding_length=2048, feed_forward_length=6912
+- attention: head_count=32, head_count_kv=4, key_length=value_length=128,
+  rope.freq_base=11158840
+- expert_count=128, expert_used_count=8, expert_feed_forward_length=768,
+  expert_shared_feed_forward_length=768, expert_gating_func=2 (sigmoid),
+  expert_weights_norm=true, expert_weights_scale=2.826
+- 张量类型分布：F32 287 / BF16 146 / Q6_K 119 / Q4_K 118 / Q8_0 96
+
+## 关键张量（类型 + 形状，ggml ne0 最快变化）
+- blk.1.attn_q.weight        Q6_K [2048, 4096]     （32 头 × 128，无 gate 半段）
+- blk.1.attn_k/v.weight      Q6_K [2048, 512]
+- blk.1.ffn_gate_inp.weight  F32  [2048, 128]      （路由，128 logits）
+- blk.1.exp_probs_b          F32  [128]             （专家偏置）
+- blk.1.ffn_gate/up_exps     Q4_K [2048, 768, 128]  （3D：ne0=输入, ne1=专家 ffn, ne2=专家数）
+- blk.1.ffn_down_exps        Q6_K [768, 2048, 128]
+- blk.1.ffn_gate/up/down_shexp BF16 [2048, 768]    （共享专家）
+- blk.0.ffn_gate/up/down     27 MiB 各              （第 0 层是 dense，无专家）
+- token_embd.weight / output.weight 各 494,927,872 B（472 MiB）
+
+## 字节汇总
+- 注意力：48 层 × 15.2 MiB = 732 MiB
+- LM head 472 MiB + embedding 472 MiB
+- 共享专家：3 MiB × 3 × 47 层 = 423 MiB（token 无关）
+- 路由 ffn_gate_inp：1 MiB × 47 = 47 MiB（token 无关）
+- 专家：每专家 gate+up+down ≈ 2.83 MiB；总 47 × 128 × 2.83 MiB ≈ 16.9 GiB
+- 全部张量合计：19,497,565,696 B
+
+## 流量与 Tier 0
+- 每 token 专家流量：8 专家 × 2.83 MiB × 47 层 = 1.064 GB（L14 的 1.15 GB 同量级）
+- Tier 0（token 无关常驻显存）= 732 + 472 + 472 + 423 + 47 MiB = **2.13 GiB**
+  （L14 的 1.64 GiB 漏计共享专家 423 MiB 与路由 47 MiB，本轮更正）
+- 剩余显存（8 GB − 2.13 GiB − slot 256 MiB − 预留 512 MiB）≈ 5 GB → Tier 1
+  可缓存约 1800 个专家（总 6016）
+
+## 设备侧能力盘点（重要结论）
+专家张量是 3D，取第 e 个专家 = base + e × slice_bytes 的偏移 →
+**现有 Q4_K / Q6_K 融合 GEMV 核可直接用**（A 参数传偏移后的指针）；
+共享专家用已有 BF16 GEMV；路由用已有 gemv_f32（M=128）；
+专家加权和累加用已有 vec_mul + vec_add。
+→ P2 的缺口集中在**供给链（Tier/LRU/staging/调度/预取）**，而非算子。
+
+## 门禁
+本步为只读对账，未改动运行路径；moon test 112/112 保持绿（提交 e5e6165 状态）。

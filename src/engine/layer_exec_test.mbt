@@ -779,3 +779,71 @@ test "P1-9c: device greedy tokens match the llama.cpp oracle on the same prompt"
   @engine.free_resident(res)
   ignore(@engine.stream_destroy(stream))
 }
+
+test "P1-8a: batched Q8_0 GEMV matches the host oracle" {
+  if !@engine.qwen08b_gguf_present() { println("P1-8a SKIP"); assert_eq(true, true); return }
+  let m = match @engine.read_gguf_meta(@engine.QWEN08B_GGUF, @engine.GGUF_HEAD_BYTES) {
+    Some(x) => x; None => { assert_eq("ok", "gguf"); return }
+  }
+  let dim = 1024
+  let n_tok = 4
+  let n_out = 64
+  let raw = match t2_read(m, "blk.3.ffn_gate.weight") {
+    Some(v) => v; None => { assert_eq("ok", "weight"); return }
+  }
+  // the first n_out output rows of ffn_gate ([dim, ffn] in ggml layout)
+  let row_bytes = (dim / 32) * 34
+  let a = match t2_upload_bytes(raw) { Some(d) => d; None => { assert_eq("ok", "up a"); return } }
+  let x = FixedArray::make(n_tok * dim, (0.0 : Float))
+  for i in 0..<(n_tok * dim) {
+    x[i] = @math.sinf(Float::from_int(i) * (0.13 : Float)) * (0.7 : Float)
+  }
+  let d_x = match t2_upload(x) { Some(d) => d; None => { assert_eq("ok", "up x"); return } }
+  let d_y = match t2_upload(FixedArray::make(n_tok * n_out, (0.0 : Float))) {
+    Some(d) => d; None => { assert_eq("ok", "up y"); return }
+  }
+  let kh = match @engine.load_fused_q8_batch() {
+    Ok(h) => h; Err(e) => { println("P1-8a load: " + @engine.transport_error_string(e)); assert_eq("ok", "load"); return }
+  }
+  let st = FixedArray::make(1, 0UL)
+  guard @engine.stream_create(st) is Ok(stream) else { assert_eq("ok", "stream"); return }
+  let r = @engine.launch2(kh, [a, d_x, d_y, dim.to_uint64(), n_tok.to_uint64()],
+                          n_out.reinterpret_as_uint(), n_tok.reinterpret_as_uint(),
+                          32U, stream)
+  guard r is Ok(_) else { assert_eq("ok", "launch"); return }
+  assert_eq(@engine.stream_sync(stream), 0)
+  let dev = t2_readback(d_y, n_tok * n_out)
+  // host reference: the same rows through the CPU oracle, token by token
+  let rows = match t2_read(m, "blk.3.ffn_gate.weight") {
+    Some(v) => v; None => { assert_eq("ok", "weight2"); return }
+  }
+  let mut maxrel : Float = 0.0
+  for t in 0..<n_tok {
+    let xv = FixedArray::make(dim, (0.0 : Float))
+    for i in 0..<dim { xv[i] = x[t * dim + i] }
+    let yv = FixedArray::make(n_out, (0.0 : Float))
+    // the oracle needs the weight matrix; the first n_out rows are a slice of
+    // the ggml rows, so build it row by row
+    let sliced = FixedArray::make(n_out * row_bytes, (0 : Byte))
+    for rr in 0..<n_out {
+      for bb in 0..<row_bytes { sliced[rr * row_bytes + bb] = rows[rr * row_bytes + bb] }
+    }
+    ignore(@engine.oracle_gemv_quantized(sliced, xv, yv, n_out, dim, 8))
+    if t == 0 { println("P1-8a HOST t0: " + yv[0].to_string() + "," + yv[1].to_string() + "," + yv[2].to_string() + "," + yv[3].to_string()) }
+    if t == 1 { println("P1-8a HOST t1: " + yv[0].to_string() + "," + yv[1].to_string() + "," + yv[2].to_string() + "," + yv[3].to_string()) }
+    for o in 0..<n_out {
+      let dv = dev[o * n_tok + t]
+      let hv = yv[o]
+      let sc = if hv.abs() > (1.0 : Float) { hv.abs() } else { (1.0 : Float) }
+      let d = (dv - hv).abs() / sc
+      if d > maxrel { maxrel = d }
+    }
+  }
+  let p2v = t2_readback(d_y, n_tok * 4)
+  println("P1-8a BATCHGEMV: maxrel=" + maxrel.to_string() + " dev=" + p2v[0].to_string() + "," + p2v[1].to_string() + "," + p2v[2].to_string() + "," + p2v[3].to_string() + "," + p2v[4].to_string() + "," + p2v[5].to_string() + "," + p2v[6].to_string() + "," + p2v[7].to_string())
+  assert_eq(maxrel < (0.00001 : Float), true)
+  ignore(@engine.dev_free(a))
+  ignore(@engine.dev_free(d_x))
+  ignore(@engine.dev_free(d_y))
+  ignore(@engine.stream_destroy(stream))
+}

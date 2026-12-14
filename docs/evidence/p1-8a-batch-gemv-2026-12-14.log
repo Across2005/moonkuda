@@ -1,0 +1,35 @@
+P1-8a 批量 GEMV 核 证据 — 2026-12-14
+
+## 交付
+- 新 src/engine/batch_ptx.mbt：PTX_GEMV_Q8_0_BATCH（批量 Q8_0 GEMV）+
+  launch2（二维 grid 发射器）+ load_fused_q8_batch
+- 新测试 P1-8a：批量 GEMV vs host oracle 对拍
+
+## 核设计
+Y[m][n] = sum_k dequant(A[m,k]) * X[n][k]
+- grid.x = 输出行 m，grid.y = token n，block = 32（沿 k 维 stride 32）
+- X 按 [n][k] 行主序、Y 按 [m][n] 行主序（同一输出行的 N 个 token 连续）
+- 同一输出行的 N 个 block 读同一段权重 → L2 复用（0.8B 的 FFN 行 3.5 KB、
+  attn 投影行 1.1–4.4 KB）→ 权重从显存读一次、算 N 次
+- 沿用已验证构造：param 基址 + u32 字节偏移每次重算、无共享内存、无缓存 u64 基址
+
+## 门禁（本轮实跑）
+- moon check --target native --deny-warn: exit 0
+- moon test --target native: Total tests: 112, passed: 112, failed: 0
+  - P1-8a BATCHGEMV: maxrel=8.940697e-7（n_tok=4, n_out=64, k=1024, Q8_0）
+- moon build / verify_all：见后续提交
+
+## 踩坑
+1. mad.lo 写成三操作数（应为 mul + add）→ ptxas Arguments mismatch。
+2. Y 的行长度误用 token 数（p_n）而非输出行数 → 数值错位；改用 [m][n] 布局后，
+   无需新增参数即可对齐。
+
+## P1-8 剩余范围与收益上限（供决策）
+- 步骤 2（注意力层多 token 路径）：批量投影 + 逐 token 复用现有核
+  （RMS-norm / rope / KV 写入 / scores-softmax-加权和）+ 批量输出投影。
+- 步骤 3（prefill 编排 + 写盘接口）：层循环的批量/串行混合。
+- **收益上限**：18 个 recurrent 层因状态按 token 递归，必须逐 token，
+  批量收益只来自 6 个注意力层（6/24）；当前 prefill 5.3 ms/token，
+  批量化后整体上限约 25% 的 TTFT 改善。
+- decode 路径不受影响（仍逐 token），P1-9 的两项验收门槛已达成
+  （93.02 tok/s、token 与 llama.cpp oracle 逐个一致）。

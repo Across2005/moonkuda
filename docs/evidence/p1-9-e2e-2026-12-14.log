@@ -1,0 +1,50 @@
+P1-9 端到端验收 证据 — 2026-12-14
+
+## 验收结论（两项门槛全部通过）
+1. **吞吐门槛**：24 层纯 GPU decode **93.02 tok/s ≥ 50**（10.75 ms/token）✓
+   （P1-9b，提交 9741c85；证据 p1-9b-perf-2026-12-14.log）
+2. **oracle 一致性**：设备端贪心生成的 token id 与 **llama.cpp fork oracle 逐个一致** ✓
+   （P1-9c：device=11,353,599,264,3296,883,279,4864 == oracle 同序列）
+
+## oracle 对拍的完整做法（本轮新建）
+fork 的 qwen35 只认 split 形态，0.8B 是 fused 形态 → 直接加载报
+"check_tensor_dims: tensor 'blk.0.ssm_beta.weight' not found"。
+解决：**写形态转换器**（tools/convert_gguf_split.py，正式入库）：
+- ssm_beta_alpha [1024,32] → ssm_beta [1024,16] + ssm_alpha [1024,16]
+- attn_qkv_gate [1024,8192] → attn_qkv [1024,6144] + attn_gate [1024,2048]
+- 切分是「输出行区间」的纯字节切片：ggml 布局 ne0 是输入维，每个输出行都是
+  整块（34 B）组成的，行边界天然块对齐（列切分会在 Q8_0 上错位，本轮踩过）
+- 同时把 chat_template 换成只渲染用户内容的最小模板，使 oracle 的 prompt
+  就是裸 prompt（1 token），与设备端喂的 token id 完全同口径
+产物：E:/model/_snapshots/.moonkuda/qwen08b-split.gguf（811,837,056 B，不进 git）
+
+oracle 复现命令与输出：
+  llama-cli.exe -m qwen08b-split.gguf -p "Hello" --temp 0 -n 8 --no-display-prompt -v
+  prompt eval time = 187.90 ms / 1 tokens
+  next token: 11 ',' / 353 ' I' / 599 ' have' / 264 ' a' / 3296 ' question'
+              / 883 ' about' / 279 ' the' / 4864 ' relationship'
+
+设备端复现（测试 P1-9c）：prompt token id [9419]（"Hello"），贪心 8 token
+  P1-9c ORACLE: device=11,353,599,264,3296,883,279,4864
+                 oracle=11,353,599,264,3296,883,279,4864
+
+## 门禁（本轮实跑）
+- moon check --target native --deny-warn: exit 0
+- moon test --target native: Total tests: 111, passed: 111, failed: 0
+  （P1-7d 全栈 [15,1] == host 锚点；P1-9b 93.02 tok/s；P1-9c oracle 逐个一致）
+- moon build --target native: exit 0
+- pwsh tools/verify_all.ps1: VERIFY-ALL: PASS
+
+## 转换器踩过的坑（已固化进脚本注释）
+1. gguf 库的 writer 的 raw_shape 约定是「末维为行字节数」，不是元素数。
+2. 量化张量的 raw_shape = (输出行数, (ne0/32)*34)；F32 张量 = (输出行数, ne0)。
+3. 写入顺序：write_header_to_file → write_kv_data_to_file → write_tensors_to_file
+   → close（write_tensors_to_file 内部会写 TI，不能单独调 write_ti_data_to_file）。
+4. 读数组字段要用 f.contents()，f.data 对该库返回的是退化的 int 列表
+   （用它写 tokenizer 会得到 "invalid string position"）。
+5. 切分轴是输出行（ne1），不是输入维（ne0）。
+
+## 遗留
+- 温度/top-p 采样与 EOS 之外的停止条件仍缺（P1-9 的采样口径留 P1-9/P3 决策）。
+- prefill 仍逐 token（P1-8 批量化未做），prefill 5.3 ms/token。
+- 转换器产物 811 MB 在 E:/model 下，不进 git。

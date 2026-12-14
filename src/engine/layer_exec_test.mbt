@@ -692,3 +692,90 @@ test "P1-9b: device decode throughput on the 24-layer stack" {
   @engine.free_resident(res)
   ignore(@engine.stream_destroy(stream))
 }
+
+test "P1-9c: device greedy tokens match the llama.cpp oracle on the same prompt" {
+  if !@engine.qwen08b_gguf_present() { println("P1-9c SKIP"); assert_eq(true, true); return }
+  let dim = 1024
+  let ffn = 3584
+  let n_heads = 8
+  let n_kv = 2
+  let head_dim = 256
+  let q_dim = n_heads * head_dim
+  let kv_dim = n_kv * head_dim
+  let conv_dim = 6144
+  let inner = 2048
+  let ss = 128
+  let vocab = 248320
+  let eps : Float = 0.000001
+  let seq_cap = 16
+  let m = match @engine.read_gguf_meta(@engine.QWEN08B_GGUF, @engine.GGUF_HEAD_BYTES) {
+    Some(x) => x; None => { assert_eq("ok", "gguf"); return }
+  }
+  let a = match @engine.arch_from_gguf(m) { Some(x) => x; None => { assert_eq("ok", "arch"); return } }
+  let kn = match @engine.load_gen_kernels() {
+    Ok(x) => x; Err(e) => { println("P1-9c load: " + @engine.transport_error_string(e)); assert_eq("ok", "load"); return }
+  }
+  let names = @engine.resident_tensor_names(m, a)
+  let mut largest = 0
+  for nm in names {
+    match @engine.gguf_tensor(m, nm) {
+      Some(t) => { let b = @engine.tensor_bytes(t); if b > largest { largest = b } }
+      None => ()
+    }
+  }
+  let res = match @engine.upload_all(m, names, largest + 1024) {
+    Ok(x) => x
+    Err(e) => { println("P1-9c upload: " + @engine.transport_error_string(e)); assert_eq("ok", "upload"); return }
+  }
+  let states = match @engine.alloc_device_states(a, seq_cap) {
+    Ok(x) => x; Err(_) => { assert_eq("ok", "states"); return }
+  }
+  @engine.gen_state_zero(states)
+  let lw : Array[@engine.LayerWeightsDev] = []
+  for i in 0..<@engine.arch_layer_count(a) {
+    match @engine.layer_weights_build(res, a, i) {
+      Some(w) => lw.push(w)
+      None => { println("P1-9c FAIL: layer " + i.to_string()); assert_eq("ok", "layer weights"); return }
+    }
+  }
+  let sc = match @engine.gen_scratch_alloc(lw.length(), dim, q_dim, kv_dim, conv_dim,
+                                        inner, 16, 16, ss, seq_cap, n_heads,
+                                        vocab, seq_cap) {
+    Ok(x) => x; Err(_) => { assert_eq("ok", "scratch"); return }
+  }
+  let st = FixedArray::make(1, 0UL)
+  guard @engine.stream_create(st) is Ok(stream) else { assert_eq("ok", "stream"); return }
+  match @engine.upload_rope_tables(sc.layer.attn, 10000000.0, 32, stream) {
+    Ok(_) => ()
+    Err(_) => { assert_eq("ok", "rope tables"); return }
+  }
+  let lmw = match @engine.lmhead_from_resident(res) {
+    Some(x) => x; None => { assert_eq("ok", "lmhead"); return }
+  }
+  // prompt: the token id of "Hello" (9419); the oracle uses the same prompt
+  let prompt : Array[Int] = [9419]
+  let toks = match @engine.gen_dev_greedy(kn, lw, states, sc, lmw, prompt, 8, -1,
+                                        dim, ffn, vocab, n_heads, n_kv, head_dim,
+                                        eps, stream) {
+    Ok(x) => x
+    Err(e) => { println("P1-9c gen: " + @engine.transport_error_string(e)); assert_eq("ok", "gen"); return }
+  }
+  // llama.cpp oracle (split-form GGUF, chat template replaced by the raw
+  // prompt): llama-cli -m qwen08b-split.gguf -p "Hello" --temp 0 -n 8
+  // -> next token: 11 353 599 264 3296 883 279 4864
+  let oracle = [11, 353, 599, 264, 3296, 883, 279, 4864]
+  let mut got = ""
+  let mut ok = true
+  for i in 0..<8 {
+    got = got + toks[i].to_string()
+    if i < 7 { got = got + "," }
+    if toks[i] != oracle[i] { ok = false }
+  }
+  println("P1-9c ORACLE: device=" + got + " oracle=11,353,599,264,3296,883,279,4864")
+  assert_eq(toks.length(), 8)
+  assert_eq(ok, true)
+  ignore(@engine.gen_scratch_free(sc))
+  @engine.free_device_states(states)
+  @engine.free_resident(res)
+  ignore(@engine.stream_destroy(stream))
+}

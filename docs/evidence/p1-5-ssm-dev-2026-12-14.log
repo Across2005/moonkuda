@@ -1,0 +1,44 @@
+P1-5 设备端 SSM step 核 证据 — 2026-12-14
+
+## 交付
+新增 src/engine/ssm_ptx.mbt（5 个 PTX 核：ssm_conv_step / ssm_l2norm_seg /
+ssm_gate / ssm_delta_step / ssm_gated_norm）、src/engine/ssm_dev.mbt（加载器 +
+权重/scratch + ssm_step_dev 组合发射器，10 次 launch/层）、
+src/engine/ssm_dev_test.mbt（blk.1 真实权重双 token 对拍）。
+
+## 张量 dtype 实测（gguf 库直读）
+ssm_a/ssm_conv1d/ssm_dt.bias/ssm_norm = F32；attn_qkv_gate/ssm_beta_alpha/
+ssm_out = Q8_0。无新反量化核需求；gate 标量走设备端核（方案 B 未触发）。
+
+## 门禁（本轮实跑）
+- moon check --target native --deny-warn: exit 0
+- moon test --target native: Total tests: 103, passed: 103, failed: 0（≥102）
+  - P1-5 TOK0: maxrel=5.9604645e-8 conv_diff=1.37e-6 q_diff=6.4e-7
+    k_diff=5.4e-7 state_diff=6.7e-8
+  - P1-5 TOK1: maxrel=4.7683716e-7 conv_diff=2.03e-6 state_diff=2.24e-7
+  （全部 ≤ 1e-5；TOK1 证明 ring pos 推进与 delta 状态跨 token 累积正确）
+- moon build --target native: exit 0
+- pwsh tools/verify_all.ps1: VERIFY-ALL: PASS
+
+## 调试过程抓到的缺陷（全部修复，均有红→绿命令）
+1. ssm_gate: mad.lo 只给 3 操作数（应为 mul）→ ptxas Arguments mismatch。
+2. ssm_delta_step v1: %koff 用未初始化累加的 mad（野地址）。
+3. ssm_delta_step v2: L3 状态写回复用了 k 载入的字节偏移 %ro → 状态永远写 0；
+   探针（s=4 微型状态）逐步二分定位。
+4. 【关键教训】非 ld.param 派生的 u64 基址寄存器参与 add.u64 会在 sm_90 上
+   运行期炸（rc=700/719，ptxas 无告警）：%rs 方案失败，统一改为
+   「param 基址 + 单 u32 字节偏移重算」模式后通过。
+5. ssm_gate: %ro 复用 alpha 偏移 (hv+i)*4 去读 dt[i]/a[i] 并写 decay[i]，
+   三处下标越界（decay0=0 vs 0.8437 定位）。
+6. ssm_gated_norm: WR 循环 w 载入用 (base+i)*4 偏移（应为 i*4，越界读）。
+7. 测试侧: host 参考把整个 conv_out 传作 v（缺 2*hk*ss 偏移），2.02x 偏差。
+8. gnorm 改为非原地（delta→out_pre，gnorm 读 out_pre 写 out），消除原地
+   读写的锁步假设。
+
+## 发射次数
+每层每 token 10 次 kernel launch（rms / qkvz gemv / conv / l2norm q / l2norm k /
+ba gemv / gate / delta / gnorm / out gemv / residual add 计 11 次含 add），
+≤12 满足 P1-7 复核口径。
+
+## 遗留
+- tools/_probe_ssm_dtype.py 等临时脚本未删除（本地策略拦截删除），未入库。

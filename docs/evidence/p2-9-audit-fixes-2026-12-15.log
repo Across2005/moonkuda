@@ -1,0 +1,43 @@
+# L22（p2-9）审计修复 · 验收证据
+日期: 2026-12-15 · 蓝图: 会话 plan.md（L22 v2, 用户批准+两处前提修正） · 赛道: C · 基线: a0bcbc0
+
+## 结论
+- 125/125（新增 L22 T 哨兵测试），全锚逐位；四门禁见下。
+- 修复：stale-probs 由「依赖耦合」升级为「内核自保证」（softmax_rows_z 尾清零）；
+  C shim memset 参数序（静默 no-op 坐实并修复，P1 零回归）；plane 孤儿缓冲出口。
+- 前提修正记录：判别测试预期「先红」未成立（HEAD 上绿）——kv_reset 真清零使陈旧
+  probs×零 V 中性化，正确性是三方位置耦合；T 转为耦合哨兵（reset 退化即红）。留证：
+  L22 T: bitwise_equal=true h1_0=6.2334375 h2_0=6.2334375 h1_7=7.643588 h2_7=7.643588
+
+## 各对象原始输出
+### M（softmax_z, 5→3 发射）
+P2-5 A-2 ATTN: maxrel=2.9802322e-7 (blk.1 pos 0..3)   <- 与基线逐位一致=M-2 折叠位级等价
+P2-5 E FORWARD: rel_l2=0.0000037066607 ...（逐位不变）
+hy_attn_dev 头循环体 launch=3（scores/softmaxz/ws），moonku_cu_memset 于 hy_attn.mbt 0 命中
+### F（memset shim）
+修复前: p_cuMemsetD8_v2(p, bytes, value) → N=value=0 → 全调用 no-op（gen_dev:73/77/80, hy_attn:299）
+修复后套件: P1-7d GEN: tokens=2:15,1 · P1-9c ORACLE: device==oracle 逐个一致（X3 解除）
+### G2（plane 守卫）+ P2-3b 相对断言
+P2-3b RING H2D: GB/s=23.652248 · P2-3b LEGACY H2D: GB/s=12.309185 → 比值 1.92（门=同轮≥1.10）
+绝对带宽历史: ring 17.0/21.6/23.65（共享负载漂移，故弃绝对门）
+### H（吞吐对照，L22 不承诺收益）
+median 516/564/612 ms 三轮带 = 读链主导抖动；launch 削减收益待 L23-Y 并行读后显形。
+
+## 门禁
+check exit 0
+Total tests: 125, passed: 125, failed: 0.
+GATE-OK: self-test exit=1（红绿自测正常）· WARN-GATE: PASS
+STAGE-OK: build
+SC C1-META/C1-TENSORS/C2-DIMS PASS · C3-REPLAY bit_identical=true · C4-ROUTE top-8 distinct · C5-FORWARD rms=25.456217/22.298428
+SELFCHECK: PASS
+BENCH first_token_ids=[15,1,198,2,3] · STAGE-OK: bench
+VERIFY-ALL: PASS（bg_edf2c37c，2026-12-15 14:20）
+注：本 verify_all 覆盖 L22 提交 98abe68/9e63c13/3a8dcfa 的最终树；推送按 L25 约束暂停（见待推清单）。
+
+## 提交链
+T 哨兵/相对断言/softmax_z: 步骤 2 提交（含 hy_attn/hy_attn_test/hy_forward/plane_dev_test）
+memset: 步骤 3 提交（ffi/moonkuda_stub.c）· plane 守卫: 步骤 4 提交（plane_dev.mbt）
+
+## L23 衔接
+- L23 v3 蓝图已落盘；L0-6 枢纽零带货判据、Y-1 预 pin 静态环（吸收 X 释放路径）、
+  Z-6/Z-7 激活稀疏护栏；实测预期带 3-8 tok/s，warm 顶 5.0，不承诺 20-40。

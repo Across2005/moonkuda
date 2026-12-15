@@ -79,6 +79,15 @@ test "P2-8 H: steady decode throughput + determinism (pure GPU)" {
   println(pm1 + "]")
   println("P2-8 H R1: " + s1)
   println("P2-8 H R2: " + s2)
+  // attribution: round-2 steps include LM head+syncs (~5 samples); time the
+  // first step WITHOUT sampling to split forward vs head/disk-warm effects.
+  let a0 = Float::from_int(@ffi.moonku_time_ms().to_int())
+  ignore(@engine.hy_forward_step_dev(f, prompt[0], 0, stream))
+  ignore(@engine.stream_sync(stream))
+  let a1 = Float::from_int(@ffi.moonku_time_ms().to_int())
+  ignore(@engine.hy_sample_dev(f, stream))
+  let a2 = Float::from_int(@ffi.moonku_time_ms().to_int())
+  println("P2-8 ATTR: fwd0_ms=" + (a1 - a0).to_string() + " head_ms=" + (a2 - a1).to_string())
   let mut pm = "P2-8 H STEPS2: ["
   for v in m2 { pm = pm + v.to_string() + "," }
   println(pm + "]")

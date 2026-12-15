@@ -73,6 +73,15 @@ pub extern "C" fn moonku_cu_host_write(host_ptr : UInt64, src : FixedArray[Byte]
 
 pub extern "C" fn moonku_cu_host_h2d_async(host_ptr : UInt64, dst : UInt64, bytes : Int64, stream : UInt64) -> Int = "moonku_cu_host_h2d_async"
 
+#borrow(path_ptr, ptrs_out)
+pub extern "C" fn moonku_reader_init(path_ptr : FixedArray[Byte], path_len : Int, nslots : Int, slot_bytes : Int, ptrs_out : FixedArray[UInt64]) -> Int64 = "moonku_reader_init"
+pub extern "C" fn moonku_reader_post(h : Int64, off : Int64, len : Int) -> Int = "moonku_reader_post"
+pub extern "C" fn moonku_reader_state(h : Int64, slot : Int) -> Int = "moonku_reader_state"
+pub extern "C" fn moonku_reader_ptr(h : Int64, slot : Int) -> UInt64 = "moonku_reader_ptr"
+pub extern "C" fn moonku_reader_sent(h : Int64, slot : Int) -> Int = "moonku_reader_sent"
+pub extern "C" fn moonku_reader_reclaim(h : Int64) -> Int = "moonku_reader_reclaim"
+pub extern "C" fn moonku_reader_free(h : Int64) -> Int = "moonku_reader_free"
+
 pub extern "C" fn moonku_cu_memset(ptr : UInt64, offset : Int64, value : Byte, bytes : Int64) -> Int = "moonku_cu_memset"
 
 #borrow(params)

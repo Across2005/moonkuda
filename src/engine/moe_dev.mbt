@@ -263,6 +263,20 @@ pub fn moe_ffn_dev(kn : MoEKernels, p : WeightPlane, w : MoeWeightsDev,
     experts[j + 1] = ce
     weights[j + 1] = cw
   }
+  // 4.5 L25-Y: with the routing set fixed, queue all expert slices now
+  // (the only enqueue point, Z-7). The background threads fill slots while
+  // the shared expert computes; reclaim frees the previous layer's sent
+  // slots (the router readback just synced the stream).
+  plane_reader_reclaim(p)
+  for j in 0..<experts.length() {
+    let e = experts[j]
+    plane_prefetch(p, w.gate_exps.file_off + (e * w.gate_exps.slice_bytes).to_int64(),
+                    w.gate_exps.slice_bytes)
+    plane_prefetch(p, w.up_exps.file_off + (e * w.up_exps.slice_bytes).to_int64(),
+                    w.up_exps.slice_bytes)
+    plane_prefetch(p, w.down_exps.file_off + (e * w.down_exps.slice_bytes).to_int64(),
+                    w.down_exps.slice_bytes)
+  }
   // 5. shared expert (BF16 SiLU-FFN, always on)
   let sg1 = launch_fused_gemv(kn.fbf16, w.sh_gate, s.xn, s.sh_gate, fe, dim, stream)
   let sg2 = launch_fused_gemv(kn.fbf16, w.sh_up, s.xn, s.sh_up, fe, dim, stream)

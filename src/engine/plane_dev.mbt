@@ -64,6 +64,16 @@ pub struct WeightPlane {
   mut hits2 : Int
   mut misses : Int
   mut evictions : Int
+  ///| L25-Y background reader handle (0 = not attached) and slot records.
+  mut reader : Int64
+  mut r_slot_off : Array[Int64]
+  mut r_slot_len : Array[Int]
+  ///| Hub cargo counter: expert bytes staged through the managed heap.
+  mut hub_bytes : Int64
+  ///| Replay probes for the Z-6 keep-warm decision.
+  hist : Map[String, Bool]
+  mut first_miss : Int
+  mut replay_miss : Int
 }
 
 ///| Create a plane with the given Tier 1 / Tier 2 byte budgets.
@@ -83,6 +93,13 @@ pub fn plane_new(tier1_budget : Int, tier2_budget : Int) -> WeightPlane {
     hits2: 0,
     misses: 0,
     evictions: 0,
+    reader: 0L,
+    r_slot_off: [],
+    r_slot_len: [],
+    hub_bytes: 0L,
+    hist: Map([], capacity=512),
+    first_miss: 0,
+    replay_miss: 0,
   }
 }
 
@@ -232,6 +249,7 @@ pub fn plane_fetch_expert(p : WeightPlane, path : String, key : String,
   // hot slice is a pure DMA (no host copy, no per-transfer pinning cost)
   let mut src_pin : UInt64 = 0UL
   let mut src_bytes : FixedArray[Byte] = []
+  let mut src_slot = -1
   match p.tier2.get(key) {
     Some(e) => {
       src_pin = e.pinned
@@ -241,7 +259,52 @@ pub fn plane_fetch_expert(p : WeightPlane, path : String, key : String,
     }
     None => {
       p.misses = p.misses + 1
+      if p.hist.contains(key) { p.replay_miss = p.replay_miss + 1 }
+      else { p.first_miss = p.first_miss + 1; p.hist.set(key, true) }
+      if p.reader != 0L {
+        // L25-Y: background reader path. Bytes go disk -> pinned slot ->
+        // device; the MoonBit managed heap never holds an expert slice
+        // (hub cargo counter stays 0). Tier 2 caching is skipped here on
+        // purpose: keep-warm is handled by the Z protection set instead.
+        let mut si = plane_reader_match(p, file_off, slice_bytes)
+        if si < 0 {
+          let s = @ffi.moonku_reader_post(p.reader, file_off, slice_bytes)
+          if s > 0 {
+            p.r_slot_off[s - 1] = file_off
+            p.r_slot_len[s - 1] = slice_bytes
+            si = s - 1
+          } else {
+            // exhausted: all queued H2Ds finished at the caller's last sync;
+            // force one now, reclaim sent slots, and retry a single time
+            if stream_sync(stream) != 0 {
+              return Err(Unsupported("reader pressure sync failed"))
+            }
+            ignore(@ffi.moonku_reader_reclaim(p.reader))
+            let s2 = @ffi.moonku_reader_post(p.reader, file_off, slice_bytes)
+            if s2 <= 0 { return Err(Unsupported("reader slots exhausted")) }
+            p.r_slot_off[s2 - 1] = file_off
+            p.r_slot_len[s2 - 1] = slice_bytes
+            si = s2 - 1
+          }
+        }
+        let mut st = @ffi.moonku_reader_state(p.reader, si)
+        let mut spins = 0
+        while st == 1 || st == 0 {
+          spins = spins + 1
+          if spins > 50000000 {
+            return Err(Unsupported("reader wait timeout: " + key))
+          }
+          st = @ffi.moonku_reader_state(p.reader, si)
+        }
+        // state 3 = sent earlier this session but never reclaimed yet: the
+        // slot still holds these exact bytes, reuse directly (re-sent marks
+        // are a no-op in C for non-filled slots)
+        if st != 2 && st != 3 { return Err(Unsupported("reader fill failed: " + key)) }
+        src_pin = @ffi.moonku_reader_ptr(p.reader, si)
+        src_slot = si
+      } else {
       let buf = FixedArray::make(slice_bytes, (0 : Byte))
+      p.hub_bytes = p.hub_bytes + slice_bytes.to_int64()
       let pb = plane_path_bytes(path)
       let got = @ffi.moonku_read_file_at(pb, path.length(), file_off, buf, slice_bytes)
       if got != slice_bytes {
@@ -264,6 +327,7 @@ pub fn plane_fetch_expert(p : WeightPlane, path : String, key : String,
         src_pin = ph
         p.tier2.set(key, { dev: 0UL, pinned: ph, bytes: slice_bytes, tick: p.tick })
         p.tier2_bytes = p.tier2_bytes + slice_bytes
+      }
       }
     }
   }
@@ -312,6 +376,7 @@ pub fn plane_fetch_expert(p : WeightPlane, path : String, key : String,
         ring.free.push(slot_idx)
         return Err(Unsupported("expert slice H2D failed"))
       }
+      if src_slot >= 0 { ignore(@ffi.moonku_reader_sent(p.reader, src_slot)) }
       ring.owner.set(slot_idx, key)
       p.tier1.set(key, { dev: dst, pinned: 0UL, bytes: slice_bytes, tick: p.tick })
       p.tier1_bytes = p.tier1_bytes + slice_bytes
@@ -326,6 +391,7 @@ pub fn plane_fetch_expert(p : WeightPlane, path : String, key : String,
         ignore(dev_free(out[0]))
         return Err(Unsupported("expert slice H2D failed"))
       }
+      if src_slot >= 0 { ignore(@ffi.moonku_reader_sent(p.reader, src_slot)) }
       while p.tier1_bytes + slice_bytes > p.tier1_budget {
         let (victim, vbytes) = plane_evict_tier1_free(p)
         if victim == "" { break }
@@ -342,6 +408,7 @@ pub fn plane_fetch_expert(p : WeightPlane, path : String, key : String,
 
 ///| Free every device buffer and drop the plane contents.
 pub fn plane_free(p : WeightPlane) -> Unit {
+  if p.reader != 0L { ignore(@ffi.moonku_reader_free(p.reader)); p.reader = 0L }
   match p.ring {
     Some(ring) => slot_ring_free(ring)
     None => ()
@@ -441,6 +508,84 @@ pub fn slot_ring_bytes(r : SlotRing) -> Int {
 ///| Number of free slots.
 pub fn slot_ring_free_count(r : SlotRing) -> Int {
   r.free.length()
+}
+
+///| Attach the background reader (L25-Y): nslots pre-pinned buffers filled
+///| by two C threads. On init failure the plane keeps the old behaviour.
+pub fn plane_attach_reader(p : WeightPlane, path : String, nslots : Int,
+                            slot_bytes : Int) -> Bool {
+  if p.reader != 0L { return true }
+  let pb = FixedArray::make(path.length(), (0 : Byte))
+  for i in 0..<path.length() { pb[i] = path[i].to_byte() }
+  let ptrs = FixedArray::make(nslots, 0UL) // slot base addrs; live queries use moonku_reader_ptr
+  let h = @ffi.moonku_reader_init(pb, path.length(), nslots, slot_bytes, ptrs)
+  if h <= 0L { return false }
+  p.reader = h
+  p.r_slot_off = Array::make(nslots, 0L)
+  p.r_slot_len = Array::make(nslots, 0)
+  ignore(ptrs)
+  true
+}
+
+///| Queue one expert slice AFTER top-k fixed the set (the only enqueue
+///| point, Z-7). No free slot: skip; the fetch will post on demand.
+pub fn plane_prefetch(p : WeightPlane, file_off : Int64, len : Int) -> Unit {
+  if p.reader == 0L { return }
+  if plane_reader_pending(p, file_off, len) { return }
+  let s = @ffi.moonku_reader_post(p.reader, file_off, len)
+  if s > 0 {
+    p.r_slot_off[s - 1] = file_off
+    p.r_slot_len[s - 1] = len
+  }
+}
+
+///| After a stream sync, sent slots are safe to hand back to the reader.
+pub fn plane_reader_reclaim(p : WeightPlane) -> Unit {
+  if p.reader == 0L { return }
+  ignore(@ffi.moonku_reader_reclaim(p.reader))
+}
+
+///| A slot already carrying (off, len) in ANY live state (pending 1,
+///| filled 2, sent 3)? Its bytes are correct or arriving; reposting the
+///| same slice into a second slot doubled slot pressure and exhausted the
+///| pool within one layer (Y round-1 failure). Index or -1.
+fn plane_reader_match(p : WeightPlane, file_off : Int64, len : Int) -> Int {
+  if p.reader == 0L { return -1 }
+  let n = p.r_slot_off.length()
+  for i in 0..<n {
+    if p.r_slot_off[i] == file_off && p.r_slot_len[i] == len {
+      let st = @ffi.moonku_reader_state(p.reader, i)
+      if st == 1 || st == 2 || st == 3 { return i }
+    }
+  }
+  -1
+}
+
+///| Dedup probe for post: a slot whose (off,len) was written under the
+///| lock and is pending/filled still holds the bytes this fetch will want
+///| this layer. Reusing it (instead of posting a copy) is what the constant
+///| expert offsets demand: with fixed slots the same slice reappears every
+///| decode step (measured: 1546 repeat posts vs 1 cold miss).
+fn plane_reader_pending(p : WeightPlane, file_off : Int64, len : Int) -> Bool {
+  if p.reader == 0L { return false }
+  let n = p.r_slot_off.length()
+  for i in 0..<n {
+    if p.r_slot_off[i] == file_off && p.r_slot_len[i] == len {
+      let st = @ffi.moonku_reader_state(p.reader, i)
+      if st == 1 || st == 2 { return true }
+    }
+  }
+  false
+}
+
+///| Hub cargo counter (L0-4: expected 0 with the reader active).
+pub fn plane_hub_bytes(p : WeightPlane) -> Int64 {
+  p.hub_bytes
+}
+
+///| Replay probes: (never-seen misses, previously-activated misses).
+pub fn plane_replay_report(p : WeightPlane) -> (Int, Int) {
+  (p.first_miss, p.replay_miss)
 }
 
 ///| Attach a slot ring as the Tier 1 backing of the plane.

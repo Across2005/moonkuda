@@ -88,6 +88,20 @@ pub fn hy_forward_build(m : GgufMeta, path : String, n_layers : Int,
   // experiment raised hits2 only 0->69 (steady hot set ~4200 entries vs 600
   // capacity), no throughput change, and this host cannot spare the RAM.
   let plane = plane_new(1900000000, 268435456)
+  // L25-Y: attach the background reader sized from the auto-derived profile
+  // (hub rule: descriptors cross the FFI, bytes never touch the heap). A
+  // missing profile or failed init leaves the plane reader-less (legacy
+  // synchronous misses), never a partial state.
+  let prof = match profile_from_gguf(m) {
+    Ok(x) => x
+    Err(_) => return Err(Unsupported("profile derivation failed for " + m.arch))
+  }
+  let slot_b = if prof.max_slice_bytes > 65536 {
+    (prof.max_slice_bytes + 65535) / 65536 * 65536
+  } else {
+    131072
+  }
+  ignore(plane_attach_reader(plane, path, 48, slot_b))
   let asc = match hy_attn_scratch_alloc(dim, q_dim, kv_dim, nh, kv_cap, half, kv_cap) {
     Ok(x) => x; Err(e) => return Err(e)
   }

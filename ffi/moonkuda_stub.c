@@ -357,6 +357,200 @@ int moonku_cu_memset(uint64_t ptr, size_t offset, unsigned char value,
     return p_cuMemsetD8_v2(p, (unsigned char)value, bytes);
 }
 
+/* ---- L25-Y: background expert-slice reader (hub rule: bytes live on the
+ * C side, MoonBit posts descriptors, the GPU gets the data). Two worker
+ * threads fill pre-pinned slots from the GGUF file. No CUDA call happens
+ * in these threads: slots are ordinary pinned host memory and the H2D is
+ * enqueued by the main thread after the slot reaches filled state. ----- */
+#define MKR_MAXSLOT 64
+#define MKR_NJOBS 256
+#define MKR_MAXREADERS 4
+
+typedef struct { volatile LONG state; int64_t off; int len; } mkr_slot_t;
+typedef struct { volatile LONG valid; int slot; int64_t off; int len; } mkr_job_t;
+typedef struct {
+    volatile LONG quit;
+    HANDLE th[2];
+    CRITICAL_SECTION cs;
+    CONDITION_VARIABLE cv;
+    int64_t head, tail;
+    mkr_job_t jobs[MKR_NJOBS];
+    int nslots;
+    int slot_bytes;
+    char path[32768];
+    void *buf[MKR_MAXSLOT];
+    mkr_slot_t meta[MKR_MAXSLOT];
+} mkr_reader_t;
+static mkr_reader_t *g_mkr[MKR_MAXREADERS];
+
+static DWORD WINAPI mkr_worker(LPVOID arg) {
+    mkr_reader_t *r = (mkr_reader_t *)arg;
+    HANDLE f = CreateFileA(r->path, GENERIC_READ, FILE_SHARE_READ, NULL,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    for (;;) {
+        mkr_job_t job;
+        int found = 0;
+        EnterCriticalSection(&r->cs);
+        for (;;) {
+            if (r->quit) { LeaveCriticalSection(&r->cs); goto done; }
+            while (r->head < r->tail) {
+                mkr_job_t *j = &r->jobs[r->head % MKR_NJOBS];
+                if (j->valid) { job = *j; j->valid = 0; r->head++; found = 1; break; }
+                r->head++;
+            }
+            if (found) break;
+            LeaveCriticalSection(&r->cs);
+            SleepConditionVariableCS(&r->cv, &r->cs, 20);
+            EnterCriticalSection(&r->cs);
+        }
+        LeaveCriticalSection(&r->cs);
+        r->meta[job.slot].state = 1;
+        if (f == INVALID_HANDLE_VALUE) {
+            r->meta[job.slot].state = -1;
+        } else {
+            LARGE_INTEGER li;
+            li.QuadPart = job.off;
+            DWORD got = 0;
+            int ok = SetFilePointerEx(f, li, NULL, FILE_BEGIN)
+                     && ReadFile(f, r->buf[job.slot], (DWORD)job.len, &got, NULL)
+                     && (int)got == job.len;
+            r->meta[job.slot].state = ok ? 2 : -1;
+        }
+    }
+done:
+    if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+    return 0;
+}
+
+int64_t moonku_reader_init(const uint8_t *path, int path_len, int nslots,
+                           int slot_bytes, uint64_t *ptrs_out) {
+    if (!path || path_len <= 0 || path_len >= 32768) return -1;
+    if (nslots <= 0 || nslots > MKR_MAXSLOT || slot_bytes <= 0) return -1;
+    if (!p_cuMemHostAlloc) return -996;
+    int rid = -1;
+    for (int i = 0; i < MKR_MAXREADERS; i++)
+        if (!g_mkr[i]) { g_mkr[i] = (mkr_reader_t *)1; rid = i; break; }
+    if (rid < 0) return -2;
+    mkr_reader_t *r = (mkr_reader_t *)calloc(1, sizeof(*r));
+    if (!r) { g_mkr[rid] = NULL; return -2; }
+    memcpy(r->path, path, (size_t)path_len);
+    r->path[path_len] = 0;
+    r->nslots = nslots;
+    r->slot_bytes = slot_bytes;
+    InitializeCriticalSection(&r->cs);
+    InitializeConditionVariable(&r->cv);
+    for (int i = 0; i < nslots; i++) {
+        void *hp = NULL;
+        if (p_cuMemHostAlloc(&hp, (size_t)slot_bytes, 0x01) != 0 || !hp) {
+            while (i > 0) { i--; p_cuMemFreeHost(r->buf[i]); }
+            DeleteCriticalSection(&r->cs);
+            free(r); g_mkr[rid] = NULL;
+            return -3;
+        }
+        r->buf[i] = hp;
+        ptrs_out[i] = (uint64_t)(uintptr_t)hp;
+    }
+    for (int t = 0; t < 2; t++) {
+        r->th[t] = CreateThread(NULL, 0, mkr_worker, r, 0, NULL);
+        if (!r->th[t]) {
+            r->quit = 1;
+            for (int s = 0; s < t; s++) WaitForSingleObject(r->th[s], 2000);
+            for (int i = 0; i < nslots; i++) p_cuMemFreeHost(r->buf[i]);
+            DeleteCriticalSection(&r->cs);
+            free(r); g_mkr[rid] = NULL;
+            return -4;
+        }
+    }
+    g_mkr[rid] = r;
+    return (int64_t)(rid + 1) * 1000;
+}
+
+/* claim a free slot (0 none) and queue a read job; off/len published under
+ * the lock so a worker can never read a half-written descriptor */
+int moonku_reader_post(int64_t h, int64_t off, int len) {
+    mkr_reader_t *r = g_mkr[(int)(h / 1000) - 1];
+    if (!r || r == (mkr_reader_t *)1 || len <= 0 || len > r->slot_bytes) return -1;
+    int chosen = 0;
+    EnterCriticalSection(&r->cs);
+    for (int i = 0; i < r->nslots; i++) {
+        if (r->meta[i].state == 0) {
+            chosen = i + 1;
+            r->meta[i].off = off;
+            r->meta[i].len = len;
+            r->meta[i].state = 1;
+            mkr_job_t *j = &r->jobs[r->tail % MKR_NJOBS];
+            j->slot = i;
+            j->off = off;
+            j->len = len;
+            MemoryBarrier();
+            j->valid = 1;
+            r->tail++;
+            break;
+        }
+    }
+    LeaveCriticalSection(&r->cs);
+    if (chosen) WakeConditionVariable(&r->cv);
+    return chosen;
+}
+
+/* 0 free, 1 pending, 2 filled, -1 error */
+int moonku_reader_state(int64_t h, int slot) {
+    mkr_reader_t *r = g_mkr[(int)(h / 1000) - 1];
+    if (!r || r == (mkr_reader_t *)1 || slot < 0 || slot >= r->nslots) return -1;
+    LONG v = r->meta[slot].state;
+    MemoryBarrier();
+    return (int)v;
+}
+
+uint64_t moonku_reader_ptr(int64_t h, int slot) {
+    mkr_reader_t *r = g_mkr[(int)(h / 1000) - 1];
+    if (!r || r == (mkr_reader_t *)1 || slot < 0 || slot >= r->nslots) return 0;
+    return (uint64_t)(uintptr_t)r->buf[slot];
+}
+
+/* consumer marks a filled slot as sent once its H2D is enqueued; reclaim
+ * turns sent back into free at the next stream sync */
+int moonku_reader_sent(int64_t h, int slot) {
+    mkr_reader_t *r = g_mkr[(int)(h / 1000) - 1];
+    if (!r || r == (mkr_reader_t *)1 || slot < 0 || slot >= r->nslots) return -1;
+    if (r->meta[slot].state != 2) return -2;
+    r->meta[slot].state = 3;
+    return 0;
+}
+
+/* after a device sync, slots whose DMA completed become free */
+int moonku_reader_reclaim(int64_t h) {
+    mkr_reader_t *r = g_mkr[(int)(h / 1000) - 1];
+    if (!r || r == (mkr_reader_t *)1) return -1;
+    int n = 0;
+    /* sent(3): DMA done at this sync. filled(2) but unconsumed this layer:
+     * its bytes belong to a stale step and nothing references the slot
+     * after the layer's fetches ended - both return to free(0). pending(1)
+     * stays: its fread is in flight. */
+    for (int i = 0; i < r->nslots; i++) {
+        LONG s = r->meta[i].state;
+        if (s == 3 || s == 2) { r->meta[i].state = 0; n++; }
+    }
+    return n;
+}
+
+int moonku_reader_free(int64_t h) {
+    int idx = (int)(h / 1000) - 1;
+    if (idx < 0 || idx >= MKR_MAXREADERS) return -1;
+    mkr_reader_t *r = g_mkr[idx];
+    if (!r || r == (mkr_reader_t *)1) return -1;
+    EnterCriticalSection(&r->cs);
+    r->quit = 1;
+    WakeAllConditionVariable(&r->cv);
+    LeaveCriticalSection(&r->cs);
+    for (int t = 0; t < 2; t++) if (r->th[t]) WaitForSingleObject(r->th[t], 3000);
+    if (p_cuMemFreeHost) for (int i = 0; i < r->nslots; i++) p_cuMemFreeHost(r->buf[i]);
+    DeleteCriticalSection(&r->cs);
+    g_mkr[idx] = NULL;
+    free(r);
+    return 0;
+}
+
 /* params points to an array of uint64_t VALUES; build void** of addresses
  * to each value as the CUDA ABI requires. count = number of parameters. */
 int moonku_cu_launch(uint64_t fn, unsigned int gx, unsigned int gy,

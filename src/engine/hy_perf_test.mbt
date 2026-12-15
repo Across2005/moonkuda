@@ -70,6 +70,10 @@ test "P2-8 H: steady decode throughput + determinism (pure GPU)" {
   @engine.hy_kv_reset(f, stream)
   let (r2, m2) = perf_round(f, prompt, 6, stream)
   let stats1 = @engine.plane_stats(f.plane)
+  let hub = @engine.plane_hub_bytes(f.plane)
+  let rep = @engine.plane_replay_report(f.plane)
+  println("P2-8 HUB: bytes=" + hub.to_string() + " replay=" + rep.0.to_string() +
+    "/" + rep.1.to_string())
   let mut s1 = ""
   for v in r1 { s1 = s1 + v.to_string() + "," }
   let mut s2 = ""

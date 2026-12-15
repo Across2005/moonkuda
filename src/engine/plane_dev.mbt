@@ -64,6 +64,8 @@ pub struct WeightPlane {
   mut hits2 : Int
   mut misses : Int
   mut evictions : Int
+  ///| L25-Z: keep-warm protection flag (forward contexts opt in).
+  mut warm : Bool
   ///| L25-Y background reader handle (0 = not attached) and slot records.
   mut reader : Int64
   mut r_slot_off : Array[Int64]
@@ -93,6 +95,7 @@ pub fn plane_new(tier1_budget : Int, tier2_budget : Int) -> WeightPlane {
     hits2: 0,
     misses: 0,
     evictions: 0,
+    warm: false,
     reader: 0L,
     r_slot_off: [],
     r_slot_len: [],
@@ -170,11 +173,50 @@ fn plane_lru_take(m : Map[String, PlaneEntry]) -> (String, PlaneEntry?) {
   (victim, Some(ent))
 }
 
+///| L25-Z keep-warm victim choice: within the protected byte allowance,
+///| skip Tier 1 entries whose key was activated in a previous step (hist)
+///| - replay misses measured 6153/10947 on hy-mt3 (56%), all of them
+///| previously-activated keys the LRU had thrown away. When the allowance
+///| is exhausted (or nothing unprotected remains) eviction proceeds
+///| normally, so new experts can never starve.
+fn plane_lru_take_warm(p : WeightPlane, m : Map[String, PlaneEntry],
+                        prot_cap : Int64) -> (String, PlaneEntry?) {
+  let mut kept : Int64 = 0L
+  let mut victim = ""
+  let mut victim_tick = 0
+  let mut first = true
+  for (k, e) in m {
+    let hot = p.hist.contains(k) && kept + e.bytes.to_int64() <= prot_cap
+    if hot {
+      kept = kept + e.bytes.to_int64()
+      continue
+    }
+    if first || e.tick < victim_tick {
+      victim = k
+      victim_tick = e.tick
+      first = false
+    }
+  }
+  if victim == "" {
+    // everything fits in the allowance: fall back to plain LRU so the
+    // pool can still rotate under a fully-hot working set
+    return plane_lru_take(m)
+  }
+  let ent = match m.get(victim) { Some(x) => x; None => return ("", None) }
+  m.remove(victim)
+  (victim, Some(ent))
+}
+
 ///| Drop the least recently used Tier 1 entry (the caller frees its device
 ///| buffer). Returns the evicted key and its byte length, or an empty string
 ///| when nothing had to be evicted.
 pub fn plane_evict_tier1(p : WeightPlane) -> (String, Int) {
-  let (victim, eo) = plane_lru_take(p.tier1)
+  let (victim, eo) =
+    if p.warm {
+      plane_lru_take_warm(p, p.tier1, p.tier1_budget.to_int64() * 75L / 100L)
+    } else {
+      plane_lru_take(p.tier1)
+    }
   match eo {
     Some(e) => {
       p.tier1_bytes = p.tier1_bytes - e.bytes
@@ -189,7 +231,12 @@ pub fn plane_evict_tier1(p : WeightPlane) -> (String, Int) {
 ///| released at eviction, not only at plane_free, or long runs grow VRAM
 ///| monotonically until an allocation fails mid-generation.
 fn plane_evict_tier1_free(p : WeightPlane) -> (String, Int) {
-  let (victim, eo) = plane_lru_take(p.tier1)
+  let (victim, eo) =
+    if p.warm {
+      plane_lru_take_warm(p, p.tier1, p.tier1_budget.to_int64() * 75L / 100L)
+    } else {
+      plane_lru_take(p.tier1)
+    }
   match eo {
     Some(e) => {
       if e.dev != 0UL { ignore(dev_free(e.dev)) }
@@ -586,6 +633,17 @@ pub fn plane_hub_bytes(p : WeightPlane) -> Int64 {
 ///| Replay probes: (never-seen misses, previously-activated misses).
 pub fn plane_replay_report(p : WeightPlane) -> (Int, Int) {
   (p.first_miss, p.replay_miss)
+}
+
+///| Enable Z keep-warm protection on this plane (the forward build
+///| turns it on; all other planes keep plain LRU semantics).
+pub fn plane_enable_warm(p : WeightPlane) -> Unit {
+  p.warm = true
+}
+
+///| Supply counters for the Z-3 keep-warm gate: (tier1 hits, tier1 misses).
+pub fn plane_hit_counters(p : WeightPlane) -> (Int, Int) {
+  (p.hits1, p.misses)
 }
 
 ///| Attach a slot ring as the Tier 1 backing of the plane.

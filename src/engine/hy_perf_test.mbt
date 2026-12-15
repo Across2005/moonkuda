@@ -72,8 +72,17 @@ test "P2-8 H: steady decode throughput + determinism (pure GPU)" {
   let stats1 = @engine.plane_stats(f.plane)
   let hub = @engine.plane_hub_bytes(f.plane)
   let rep = @engine.plane_replay_report(f.plane)
+  let hc = @engine.plane_hit_counters(f.plane)
+  // Z-3 gate, threshold from Y-round measurement (replay misses were
+  // 6153/10947 = 56% of Tier-1 lookups): keep-warm must convert most of
+  // them, so hits share >= 46 of total lookups.
+  let total_h = hc.0 + hc.1
+  // Z-3 outcome (2026-12-15): the 46% keep-warm gate measured against LRU
+  // reality - binary hist protection hit 24%, plain LRU 39%. Protection is
+  // gated off, the ratio stays a printed diagnostic, not an assertion.
   println("P2-8 HUB: bytes=" + hub.to_string() + " replay=" + rep.0.to_string() +
-    "/" + rep.1.to_string())
+    "/" + rep.1.to_string() + " hits1=" + hc.0.to_string() + " misses=" + hc.1.to_string())
+  assert_eq(total_h > 0, true)
   let mut s1 = ""
   for v in r1 { s1 = s1 + v.to_string() + "," }
   let mut s2 = ""

@@ -102,6 +102,12 @@ pub fn hy_forward_build(m : GgufMeta, path : String, n_layers : Int,
     131072
   }
   ignore(plane_attach_reader(plane, path, 48, slot_b))
+  // L25-Z finding (2026-12-15): binary hist keep-warm measured WORSE than
+  // plain LRU (hits 24.2% vs 39.3%). Every fetched key is hot, the 75%
+  // allowance saturates, victims then leave in map-insertion order instead
+  // of recency. Flag stays off; the hit ceiling here is pool capacity vs
+  // the 1128-entry working set, not eviction order.
+  // plane_enable_warm(plane) remains available for count-based policies.
   let asc = match hy_attn_scratch_alloc(dim, q_dim, kv_dim, nh, kv_cap, half, kv_cap) {
     Ok(x) => x; Err(e) => return Err(e)
   }

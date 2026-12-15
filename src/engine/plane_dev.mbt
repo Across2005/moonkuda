@@ -212,6 +212,12 @@ pub fn plane_evict_tier2(p : WeightPlane) -> (String, Int) {
 pub fn plane_fetch_expert(p : WeightPlane, path : String, key : String,
                           file_off : Int64, slice_bytes : Int,
                           stream : UInt64) -> Result[UInt64, TransportError] {
+  // L22 guard: a slice larger than the device cache budget could not be
+  // tracked after admission (returned untracked, never evicted/freed — an
+  // orphaned device buffer). Reject early instead.
+  if slice_bytes > p.tier1_budget {
+    return Err(Unsupported("expert slice exceeds tier1 budget: " + key))
+  }
   p.tick = p.tick + 1
   match p.tier1.get(key) {
     Some(e) => {

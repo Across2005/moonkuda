@@ -338,6 +338,12 @@ pub fn hy_forward_step_dev(f : HyForward, tok : Int, pos : Int,
   hy_layers(f, f.hA, pos, None, "step ", stream)
 }
 
+///| Read the current hA hidden after syncing (L22 T regression helper).
+pub fn hy_read_hidden(f : HyForward, stream : UInt64) -> FixedArray[Float] {
+  ignore(stream_sync(stream))
+  read_f32_dev(f.hA, f.dim)
+}
+
 ///| LM head top-1 on the current hA hidden (paired with hy_forward_step_dev).
 pub fn hy_sample_dev(f : HyForward, stream : UInt64) -> Result[Int, TransportError] {
   hy_lmhead_dev(f, f.hA, stream)

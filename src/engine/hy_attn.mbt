@@ -84,6 +84,55 @@ pub fn hy_upload_rope_tables(cos_dev : UInt64, sin_dev : UInt64, base : Float,
 }
 
 
+///| L22 softmax_rows_z: softmax over [0,n) with the qk scale folded into
+///| every load, plus deterministic zero fill of [n,cap) — the capacity-
+///| strided weighted sum must never multiply stale probabilities by fresh
+///| V. Bit-equivalent to the old scale-then-softmax composition: the same
+///| mul.f32(raw,scale) value feeds max/sum/write passes. Single row per
+///| block (grid=1, blockDim=32, cap<=8 => one lane-stride pass).
+pub const PTX_SOFTMAX_Z : String =
+  ".version 8.0\n.target sm_90\n.address_size 64\n" +
+  ".visible .entry softmax_rows_z(.param .u64 p_x,.param .u64 p_y," +
+  ".param .u32 p_n,.param .u32 p_cap,.param .f32 p_scale){\n" +
+  " .reg .pred %p; .reg .u32 %i,%n,%cap,%lane,%off; " +
+  ".reg .u64 %px,%py,%ro,%pa,%pax; " +
+  ".reg .f32 %x,%xs,%mx,%t,%e,%sum,%rcp,%sc,%v;\n" +
+  " ld.param.u64 %px,[p_x]; ld.param.u64 %py,[p_y];\n" +
+  " ld.param.u32 %n,[p_n]; ld.param.u32 %cap,[p_cap]; ld.param.f32 %sc,[p_scale];\n" +
+  " mov.u32 %lane,%laneid; mov.f32 %mx,0fFF7FFFFF; mov.u32 %i,%lane;\n" +
+  "MAXL: setp.ge.u32 %p,%i,%n; @%p bra MAXR;\n" +
+  " mul.lo.u32 %off,%i,4; cvt.u64.u32 %ro,%off; add.u64 %pa,%px,%ro; ld.global.f32 %x,[%pa];\n" +
+  " mul.f32 %xs,%x,%sc; max.f32 %mx,%mx,%xs; add.u32 %i,%i,32; bra MAXL;\n" +
+  "MAXR:\n" +
+  " shfl.sync.down.b32 %t,%mx,16,31,0xffffffff; max.f32 %mx,%mx,%t;\n" +
+  " shfl.sync.down.b32 %t,%mx,8,31,0xffffffff; max.f32 %mx,%mx,%t;\n" +
+  " shfl.sync.down.b32 %t,%mx,4,31,0xffffffff; max.f32 %mx,%mx,%t;\n" +
+  " shfl.sync.down.b32 %t,%mx,2,31,0xffffffff; max.f32 %mx,%mx,%t;\n" +
+  " shfl.sync.down.b32 %t,%mx,1,31,0xffffffff; max.f32 %mx,%mx,%t;\n" +
+  " shfl.sync.idx.b32 %mx,%mx,0,31,0xffffffff;\n" +
+  " mov.f32 %sum,0f00000000; mov.u32 %i,%lane;\n" +
+  "SUML: setp.ge.u32 %p,%i,%n; @%p bra SUMR;\n" +
+  " mul.lo.u32 %off,%i,4; cvt.u64.u32 %ro,%off; add.u64 %pa,%px,%ro; ld.global.f32 %x,[%pa];\n" +
+  " mul.f32 %xs,%x,%sc; sub.f32 %e,%xs,%mx; mul.f32 %e,%e,0f3FB8AA3B; ex2.approx.f32 %e,%e; add.f32 %sum,%sum,%e;\n" +
+  " add.u32 %i,%i,32; bra SUML;\n" +
+  "SUMR:\n" +
+  " shfl.sync.down.b32 %t,%sum,16,31,0xffffffff; add.f32 %sum,%sum,%t;\n" +
+  " shfl.sync.down.b32 %t,%sum,8,31,0xffffffff; add.f32 %sum,%sum,%t;\n" +
+  " shfl.sync.down.b32 %t,%sum,4,31,0xffffffff; add.f32 %sum,%sum,%t;\n" +
+  " shfl.sync.down.b32 %t,%sum,2,31,0xffffffff; add.f32 %sum,%sum,%t;\n" +
+  " shfl.sync.down.b32 %t,%sum,1,31,0xffffffff; add.f32 %sum,%sum,%t;\n" +
+  " shfl.sync.idx.b32 %sum,%sum,0,31,0xffffffff;\n" +
+  " rcp.approx.f32 %rcp,%sum; mov.u32 %i,%lane;\n" +
+  "WRL: setp.ge.u32 %p,%i,%cap; @%p bra DONE;\n" +
+  " mul.lo.u32 %off,%i,4; cvt.u64.u32 %ro,%off; add.u64 %pa,%py,%ro;\n" +
+  " setp.ge.u32 %p,%i,%n; @%p bra WRZ;\n" +
+  " add.u64 %pax,%px,%ro; ld.global.f32 %x,[%pax];\n" +
+  " mul.f32 %xs,%x,%sc; sub.f32 %e,%xs,%mx; mul.f32 %e,%e,0f3FB8AA3B; ex2.approx.f32 %e,%e; mul.f32 %v,%e,%rcp;\n" +
+  " st.global.f32 [%pa],%v; bra WNX;\n" +
+  "WRZ: mov.f32 %v,0f00000000; st.global.f32 [%pa],%v;\n" +
+  "WNX: add.u32 %i,%i,32; bra WRL;\n" +
+  "DONE: ret;\n}"
+
 ///| Loaded kernels for the hy-mt3 attention half (all reused; rope is the
 ///| dedicated full-dimension NeoX kernel).
 pub struct HyAttnKernels {
@@ -94,6 +143,7 @@ pub struct HyAttnKernels {
   kvwrite : KernelHandle
   gemv_f32 : KernelHandle
   softmax : KernelHandle
+  softmaxz : KernelHandle
   scale : KernelHandle
   add : KernelHandle
   embed : KernelHandle
@@ -125,6 +175,9 @@ pub fn load_hy_attn_kernels() -> Result[HyAttnKernels, TransportError] {
       let softmax = match load_kernel(PTX_SOFTMAX_ROWS, "softmax_rows") {
         Ok(h) => h; Err(_) => return Err(Unsupported("load failed: softmax_rows"))
       }
+      let softmaxz = match load_kernel(PTX_SOFTMAX_Z, "softmax_rows_z") {
+        Ok(h) => h; Err(_) => return Err(Unsupported("load failed: softmax_rows_z"))
+      }
       let scale = match load_kernel(PTX_VEC_SCALE, "vec_scale") {
         Ok(h) => h; Err(_) => return Err(Unsupported("load failed: vec_scale"))
       }
@@ -135,8 +188,8 @@ pub fn load_hy_attn_kernels() -> Result[HyAttnKernels, TransportError] {
         Ok(h) => h; Err(_) => return Err(Unsupported("load failed: bf16_embed_row"))
       }
       Ok({ rms: rms, fq6k: fq6k, fq8: fq8, rope: rope, kvwrite: kvwrite,
-           gemv_f32: gemv_f32, softmax: softmax, scale: scale, add: add,
-           embed: embed })
+           gemv_f32: gemv_f32, softmax: softmax, softmaxz: softmaxz, scale: scale,
+           add: add, embed: embed })
     }
   }
 }
@@ -289,19 +342,14 @@ pub fn hy_attn_dev(kn : HyAttnKernels, w : HyAttnWeightsDev, s : HyAttnScratch,
     let sc = launch(kn.gemv_f32, [kk, qh, ptr_off(s.scores, h * kv_capacity), hd.to_uint64()],
                       seq.reinterpret_as_uint(), 32U, stream)
     guard sc is Ok(_) else { return Err(Unsupported("hy scores gemv failed")) }
-    let scl = launch(kn.scale, [ptr_off(s.scores, h * kv_capacity),
-                                  ptr_off(s.scores, h * kv_capacity),
-                                  seq.to_uint64(), f32_param(inv_sqrt)],
-                       1U, 32U, stream)
-    guard scl is Ok(_) else { return Err(Unsupported("hy score scale failed")) }
-    // zero the probs head row so the capacity-strided weighted sum ignores
-    // slots beyond seq (V is stored with row stride = kv_capacity)
-    ignore(@ffi.moonku_cu_memset(ptr_off(s.probs, h * kv_capacity), 0L, (0 : Byte),
-                                 (kv_capacity * 4).to_int64()))
-    let sm = launch(kn.softmax, [ptr_off(s.scores, h * kv_capacity),
-                                   ptr_off(s.probs, h * kv_capacity), seq.to_uint64()],
-                      1U, 32U, stream)
-    guard sm is Ok(_) else { return Err(Unsupported("hy softmax failed")) }
+    // L22: scale folded into softmaxz; [seq,capacity) deterministically
+    // zeroed by the kernel (the old separate scale launch + a memset shim
+    // that turned out to be a silent no-op are both gone)
+    let sm = launch(kn.softmaxz, [ptr_off(s.scores, h * kv_capacity),
+                                    ptr_off(s.probs, h * kv_capacity),
+                                    seq.to_uint64(), kv_capacity.to_uint64(),
+                                    f32_param(inv_sqrt)], 1U, 32U, stream)
+    guard sm is Ok(_) else { return Err(Unsupported("hy softmax_z failed")) }
     let vv = ptr_off(kv_v, kh * hd * kv_capacity)
     let ws = launch(kn.gemv_f32, [vv, ptr_off(s.probs, h * kv_capacity),
                                     ptr_off(s.attn, h * hd), kv_capacity.to_uint64()],

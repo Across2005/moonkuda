@@ -219,3 +219,47 @@ test "P2-5 A-2: hy attention half matches host on real blk.1 (pos 0..3)" {
   for d in [d_an, d_q, d_k, d_v, d_o, d_qn, d_kn, d_kk, d_vv] { ignore(@engine.dev_free(d)) }
   ignore(@engine.stream_destroy(stream))
 }
+
+///| L22 T: discriminative regression for the stale-probs contamination.
+///| Round A: fresh context, step at pos 0 (probs tail never written since
+///| allocation). Round B: advance to pos 3 (softmax writes probs[0..3]),
+///| hy_kv_reset, repeat the exact step at pos 0. ws runs k=kv_capacity, so
+///| before the L22 softmax_z fix the tail probs from round A leak into
+///| round B and the hidden differs bit-wise (token anchors missed it).
+test "L22 T: kv session reuse keeps the first-step hidden deterministic" {
+  if !hy_gguf_present() { println("L22 T SKIP"); assert_eq(true, true); return }
+  let path = HY_MT3_GGUF
+  let m = match @engine.read_gguf_meta(path, 64 * 1024 * 1024) {
+    Some(x) => x; None => { assert_eq("ok", "gguf"); return }
+  }
+  let st = FixedArray::make(1, 0UL)
+  guard @engine.stream_create(st) is Ok(stream) else { assert_eq("ok", "stream"); return }
+  let f = match @engine.hy_forward_build(m, path, 48, 8, 512 * 1024 * 1024, stream) {
+    Ok(x) => x
+    Err(e) => { println("L22 T build: " + @engine.transport_error_string(e)); assert_eq("ok", "build"); return }
+  }
+  let dim = 2048
+  match @engine.hy_forward_step_dev(f, 9419, 0, stream) {
+    Ok(_) => ()
+    Err(e) => { println("L22 T stepA: " + @engine.transport_error_string(e)); @engine.hy_forward_free(f); ignore(@engine.stream_destroy(stream)); assert_eq("ok", "stepA"); return }
+  }
+  let h1 = @engine.hy_read_hidden(f, stream)
+  for s in 1..<4 {
+    match @engine.hy_forward_step_dev(f, 2000, s, stream) {
+      Ok(_) => ()
+      Err(e) => { println("L22 T stepA2: " + @engine.transport_error_string(e)); @engine.hy_forward_free(f); ignore(@engine.stream_destroy(stream)); assert_eq("ok", "stepA2"); return }
+    }
+  }
+  @engine.hy_kv_reset(f, stream)
+  match @engine.hy_forward_step_dev(f, 9419, 0, stream) {
+    Ok(_) => ()
+    Err(e) => { println("L22 T stepB: " + @engine.transport_error_string(e)); @engine.hy_forward_free(f); ignore(@engine.stream_destroy(stream)); assert_eq("ok", "stepB"); return }
+  }
+  let h2 = @engine.hy_read_hidden(f, stream)
+  let mut same = true
+  for i in 0..<dim { if h1[i] != h2[i] { same = false } }
+  println("L22 T: bitwise_equal=" + same.to_string() + " h1_0=" + h1[0].to_string() + " h2_0=" + h2[0].to_string() + " h1_7=" + h1[7].to_string() + " h2_7=" + h2[7].to_string())
+  assert_eq(same, true)
+  @engine.hy_forward_free(f)
+  ignore(@engine.stream_destroy(stream))
+}

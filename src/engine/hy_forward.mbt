@@ -74,9 +74,16 @@ pub fn hy_forward_build(m : GgufMeta, path : String, n_layers : Int,
   let km = match load_moe_kernels() { Ok(x) => x; Err(e) => return Err(e) }
   let sres = pinned_alloc(staging_bytes.to_int64(), 0U, FixedArray::make(1, 0UL))
   guard sres is Ok(staging) else { return Err(Unsupported("forward staging alloc failed")) }
-  let plane = plane_new(256 * 1024 * 1024, 256 * 1024 * 1024)
-  let ring = match slot_ring_new(128, 2 * 1024 * 1024) { Ok(r) => r; Err(e) => return Err(e) }
-  plane_attach_ring(plane, ring)
+  // L21 step 5: the forward context uses the plane in its L18-intended
+  // shape — a multi-GB Tier 1 VRAM hot pool + 256 MiB Tier 2 pinned.
+  // No slot ring here: the ring (R3-04 cap 256 MiB) is a zero-alloc
+  // TRANSFER WINDOW, not the hot cache; as a hot pool it capped residency
+  // at 42 experts per token set of 376 and forced 100% misses (1.6 tok/s).
+  // The budget is dynamic: free VRAM is re-probed per build (L18 §5).
+  // 1.9 GB tier1: MoonBit Int is 32-bit and the plane tier1 byte counter
+  // is still Int, so this build stays below 2 GiB (structural Int64
+  // widening of tier1/2 accounting is a separate L21 follow-up).
+  let plane = plane_new(1900000000, 268435456)
   let asc = match hy_attn_scratch_alloc(dim, q_dim, kv_dim, nh, kv_cap, half, kv_cap) {
     Ok(x) => x; Err(e) => return Err(e)
   }

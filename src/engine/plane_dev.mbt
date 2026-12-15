@@ -168,6 +168,22 @@ pub fn plane_evict_tier1(p : WeightPlane) -> (String, Int) {
   }
 }
 
+///| Device buffers held by legacy (non-ring) tier1 entries must also be
+///| released at eviction, not only at plane_free, or long runs grow VRAM
+///| monotonically until an allocation fails mid-generation.
+fn plane_evict_tier1_free(p : WeightPlane) -> (String, Int) {
+  let (victim, eo) = plane_lru_take(p.tier1)
+  match eo {
+    Some(e) => {
+      if e.dev != 0UL { ignore(dev_free(e.dev)) }
+      p.tier1_bytes = p.tier1_bytes - e.bytes
+      p.evictions = p.evictions + 1
+      (victim, e.bytes)
+    }
+    None => ("", 0)
+  }
+}
+
 ///| Drop the least recently used Tier 2 entry and RELEASE its pinned
 ///| buffer. Without the release every Tier 2 admission that later gets
 ///| evicted leaked one pinned allocation (cuMemFreeHost also blocks until
@@ -305,7 +321,7 @@ pub fn plane_fetch_expert(p : WeightPlane, path : String, key : String,
         return Err(Unsupported("expert slice H2D failed"))
       }
       while p.tier1_bytes + slice_bytes > p.tier1_budget {
-        let (victim, vbytes) = plane_evict_tier1(p)
+        let (victim, vbytes) = plane_evict_tier1_free(p)
         if victim == "" { break }
         ignore(vbytes)
       }
@@ -322,12 +338,15 @@ pub fn plane_fetch_expert(p : WeightPlane, path : String, key : String,
 pub fn plane_free(p : WeightPlane) -> Unit {
   match p.ring {
     Some(ring) => slot_ring_free(ring)
-    None => {
-      for (k, e) in p.tier1 {
-        ignore(k)
-        ignore(dev_free(e.dev))
-      }
-    }
+    None => ()
+  }
+  // Legacy (non-ring) tier1 entries are dev_alloc buffers: they must be
+  // freed here regardless of whether a ring was attached (the old code
+  // skipped them whenever a ring existed, leaking GBs in long runs —
+  // exposed by the L21 1.9 GiB hot pool where several contexts chain).
+  for (k, e) in p.tier1 {
+    ignore(k)
+    if e.dev != 0UL { ignore(dev_free(e.dev)) }
   }
   p.ring = None
   for (k, e) in p.tier2 {

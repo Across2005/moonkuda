@@ -318,6 +318,34 @@ pub fn hy_generate_dev(f : HyForward, prompt : Array[Int], max_new : Int,
   Ok(out)
 }
 
+///| One decode step exposed for per-step timing (P2-8): embed the token
+///| into hA, run all layers at pos; the hidden result is in hA afterwards.
+pub fn hy_forward_step_dev(f : HyForward, tok : Int, pos : Int,
+                            stream : UInt64) -> Result[Unit, TransportError] {
+  let e = hy_embed_dev(f.ka.embed, f.embed_dev, f.hA, tok, f.dim, stream)
+  guard e is Ok(_) else { return Err(Unsupported("step embed failed")) }
+  hy_layers(f, f.hA, pos, None, "step ", stream)
+}
+
+///| LM head top-1 on the current hA hidden (paired with hy_forward_step_dev).
+pub fn hy_sample_dev(f : HyForward, stream : UInt64) -> Result[Int, TransportError] {
+  hy_lmhead_dev(f, f.hA, stream)
+}
+
+///| Zero every per-layer KV buffer: start a fresh sequence in the same
+///| resident context (P2-8 determinism rounds reuse the Tier 0 build).
+pub fn hy_kv_reset(f : HyForward, stream : UInt64) -> Unit {
+  let n = f.nkv * f.kv_cap * f.hd
+  let zres = pinned_alloc((n * 4).to_int64(), 0U, FixedArray::make(1, 0UL))
+  guard zres is Ok(zh) else { return }
+  let zb = FixedArray::make(n * 4, (0 : Byte))
+  if pinned_write(zh, zb, (n * 4).to_int64()) != 0 { ignore(pinned_release(zh)); return }
+  for d in f.kvks { ignore(pinned_h2d_async(zh, d, (n * 4).to_int64(), stream)) }
+  for d in f.kvvs { ignore(pinned_h2d_async(zh, d, (n * 4).to_int64(), stream)) }
+  ignore(stream_sync(stream))
+  ignore(pinned_release(zh))
+}
+
 ///| Free the whole forward context (Tier 0 + scratch + KV + ring).
 pub fn hy_forward_free(f : HyForward) -> Unit {
   hy_attn_scratch_free(f.asc)

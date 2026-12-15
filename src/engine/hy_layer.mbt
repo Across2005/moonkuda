@@ -150,7 +150,10 @@ pub fn hy_layer_dev(ka : HyAttnKernels, km : MoEKernels, lw : HyLayerWeights,
   } else {
     let rm = moe_ffn_dev(km, plane, lw.moe, msc, asc.y, ffn_buf, dim, fe,
                           n_exp, topk, scale, eps, stream)
-    guard rm is Ok(_) else { return Err(Unsupported("hy layer moe failed")) }
+    match rm {
+      Ok(_) => ()
+      Err(e) => return Err(Unsupported("hy layer moe failed: " + transport_error_string(e)))
+    }
   }
   // residual 2: h_next = ao + ffn_out
   let ad = launch(ka.add, [asc.y, ffn_buf, out_dev, dim.to_uint64()],

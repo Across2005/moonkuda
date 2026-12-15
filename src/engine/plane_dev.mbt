@@ -168,11 +168,16 @@ pub fn plane_evict_tier1(p : WeightPlane) -> (String, Int) {
   }
 }
 
-///| Drop the least recently used Tier 2 entry.
+///| Drop the least recently used Tier 2 entry and RELEASE its pinned
+///| buffer. Without the release every Tier 2 admission that later gets
+///| evicted leaked one pinned allocation (cuMemFreeHost also blocks until
+///| preceding device work finishes, so a DMA can never read freed memory).
+///| The long decode runs (P2-8) exhaust the OS pinned budget without it.
 pub fn plane_evict_tier2(p : WeightPlane) -> (String, Int) {
   let (victim, eo) = plane_lru_take(p.tier2)
   match eo {
     Some(e) => {
+      if e.pinned != 0UL { ignore(pinned_release(e.pinned)) }
       p.tier2_bytes = p.tier2_bytes - e.bytes
       p.evictions = p.evictions + 1
       (victim, e.bytes)

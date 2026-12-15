@@ -293,7 +293,10 @@ pub fn moe_ffn_dev(kn : MoEKernels, p : WeightPlane, w : MoeWeightsDev,
     let fg = plane_fetch_expert(p, w.path, key_g,
                                  w.gate_exps.file_off + (e * w.gate_exps.slice_bytes).to_int64(),
                                  w.gate_exps.slice_bytes, stream)
-    guard fg is Ok(a_gate) else { return Err(Unsupported("expert gate fetch failed")) }
+    let a_gate = match fg {
+      Ok(a) => a
+      Err(er) => return Err(Unsupported("expert gate fetch failed: " + transport_error_string(er)))
+    }
     let fu = plane_fetch_expert(p, w.path, key_u,
                                  w.up_exps.file_off + (e * w.up_exps.slice_bytes).to_int64(),
                                  w.up_exps.slice_bytes, stream)

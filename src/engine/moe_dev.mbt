@@ -192,23 +192,11 @@ pub struct MoeRoute {
   weights : Array[Float]
 }
 
-///| Read n F32 values back from the device (the only host readback of the
-///| MoE block: probs + sel, 2 * n_exp * 4 bytes = 1 KB for hy-mt3).
-fn moe_read_f32(dev : UInt64, n : Int) -> Array[Float] {
-  let b = FixedArray::make(n * 4, (0 : Byte))
-  ignore(dev_read_bytes(dev, b, (n * 4).to_int64()))
-  let out : Array[Float] = []
-  for i in 0..<n {
-    let bits = (b[i * 4].to_int() & 0xFF) | ((b[i * 4 + 1].to_int() & 0xFF) << 8) |
-      ((b[i * 4 + 2].to_int() & 0xFF) << 16) | ((b[i * 4 + 3].to_int() & 0xFF) << 24)
-    out.push(Float::reinterpret_from_uint(bits.reinterpret_as_uint()))
-  }
-  out
-}
+///| (device F32 readback unified into engine read_f32_dev — P2-8 slimming)
 
 ///| Top-k indices by descending value, stable for ties (same rule as the
 ///| host hv_topk): insertion sort that moves only on a strict comparison.
-fn moe_topk(sel : Array[Float], k : Int) -> Array[Int] {
+fn moe_topk(sel : FixedArray[Float], k : Int) -> Array[Int] {
   let idx : Array[Int] = []
   for i in 0..<sel.length() { idx.push(i) }
   for i in 1..<idx.length() {
@@ -251,8 +239,8 @@ pub fn moe_ffn_dev(kn : MoEKernels, p : WeightPlane, w : MoeWeightsDev,
   guard r4 is Ok(_) else { return Err(Unsupported("router bias add failed")) }
   // 4. the only readback: probs + sel (1 KB); host does top-k + weights
   if stream_sync(stream) != 0 { return Err(Unsupported("router sync failed")) }
-  let probs = moe_read_f32(s.probs, n_exp)
-  let sel = moe_read_f32(s.sel, n_exp)
+  let probs = read_f32_dev(s.probs, n_exp)
+  let sel = read_f32_dev(s.sel, n_exp)
   let picked = moe_topk(sel, topk)
   let mut sum : Float = 0.0
   for e in picked { sum = sum + probs[e] }

@@ -22,7 +22,6 @@ pub struct HyForward {
   hB : UInt64
   ffn_buf : UInt64
   embed_dev : UInt64
-  staging : UInt64
   // LM head (P2-7): untied output.weight (Tier 0) + final norm weight +
   // argmax kernels + scratch. Only the 4-byte token id is read back.
   fout : UInt64
@@ -146,7 +145,7 @@ pub fn hy_forward_build(m : GgufMeta, path : String, n_layers : Int,
   ignore(pinned_release(staging))
   Ok({ ka: ka, km: km, plane: plane, asc: asc, msc: msc, dsc: dsc,
        layers: layers, kvks: kvks, kvvs: kvvs, hA: hA, hB: hB, ffn_buf: ffn_buf,
-       embed_dev: embed_dev, staging: 0UL, fout: fout, onorm: onorm,
+       embed_dev: embed_dev, fout: fout, onorm: onorm,
        a1: a1, a2: a2, a3: a3, hl_normed: hl_normed, hl_logits: hl_logits,
        hl_v1: hl_v1, hl_i1: hl_i1, hl_v2: hl_v2, hl_i2: hl_i2,
        hl_result: hl_result, vocab: vocab,
@@ -197,30 +196,51 @@ pub fn hy_forward_dev(f : HyForward, tok : Int, stream : UInt64)
                        -> Result[(FixedArray[Float], Array[Float]), TransportError] {
   let e = hy_embed_dev(f.embed_dev, f.hA, tok, f.dim, stream)
   guard e is Ok(_) else { return Err(Unsupported("forward embed failed")) }
-  let mut cur = f.hA
-  let mut other = f.hB
   let norms : Array[Float] = []
+  match hy_layers(f, f.hA, 0, Some(norms), "forward ", stream) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  if stream_sync(stream) != 0 { return Err(Unsupported("forward final sync failed")) }
+  // even layer count: the result lands back in hA
+  let fin = read_f32_dev(f.hA, f.dim)
+  Ok((fin, norms))
+}
+
+///| Shared 48-layer loop for one token (P2-7 slimming): input hidden in
+///| in_dev, ping-pong through f.hB; with an even layer count the result is
+///| back in in_dev. When norms is a non-empty-intent carrier the RMS is
+///| recorded every 6 layers and the last (E anchor); generate passes None
+///| via norms_opt and never syncs mid-loop (fully async stream).
+fn hy_layers(f : HyForward, in_dev : UInt64, pos : Int,
+              norms : Array[Float]?, tag : String, stream : UInt64)
+              -> Result[Unit, TransportError] {
+  let mut cur = in_dev
+  let mut other = if in_dev == f.hA { f.hB } else { f.hA }
   for li in 0..<f.n_layers {
     let r = hy_layer_dev(f.ka, f.km, f.layers[li], f.asc, f.msc, f.dsc, f.plane,
                           cur, f.kvks[li], f.kvvs[li], f.ffn_buf, other, f.dim,
-                          f.nh, f.nkv, f.hd, f.fe, f.ff, f.n_exp, f.topk, 0,
+                          f.nh, f.nkv, f.hd, f.fe, f.ff, f.n_exp, f.topk, pos,
                           f.kv_cap, f.scale, f.eps, stream)
     match r {
       Ok(_) => ()
-      Err(e) => return Err(Unsupported("forward layer " + li.to_string() + ": " + transport_error_string(e)))
+      Err(e) => return Err(Unsupported(tag + "layer " + li.to_string() + ": " + transport_error_string(e)))
     }
-    if li % 6 == 0 || li == f.n_layers - 1 {
-      if stream_sync(stream) != 0 { return Err(Unsupported("forward norm sync failed")) }
-      let h = read_f32_dev(other, f.dim)
-      let mut ss : Float = 0.0
-      for i in 0..<f.dim { ss = ss + h[i] * h[i] }
-      norms.push(@math.powf(ss / Float::from_int(f.dim), (0.5 : Float)))
+    match norms {
+      Some(ns) => {
+        if li % 6 == 0 || li == f.n_layers - 1 {
+          if stream_sync(stream) != 0 { return Err(Unsupported(tag + "norm sync failed")) }
+          let h = read_f32_dev(other, f.dim)
+          let mut ss : Float = 0.0
+          for i in 0..<f.dim { ss = ss + h[i] * h[i] }
+          ns.push(@math.powf(ss / Float::from_int(f.dim), (0.5 : Float)))
+        }
+      }
+      None => ()
     }
     let tmp = cur; cur = other; other = tmp
   }
-  if stream_sync(stream) != 0 { return Err(Unsupported("forward final sync failed")) }
-  let fin = read_f32_dev(cur, f.dim)
-  Ok((fin, norms))
+  Ok(())
 }
 
 ///| Read dim F32 values from a device buffer.
@@ -279,27 +299,15 @@ pub fn hy_generate_dev(f : HyForward, prompt : Array[Int], max_new : Int,
   for step in 0..<total {
     let e = hy_embed_dev(f.embed_dev, f.hA, tok, f.dim, stream)
     guard e is Ok(_) else { return Err(Unsupported("generate embed failed")) }
-    let mut cur = f.hA
-    let mut other = f.hB
-    for li in 0..<f.n_layers {
-      let r = hy_layer_dev(f.ka, f.km, f.layers[li], f.asc, f.msc, f.dsc,
-                             f.plane, cur, f.kvks[li], f.kvvs[li], f.ffn_buf,
-                             other, f.dim, f.nh, f.nkv, f.hd, f.fe, f.ff,
-                             f.n_exp, f.topk, step, f.kv_cap, f.scale, f.eps,
-                             stream)
-      match r {
-        Ok(_) => ()
-        Err(e) => return Err(Unsupported("generate layer " + li.to_string() +
-                                           " step " + step.to_string() + ": " +
-                                           transport_error_string(e)))
-      }
-      let tmp = cur; cur = other; other = tmp
+    match hy_layers(f, f.hA, step, None, "generate step " + step.to_string() + " ", stream) {
+      Ok(_) => ()
+      Err(er) => return Err(er)
     }
     // 48 layers (even) => result lands back in hA
     if step < prompt.length() - 1 {
       tok = prompt[step + 1]
     } else if step < total - 1 {
-      let t = hy_lmhead_dev(f, cur, stream)
+      let t = hy_lmhead_dev(f, f.hA, stream)
       guard t is Ok(v) else { return Err(Unsupported("generate lm head failed")) }
       out.push(v)
       tok = v
@@ -310,7 +318,7 @@ pub fn hy_generate_dev(f : HyForward, prompt : Array[Int], max_new : Int,
   Ok(out)
 }
 
-///| Free the whole forward context (Tier 0 + scratch + KV + ring + staging).
+///| Free the whole forward context (Tier 0 + scratch + KV + ring).
 pub fn hy_forward_free(f : HyForward) -> Unit {
   hy_attn_scratch_free(f.asc)
   moe_scratch_free(f.msc)
@@ -322,5 +330,4 @@ pub fn hy_forward_free(f : HyForward) -> Unit {
             f.hl_result] { ignore(dev_free(d)) }
   plane_free_tier0(f.plane)
   plane_free(f.plane)
-  if f.staging != 0UL { ignore(pinned_release(f.staging)) }
 }

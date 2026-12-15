@@ -350,7 +350,11 @@ int moonku_cu_host_h2d_async(uint64_t host_ptr, uint64_t dst, size_t bytes,
 int moonku_cu_memset(uint64_t ptr, size_t offset, unsigned char value,
                       size_t bytes) {
     void *p = (void *)((uintptr_t)ptr + offset);
-    return p_cuMemsetD8_v2(p, bytes, value);
+    /* cuMemsetD8 signature is (dst, value, count). The previous call passed
+     * (p, bytes, value): value landed in the COUNT slot, so with the usual
+     * value=0 callers every memset wrote zero bytes and returned success —
+     * a silent no-op (L22 audit). Order corrected. */
+    return p_cuMemsetD8_v2(p, (unsigned char)value, bytes);
 }
 
 /* params points to an array of uint64_t VALUES; build void** of addresses

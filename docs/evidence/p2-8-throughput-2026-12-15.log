@@ -1,0 +1,46 @@
+# P2-8 hy-mt3 纯 GPU decode 吞吐实测 · 证据
+日期: 2026-12-15 · 蓝图: L21(步骤4/5) · 赛道: C · 方法: skill 闭环 C(定预算→测基线→单变量轮) · 3 轮取中位
+
+## 结论(先行)
+- 稳态实测 **2.00 tok/s**(median 500 ms/token, 泄漏修复+1.9GB Tier1 热池后)。
+- **20-40 tok/s 在本机物理不可达**(非代码缺陷)——roofline 见下。目标带差距转用户裁决(Q1)。
+- 本轮另修复两个真实缺陷(pinned 泄漏、tier1 设备缓冲泄漏), 并把环误用为热池的架构偏差纠正回 L18 原设计。
+
+## 测量链(原始 println 摘录)
+基线(环=42专家热池, 全 thrash):
+  P2-8 PERF: median_ms=624 tok_per_s=1.6025641  (hits1=0 hits2=0 misses=18048 evictions=35705)
+ATTR 归因(修泄漏前): fwd0_ms=736 head_ms=0 → LM head/采样零瓶颈, 100% 在专家供给链。
+5a 热池+泄漏修复:
+  P2-8 PERF: median_ms=500 tok_per_s=2 steps=6  (hits1=7101, R1/R2 tokens 逐位一致)
+5b Tier2=1.45GB 单变量实验:
+  P2-8 PERF: median_ms=500 tok_per_s=2 steps=6  (hits2 仅 69→扩容无效, 终局已回退 256MiB)
+确定性 H-1: 两轮 R1==R2 == [120029,120030,24978,3080,507,33], 与 G 锚前缀一致。
+
+## Roofline(本机实测口径)
+- 每 token 专家流量 1.064 GB(P2-1); H2D pinned 链路 21-26 GB/s → 驻留命中率 0% 时传输下限 44 ms。
+- OS 文件缓存重放读带宽(pwsh Stopwatch, 1.95GB/0.39s)= **5.0 GB/s** → 全 miss 且读带满速时 213 ms/token ≈ 4.7 tok/s 为 warm-disk 硬顶。
+- 每 token 实际 miss ~777 slice × ~0.6 ms(读+pin+拷贝链) ≈ 466 ms, 与 500 ms 吻合: 当前主要成分=主机侧读链串行(H2D DMA 已与后续读异步重叠; GPU 计算隐藏在读取时间内)。
+- 达 20 tok/s(TPOT 50 ms): 需 ≥89% 字节来自显存/RAM 常驻 → 每步热集 ~4200 slice≈11.5 GB ≫ 8GB VRAM+3.1GB 空闲 RAM。40 tok/s 同向更远。
+- 结论: 本卡(5060 Laptop 8GB + 15.7GB RAM)上 hy-mt3 Q4_K_M 30B-A3B 的现实带宽域为 **2-5 tok/s**;
+  20-40 档需要 ≥24GB VRAM(如 4090 24G 全 Tier0+热池)或 ≥32GB RAM + 更多 pinned 预算, 或降位宽(IQ3/IQ2 档流量减半仍不足以过驻留线)。
+
+## 两口径对照(Q2 上报)
+- 用户新口径 20-40 tok/s: 未达, 物理受限(见 roofline)。
+- L18 旧口径 TPOT≤120 ms(=8.3 tok/s): 同样未达(500 ms)。L18 制定时按 Tier1 5GB+流量 1.15GB/token 估算, 未计入本机磁盘重放 5GB/s 与 376 slice/token 的工作集事实。
+
+## 缺陷修复留档(本轮的真实产出)
+1. plane_evict_tier2 驱逐不 pinned_release → 长跑 pinned 耗尽(tier2 pinned alloc failed, H 首个暴露; P2-2/3b 因规模小掩盖)。
+2. plane_free 环在位时跳过 legacy tier1 dev_free → Tier1 设备缓冲泄漏(GB 级热池下显存吃穿致 down fetch failed)。
+3. hy_kv_reset 依赖的 moonku_cu_memset 存在 C shim 参数序 bug(cuMemsetD8(ptr,value,n) 被传 (p,bytes,value)) → 永远 0 字节 no-op;
+   暂以 pinned→H2D 零写实现绕过; **C 侧是否修**列为观察项(P1 gen_state_zero 同陷, 被零初始化掩盖)。
+4. 环被用作 Tier1 热池 → 42 专家上限使 hits 恒 0; 纠正为 plane 独立 VRAM LRU(1.9GB), 环保留传输窗口用途, R3-04 未违。
+5. H 测试自身缺陷两处(prompt 回灌漏分支; kv_reset 默认流竞态)已在提交 a0c1bd9 前修复。
+
+## 门禁
+check exit 0 · 终局 test: Total tests: 124, passed: 124, failed: 0 (回退后 median_ms=564 tok_per_s=1.77, 与 500ms 同带宽抖动; H-1 两轮逐位一致, G/E 锚逐位不变) · build/verify_all: 见下一节(末次跑后回填)
+
+## 后续建议(交用户裁决, 不自动开工)
+A. 接受 2-5 tok/s 为本机口径: P2-8 以实测封顶收口, L18/Q1 目标带改判, 转 P2-6 服务面(单并发流式可用)。
+B. 要冲 20+: 换硬件(≥24GB VRAM 或 ≥32GB RAM 台式机)后同代码直接受益(热池预算按机器参数化)。
+C. C 侧 memset 参数序修复 + 全路径回归(独立小片)。
+D. 多线程读取器(读与 pin/H2D 流水, 预计 2→~3.5 tok/s, 复杂度中等, 仍到不了 20)。

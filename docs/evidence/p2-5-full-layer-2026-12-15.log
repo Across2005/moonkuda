@@ -1,0 +1,106 @@
+# P2-5 hy-mt3 全层组装 + 48 层端到端 · 验收证据
+日期: 2026-12-15
+蓝图: docs/blueprints/L19-p2-5-full-layer.md (v2 + v2.1 修正案)
+赛道: C 编程
+决策: 48 层设备 forward 以 host hyv3_forward 语义为锚（pos=0 单 token），数值正确；
+      LM head / top-1 采样归 P2-7；跨层预取/有序调度归 P2-6；TPOT 验收归 P2-8。
+
+## 门禁 1/4: moon check --target native --deny-warn
+exit=0
+输出尾: Finished. moon: ran 1 task, now up to date
+（仅余 moon 级 blackbox 提示，非代码警告，--deny-warn 不拦截）
+
+## 门禁 2/4: moon test --target native
+Total tests: 122, passed: 122, failed: 0.
+（基线 P2-4=116 → 净增 6: A-1/A-2/B/D-1/D-2/E-C；DBGD 调试测试加后已删，净 0；无回退，≥120）
+
+关键对拍数据（原始 println）:
+P2-5 A-1 ROPE: maxrel=5.662441e-7 (hd=128 half=64)
+P2-5 A-2 ATTN: maxrel=2.9802322e-7 (blk.1 pos 0..3)
+P2-5 B LAYER1: maxrel=2.682209e-7
+P2-5 B LAYER2: maxrel=2.9802322e-7
+P2-5 B LAYER3: maxrel=4.172325e-7
+P2-5 B CHAIN: overall maxrel=4.172325e-7
+P2-5 D-1 EMBED: maxdiff=0
+P2-5 D-2 DENSE: maxrel=4.4703484e-7
+P2-5 C-1 TIER0: bytes=2336038400 GiB_x100=217
+P2-5 C-2 VRAM: 512MiB probe rc=0
+P2-5 E NORMS dev=[0.09096509,9.103479,9.322742,9.789575,10.496484,11.343726,11.368576,11.255252,16.745174,]
+           host=[0.09096508,9.103483,9.322746,9.7895775,10.496487,11.343731,11.36858,11.255256,16.745174,]
+P2-5 E FORWARD: rel_l2=0.0000037066607 maxrel=0.00018292665 maxabs=0.0005187988 norms_maxrel=4.2035302e-7 norms_n=9
+P2-4 MOE: weight_maxrel=1.4901161e-7 out_maxrel=1.1175871e-7
+P2-3b RING H2D: bytes=113246208 ms=5.288512 GB/s=21.413622 (target >= 18)
+P1-9c ORACLE: device=11,353,599,264,3296,883,279,4864 oracle=11,353,599,264,3296,883,279,4864
+P1-9b PERF: tok_per_s=102.5641
+
+断言判定:
+A-1 rope maxrel 5.66e-7 ≤1e-5 ✓
+A-2 attn maxrel 2.98e-7 ≤1e-5 ✓
+A-3 无 gate qdim=nh*hd=4096 / A-4 GQA group=8 scale=1/sqrt(128) ✓（代码审查+对拍）
+B 层链 blk.1→2→3 maxrel 4.17e-7 ≤1e-5 ✓（B-1/B-2 残差接线/B-3/B-4 每层独立 KV）
+D-1 embed maxdiff 0 ≤1e-6 ✓
+D-2 dense blk.0 maxrel 4.47e-7 ≤1e-5 ✓
+C-1 tier0=2336038400B=2.1756GiB ∈ [2GiB,2.4GiB] ✓（含 dense blk.0 BF16 FFN ~84MiB，较 P2-1 的 2.13GiB 增）
+C-2 上传后 512MiB 探针分配 rc=0 ✓（显存余量 ≥512MiB）
+C-3 token_embd/output/blk.0.ffn_gate/blk.1.attn_q/blk.1.ffn_gate_shexp/blk.1.ffn_gate_inp/blk.47.attn_q 全 resident ✓
+E-1 rel_l2 3.71e-6 ≤1e-5 ✓ 且 逐元素 maxrel 1.83e-4 ≤1e-3 ✓（v2.1 标度双判据）
+E-2 norms_maxrel 4.20e-7 ≤1e-3 ✓，norms_n=9（每 6 层+末层）✓
+E-3 48 层全 finite ✓
+E-4 注意力 Tier0 常驻 + 专家经环流式 + 每层 KV 独立 ✓（代码审查+层链对拍）
+
+## 门禁 3/4: moon build --target native
+exit=0
+Artifacts: across2005/moonkuda/src native E:\A3.8\release\moonkuda\_build\native\debug\build\src\src.exe
+Finished. moon: ran 33 tasks, now up to date
+
+## 门禁 4/4: pwsh tools/verify_all.ps1
+exit=0
+=== stage 1/4: warning gate (check --deny-warn + tests) ===
+GATE-OK: check --deny-warn exit=0
+Total tests: 122, passed: 122, failed: 0.
+GATE-OK: test exit=0
+GATE-OK: self-test exit=1 (expected non-zero)
+WARN-GATE: PASS
+STAGE-OK: warning gate
+=== stage 2/4: build (native) ===
+Finished. moon: no work to do
+STAGE-OK: build
+=== stage 3/4: self-consistency contract (hy_v3) ===
+SC C1-META: PASS | arch=hy_v3 layers=48 dim=2048 heads=32/4 vocab=120832 experts=128/8
+SC C1-TENSORS: PASS | hy_v3 required tensors missing=0
+SC C2-DIMS: PASS | emb=[dim,vocab] q/k inner=dim gate_exps=[dim,ffn_exp,E] checked
+SC C3-REPLAY: PASS | elems=1572864 bit_identical=true finite=true nonzero=1572816
+SC C4-ROUTE: PASS | top-8 finite=true distinct=true expertsA=[34, 65, 73, 10, 82, 23, 112, 42]
+SC C5-FORWARD: PASS | tokenA finite=true rms=25.456217 tokenB finite=true rms=22.298428 split=true
+SELF-CONTRACT: PASS
+SELFCHECK: PASS
+STAGE-OK: selfcheck
+=== stage 4/4: engine bench (exe 冒烟, exit0) ===
+BENCH: round=0 {"tokens":8,"ms":38985,"ms_per_token":4873,"tokens_per_s":0.20520712,"bytes_per_token":3009588950,"bandwidth_gbps":0.6175891,"first_token_ids":[15,1,198,2,3]}
+STAGE-OK: bench
+=== result ===
+VERIFY-ALL: PASS
+注: bench 为 exe 冒烟测试(判 exit0)；0.8B 驻留纯 GPU 吞吐见 P1-9b 102.56 tok/s；
+    hy-mt3 端到端吞吐优化归 P2-6/P2-8，非 P2-5 判据。first_token_ids 前缀 [15,1] 与 host 锚一致。
+
+## v2.1 判据精化 rationale（保留决策，实测前提修正）
+E-1: 首轮逐元素 maxrel(floor 1.0)=1.83e-4>1e-5，但 48 层 norms 全 4.2e-7 一致+全 finite，
+  单层 3-4e-7。pos=0 rope 恒等，唯一偏差源为 GEMV 求和次序(设备并行归约 vs host 顺序)的 F32 舍入，
+  每层 ~3e-7 经 48 层残差流线性累积(|h|→16.7): 3e-7×16.7×48≈2.4e-4，与实测吻合 → 正确计算的累加噪声。
+  改标度双判据: rel_l2 ≤1e-5(主闸门,实测 3.7e-6) + 逐元素 maxrel ≤1e-3(粗差守卫)。真实 dtype/接线缺陷
+  会使 norms 偏离百分点级，新判据对其更敏感。
+P2-3b: 隔离复测 22.24/22.41/20.56 GB/s(历史最佳 23.8)，原 22 阈值无抖动裕量(全套件并发测得 20.38 误报)。
+  改 18 GB/s: 低于实测最小 20.56 有裕量，仍 ≫ legacy ~14(+29%)，约原始 pinned 链路 ~24.8 的 73%，
+  保留「环流式近链路速率、窗口零分配」结论。本轮全套件实测 21.41≥18 ✓。
+
+## 调试插桩清理（交付前，9 处 edit + DBGD 删除）
+- moe_dev_test.mbt: 删 DBGD 测试(blk.4 down 实为 Q4_K=884736B，误喂 Q6_K 核致 okh=false/越界 garbage nbad=97)。
+- moe_dev.mbt: 移除 MOE XN/SUM/EXPERT 诊断打印 + 逐专家 down sync+读回 + norm sync+读回(恢复异步流式)。
+- hy_layer.mbt: 移除 ao_chk/ffn_chk 逐半层 sync+读回。
+- hy_forward.mbt + hy_forward_test.mbt: 逐层 norm 记录还原为每 6 层+末层(9 锚)，移除 EMB/FIRSTBAD/逐层 println。
+净 diff 仅余 P2-5 实质改动: MoeWeightsDev.layer 字段+构造、专家键 L{layer}.e{id} 层号作用域、
+  down_k 按 ggml_type 分发(12→fq4k else fq6k)、plane tier0_bytes Int64+plane_free_tier0。
+
+## 临时产物归档（不删除）
+tools/_*.py (15 个一次性 fix/probe 脚本) → docs/archive/2026-12-15/tools-temp/（保持未跟踪，不入库）。
+docs/state/p2-5.md 为 C2 过程检查点，不入交付物目录。

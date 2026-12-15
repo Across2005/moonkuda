@@ -103,7 +103,7 @@ test "P2-4: device MoE FFN matches host on real hy-mt3 blk.1" {
   let up_exps = @engine.moe_expert_tensor_new(@engine.tensor_file_offset(m, tu), u_slice, tu.ggml_type)
   let down_exps = @engine.moe_expert_tensor_new(@engine.tensor_file_offset(m, td), d_slice, td.ggml_type)
   let w = @engine.moe_weights_new(d_norm, d_router, d_bias, d_shg, d_shu, d_shd,
-                                   gate_exps, up_exps, down_exps, path)
+                                   gate_exps, up_exps, down_exps, path, 1)
   // plane + slot ring
   let plane = @engine.plane_new(256 * 1024 * 1024, 64 * 1024 * 1024)
   let ring = match @engine.slot_ring_new(128, 2 * 1024 * 1024) {
@@ -219,3 +219,4 @@ test "P2-4: device MoE FFN matches host on real hy-mt3 blk.1" {
   }
   ignore(@engine.stream_destroy(stream))
 }
+

@@ -98,16 +98,20 @@ pub struct MoeWeightsDev {
   down_exps : MoeExpertTensor
   ///| GGUF path for the plane's file fallback.
   path : String
+  ///| Layer id, scopes the expert cache keys (cross-layer same-id experts
+  ///| are different weights and must not share a cache entry).
+  layer : Int
 }
 
 ///| Explicit constructor.
 pub fn moe_weights_new(ffn_norm : UInt64, router : UInt64, bias : UInt64,
                         sh_gate : UInt64, sh_up : UInt64, sh_down : UInt64,
                         gate_exps : MoeExpertTensor, up_exps : MoeExpertTensor,
-                        down_exps : MoeExpertTensor, path : String) -> MoeWeightsDev {
+                        down_exps : MoeExpertTensor, path : String,
+                        layer : Int) -> MoeWeightsDev {
   { ffn_norm: ffn_norm, router: router, bias: bias, sh_gate: sh_gate,
     sh_up: sh_up, sh_down: sh_down, gate_exps: gate_exps, up_exps: up_exps,
-    down_exps: down_exps, path: path }
+    down_exps: down_exps, path: path, layer: layer }
 }
 
 ///| Scratch buffers of the MoE block.
@@ -294,9 +298,10 @@ pub fn moe_ffn_dev(kn : MoEKernels, p : WeightPlane, w : MoeWeightsDev,
   for j in 0..<experts.length() {
     let e = experts[j]
     let wj = weights[j]
-    let key_g = "L.e" + e.to_string() + ".gate"
-    let key_u = "L.e" + e.to_string() + ".up"
-    let key_d = "L.e" + e.to_string() + ".down"
+    let lp = "L" + w.layer.to_string() + ".e" + e.to_string()
+    let key_g = lp + ".gate"
+    let key_u = lp + ".up"
+    let key_d = lp + ".down"
     let fg = plane_fetch_expert(p, w.path, key_g,
                                  w.gate_exps.file_off + (e * w.gate_exps.slice_bytes).to_int64(),
                                  w.gate_exps.slice_bytes, stream)
@@ -324,7 +329,8 @@ pub fn moe_ffn_dev(kn : MoEKernels, p : WeightPlane, w : MoeWeightsDev,
     guard em1 is Ok(_) && em2 is Ok(_) else {
       return Err(Unsupported("expert silu failed"))
     }
-    let ed = launch_fused_gemv(kn.fq6k, a_down, s.e_act, s.e_out, dim, fe, stream)
+    let down_k = if w.down_exps.ggml_type == 12 { kn.fq4k } else { kn.fq6k }
+    let ed = launch_fused_gemv(down_k, a_down, s.e_act, s.e_out, dim, fe, stream)
     guard ed is Ok(_) else { return Err(Unsupported("expert down gemv failed")) }
     if j == 0 {
       let sc0 = launch(kn.scale, [s.e_out, s.acc, dim.to_uint64(), f32_param(wj)],

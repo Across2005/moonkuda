@@ -39,8 +39,8 @@ pub struct PlaneEntry {
 pub struct WeightPlane {
   ///| Tier 0: token independent tensors, device resident.
   tier0 : Map[String, UInt64]
-  ///| Tier 0 byte counter.
-  mut tier0_bytes : Int
+  ///| Tier 0 byte counter (Int64: residency exceeds 2 GiB).
+  mut tier0_bytes : Int64
   ///| Tier 1: device LRU of expert slices.
   mut tier1 : Map[String, PlaneEntry]
   ///| Tier 1 byte budget.
@@ -70,7 +70,7 @@ pub struct WeightPlane {
 pub fn plane_new(tier1_budget : Int, tier2_budget : Int) -> WeightPlane {
   {
     tier0: Map([], capacity=64),
-    tier0_bytes: 0,
+    tier0_bytes: 0L,
     tier1: Map([], capacity=256),
     tier1_budget: tier1_budget,
     tier1_bytes: 0,
@@ -90,7 +90,7 @@ pub fn plane_new(tier1_budget : Int, tier2_budget : Int) -> WeightPlane {
 pub fn plane_put_tier0(p : WeightPlane, name : String, dev : UInt64,
                        bytes : Int) -> Unit {
   p.tier0.set(name, dev)
-  p.tier0_bytes = p.tier0_bytes + bytes
+  p.tier0_bytes = p.tier0_bytes + bytes.to_int64()
 }
 
 ///| Put a slice into the host RAM tier without touching the file (used by
@@ -130,7 +130,7 @@ pub fn plane_tier0(p : WeightPlane, name : String) -> UInt64? {
 }
 
 ///| Tier 0 resident bytes.
-pub fn plane_tier0_bytes(p : WeightPlane) -> Int {
+pub fn plane_tier0_bytes(p : WeightPlane) -> Int64 {
   p.tier0_bytes
 }
 
@@ -346,6 +346,15 @@ pub fn plane_free(p : WeightPlane) -> Unit {
   p.tier1_bytes = 0
   p.tier2 = Map([], capacity=16)
   p.tier2_bytes = 0
+}
+
+///| Free every Tier 0 device buffer (token independent weights).
+pub fn plane_free_tier0(p : WeightPlane) -> Unit {
+  for (k, d) in p.tier0 {
+    ignore(k)
+    ignore(dev_free(d))
+  }
+  p.tier0_bytes = 0L
 }
 
 ///| One line residency report.

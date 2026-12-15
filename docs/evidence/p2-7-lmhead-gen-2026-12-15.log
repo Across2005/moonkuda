@@ -1,0 +1,48 @@
+# P2-7 hy-mt3 设备 LM head + 贪心生成回路 · 验收证据
+日期: 2026-12-15 · 蓝图: docs/blueprints/L20-p2-7-lmhead-gen.md · 赛道: C
+
+## 交付
+- HyForward 扩展：output_norm.weight 补传 Tier0；三级归约 argmax 核（复用 P1-6，
+  tie 取最小下标 == host hv_lm_head）；untied BF16 LM head GEMV（fbf16，
+  m=vocab=120832, k=dim=2048；logits 全留设备，host 只见 4 字节 token id）。
+- hy_generate_dev：prompt 逐步 prefill + 贪心回灌；pos 递增共享每层 KV（kv_cap=8
+  上限断言）；48 层偶数回换保证结果落 hA；末步不采样（out 恰 max_new 个）。
+- 测试 G：prompt=[9419,2000]，max_new=2，dev vs host 端口（48×4 步 host +
+  output_norm + FFI moonku_gguf_lm_head top-1）。
+
+## 实测
+P2-7 G DEV: tokens=120029,120030, ms=4125        (4 步 device 含冷专家流式 ≈1.03 s/步)
+P2-7 G: dev=120029,120030, host=120029,120030,   (逐 token 一致 ✓ G-1/G-2)
+P2-5 E FORWARD: rel_l2=3.7066607e-6 ... (E 回归不变 ✓，48 层锚)
+Total tests: 123, passed: 123, failed: 0.        (122→123：+G，无回退)
+
+## 排障记录（重要，两个独立结论）
+1) moon test -f 单跑重型 GPU 测试进程 0xc0000005：把全部 P2-7 改动 stash 回
+   b3eb58e 后，-f 单跑 E 同样崩；轻量 GPU（P2-2）-f 正常；全套模式一切正常。
+   判定：moon 0.1.20261104 -f 路径与重型 GPU 测试的交互问题，非本改动缺陷。
+   对策：本仓库门禁一律以全套件为口径（已在 state 检查点记录）。
+2) 首轮全套件 4 失败（E forward layer12 moe failed / A-2 up q / Q0-1 upload /
+   G 通过）：E/G/DBG 三个 HyForward 并存，Tier0×3(6.5GiB)+ring×3(768MiB)+
+   staging×3(1.5GiB) 挤爆 8GB 卡；且测试失败 return 路径漏 free 放大泄漏。
+   修复：build 末尾 pinned_release(staging)（Tier0 上传完即 staging 无引用，
+   常驻 pinned 由 3.0→2.5GiB/上下文）；E/G 失败分支补 hy_forward_free；
+   删除 DBG 测试（其历史作用=二分定位，归档 docs/archive/2026-12-15/）。
+   修复后 123/123。
+
+## 门禁
+check --deny-warn exit=0 · test 123/123 · build exit=0 · exit=0
+GATE-OK: check --deny-warn exit=0
+Total tests: 123, passed: 123, failed: 0.
+GATE-OK: test exit=0 · WARN-GATE: PASS
+STAGE-OK: build
+SC C1-META/C1-TENSORS/C2-DIMS/C3-REPLAY(bit_identical=true)/C4-ROUTE/C5-FORWARD(rms 25.456217/22.298428): PASS
+SELFCHECK: PASS · STAGE-OK: selfcheck
+BENCH first_token_ids=[15,1,198,2,3]（exe 冒烟 exit0）· STAGE-OK: bench
+=== result ===
+VERIFY-ALL: PASS
+
+## 边界与后续
+- 吞吐实测（目标 20-40 tok/s）归 P2-8：本轮 device 4 步 4.1 s 是冷路径粗测，
+  未做多轮中位数，不作为吞吐结论。
+- 前提修正留档：12-10 快照的 46-85 s/token 属 CPU 标量参考路径（hy_v3.mbt
+  无 GPU 算子，0.6 GB/s 有效带宽、GPU 利用率 ~1% 佐证），非 GPU 推理能力。

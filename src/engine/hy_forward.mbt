@@ -23,6 +23,21 @@ pub struct HyForward {
   ffn_buf : UInt64
   embed_dev : UInt64
   staging : UInt64
+  // LM head (P2-7): untied output.weight (Tier 0) + final norm weight +
+  // argmax kernels + scratch. Only the 4-byte token id is read back.
+  fout : UInt64
+  onorm : UInt64
+  a1 : KernelHandle
+  a2 : KernelHandle
+  a3 : KernelHandle
+  hl_normed : UInt64
+  hl_logits : UInt64
+  hl_v1 : UInt64
+  hl_i1 : UInt64
+  hl_v2 : UInt64
+  hl_i2 : UInt64
+  hl_result : UInt64
+  vocab : Int
   dim : Int
   nh : Int
   nkv : Int
@@ -76,10 +91,38 @@ pub fn hy_forward_build(m : GgufMeta, path : String, n_layers : Int,
   let embed_dev = match hy_upload_tensor(m, "token_embd.weight", stream, staging, staging_bytes, plane) {
     Ok(x) => x; Err(e) => return Err(e)
   }
-  match hy_upload_tensor(m, "output.weight", stream, staging, staging_bytes, plane) {
-    Ok(_) => ()
-    Err(e) => return Err(e)
+  let fout = match hy_upload_tensor(m, "output.weight", stream, staging, staging_bytes, plane) {
+    Ok(x) => x; Err(e) => return Err(e)
   }
+  // P2-7: output_norm (final RMS before the untied head) + argmax kernels +
+  // LM-head scratch (logits and planes stay on the device; host reads only
+  // the 4-byte token id).
+  let onorm = match hy_upload_tensor(m, "output_norm.weight", stream, staging, staging_bytes, plane) {
+    Ok(x) => x; Err(e) => return Err(e)
+  }
+  let a1 = match load_kernel(PTX_ARGMAX_SCAN1, "argmax_scan1") {
+    Ok(x) => x; Err(_) => return Err(Unsupported("load failed: argmax_scan1"))
+  }
+  let a2 = match load_kernel(PTX_ARGMAX_SCAN2, "argmax_scan2") {
+    Ok(x) => x; Err(_) => return Err(Unsupported("load failed: argmax_scan2"))
+  }
+  let a3 = match load_kernel(PTX_ARGMAX_SCAN3, "argmax_scan3") {
+    Ok(x) => x; Err(_) => return Err(Unsupported("load failed: argmax_scan3"))
+  }
+  let vocab = 120832
+  let hl_alloc = fn(n : Int) -> Result[UInt64, TransportError] {
+    let out = FixedArray::make(1, 0UL)
+    if dev_alloc((n.to_int64() * 4L), out) != 0 {
+      Err(Unsupported("lmhead scratch alloc failed"))
+    } else { Ok(out[0]) }
+  }
+  let hl_normed = match hl_alloc(dim) { Ok(x) => x; Err(e) => return Err(e) }
+  let hl_logits = match hl_alloc(vocab) { Ok(x) => x; Err(e) => return Err(e) }
+  let hl_v1 = match hl_alloc(vocab) { Ok(x) => x; Err(e) => return Err(e) }
+  let hl_i1 = match hl_alloc(vocab) { Ok(x) => x; Err(e) => return Err(e) }
+  let hl_v2 = match hl_alloc(1024) { Ok(x) => x; Err(e) => return Err(e) }
+  let hl_i2 = match hl_alloc(1024) { Ok(x) => x; Err(e) => return Err(e) }
+  let hl_result = match hl_alloc(1) { Ok(x) => x; Err(e) => return Err(e) }
   let layers : Array[HyLayerWeights] = []
   let kvks : Array[UInt64] = []
   let kvvs : Array[UInt64] = []
@@ -96,9 +139,18 @@ pub fn hy_forward_build(m : GgufMeta, path : String, n_layers : Int,
   let hA = match upload_f32_zeros(FixedArray::make(dim, (0.0 : Float)), stream) { Ok(x) => x; Err(e) => return Err(e) }
   let hB = match upload_f32_zeros(FixedArray::make(dim, (0.0 : Float)), stream) { Ok(x) => x; Err(e) => return Err(e) }
   let ffn_buf = match upload_f32_zeros(FixedArray::make(dim, (0.0 : Float)), stream) { Ok(x) => x; Err(e) => return Err(e) }
+  // Tier 0 is fully resident now: release the 512 MiB pinned staging (it is
+  // referenced nowhere afterwards). The runtime-pinned working set of one
+  // forward context is then ~3.5 GiB device + ring, which two concurrent
+  // test contexts (8) fit on an 8 GB card.
+  ignore(pinned_release(staging))
   Ok({ ka: ka, km: km, plane: plane, asc: asc, msc: msc, dsc: dsc,
        layers: layers, kvks: kvks, kvvs: kvvs, hA: hA, hB: hB, ffn_buf: ffn_buf,
-       embed_dev: embed_dev, staging: staging, dim: dim, nh: nh, nkv: nkv,
+       embed_dev: embed_dev, staging: 0UL, fout: fout, onorm: onorm,
+       a1: a1, a2: a2, a3: a3, hl_normed: hl_normed, hl_logits: hl_logits,
+       hl_v1: hl_v1, hl_i1: hl_i1, hl_v2: hl_v2, hl_i2: hl_i2,
+       hl_result: hl_result, vocab: vocab,
+       dim: dim, nh: nh, nkv: nkv,
        hd: hd, fe: fe, ff: ff, n_exp: n_exp, topk: topk, kv_cap: kv_cap,
        n_layers: n_layers, scale: scale, eps: eps })
 }
@@ -184,6 +236,80 @@ fn read_f32_dev(dev : UInt64, n : Int) -> FixedArray[Float] {
   out
 }
 
+///| Final norm + untied BF16 LM head + three-stage device argmax. The only
+///| host-visible value is the 4-byte token id (hidden_dev is left intact).
+fn hy_lmhead_dev(f : HyForward, hidden_dev : UInt64, stream : UInt64)
+                      -> Result[Int, TransportError] {
+  let r1 = launch(f.km.rms, [hidden_dev, f.onorm, f.hl_normed,
+                             f.dim.to_uint64(), f32_param(f.eps)], 1U, 32U, stream)
+  guard r1 is Ok(_) else { return Err(Unsupported("final norm failed")) }
+  let g1 = launch_fused_gemv(f.km.fbf16, f.fout, f.hl_normed, f.hl_logits,
+                               f.vocab, f.dim, stream)
+  guard g1 is Ok(_) else { return Err(Unsupported("lmhead gemv failed")) }
+  let nb = ((f.vocab + 255) / 256).reinterpret_as_uint()
+  let s1 = launch(f.a1, [f.hl_logits, f.hl_v1, f.hl_i1, f.vocab.to_uint64()], nb, 256U, stream)
+  guard s1 is Ok(_) else { return Err(Unsupported("argmax stage1 failed")) }
+  let s2 = launch(f.a2, [f.hl_v1, f.hl_i1, f.hl_v2, f.hl_i2, f.vocab.to_uint64()], 1U, 1024U, stream)
+  guard s2 is Ok(_) else { return Err(Unsupported("argmax stage2 failed")) }
+  let s3 = launch(f.a3, [f.hl_v2, f.hl_i2, f.hl_result, 1024UL], 1U, 1U, stream)
+  guard s3 is Ok(_) else { return Err(Unsupported("argmax stage3 failed")) }
+  if stream_sync(stream) != 0 { return Err(Unsupported("argmax sync failed")) }
+  let buf = FixedArray::make(4, (0 : Byte))
+  if dev_read_bytes(f.hl_result, buf, 4L) != 0 {
+    return Err(Unsupported("token id readback failed"))
+  }
+  let id = (buf[0].to_int() & 0xFF) | ((buf[1].to_int() & 0xFF) << 8) |
+    ((buf[2].to_int() & 0xFF) << 16) | ((buf[3].to_int() & 0xFF) << 24)
+  Ok(id)
+}
+
+///| Greedy generation on the device (P2-7): prompt tokens are consumed one
+///| per step at positions 0..p-1, then each sampled token is fed back at the
+///| next position. KV per layer carries across steps (never re-zeroed);
+///| positions must stay within kv_cap. Only 4-byte ids cross the bus.
+pub fn hy_generate_dev(f : HyForward, prompt : Array[Int], max_new : Int,
+                        stream : UInt64) -> Result[Array[Int], TransportError] {
+  let out : Array[Int] = []
+  if prompt.length() == 0 { return Ok(out) }
+  let total = prompt.length() + max_new
+  if total > f.kv_cap {
+    return Err(Unsupported("generate exceeds kv capacity"))
+  }
+  let mut tok = prompt[0]
+  for step in 0..<total {
+    let e = hy_embed_dev(f.embed_dev, f.hA, tok, f.dim, stream)
+    guard e is Ok(_) else { return Err(Unsupported("generate embed failed")) }
+    let mut cur = f.hA
+    let mut other = f.hB
+    for li in 0..<f.n_layers {
+      let r = hy_layer_dev(f.ka, f.km, f.layers[li], f.asc, f.msc, f.dsc,
+                             f.plane, cur, f.kvks[li], f.kvvs[li], f.ffn_buf,
+                             other, f.dim, f.nh, f.nkv, f.hd, f.fe, f.ff,
+                             f.n_exp, f.topk, step, f.kv_cap, f.scale, f.eps,
+                             stream)
+      match r {
+        Ok(_) => ()
+        Err(e) => return Err(Unsupported("generate layer " + li.to_string() +
+                                           " step " + step.to_string() + ": " +
+                                           transport_error_string(e)))
+      }
+      let tmp = cur; cur = other; other = tmp
+    }
+    // 48 layers (even) => result lands back in hA
+    if step < prompt.length() - 1 {
+      tok = prompt[step + 1]
+    } else if step < total - 1 {
+      let t = hy_lmhead_dev(f, cur, stream)
+      guard t is Ok(v) else { return Err(Unsupported("generate lm head failed")) }
+      out.push(v)
+      tok = v
+    }
+    // the final step only completes the KV; its sample would be token
+    // max_new + 1, so no LM head there (out holds exactly max_new ids)
+  }
+  Ok(out)
+}
+
 ///| Free the whole forward context (Tier 0 + scratch + KV + ring + staging).
 pub fn hy_forward_free(f : HyForward) -> Unit {
   hy_attn_scratch_free(f.asc)
@@ -192,7 +318,9 @@ pub fn hy_forward_free(f : HyForward) -> Unit {
   for d in f.kvks { ignore(dev_free(d)) }
   for d in f.kvvs { ignore(dev_free(d)) }
   ignore(dev_free(f.hA)); ignore(dev_free(f.hB)); ignore(dev_free(f.ffn_buf))
+  for d in [f.hl_normed, f.hl_logits, f.hl_v1, f.hl_i1, f.hl_v2, f.hl_i2,
+            f.hl_result] { ignore(dev_free(d)) }
   plane_free_tier0(f.plane)
   plane_free(f.plane)
-  ignore(pinned_release(f.staging))
+  if f.staging != 0UL { ignore(pinned_release(f.staging)) }
 }

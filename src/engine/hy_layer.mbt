@@ -166,6 +166,14 @@ pub fn hy_layer_dev(ka : HyAttnKernels, km : MoEKernels, lw : HyLayerWeights,
 fn hy_upload_tensor(m : GgufMeta, name : String, stream : UInt64,
                      staging : UInt64, staging_bytes : Int,
                      plane : WeightPlane) -> Result[UInt64, TransportError] {
+  // Idempotent: a tensor already Tier 0 resident is returned as is. Without
+  // this, building a second forward context over the same plane would
+  // re-upload every tensor and overwrite the plane entry, orphaning the
+  // old device buffers (VRAM blow-up across tests in one process).
+  match plane_tier0(plane, name) {
+    Some(dev) => return Ok(dev)
+    None => ()
+  }
   let t = match gguf_tensor(m, name) {
     Some(x) => x; None => return Err(Unsupported("missing tensor: " + name))
   }

@@ -78,7 +78,7 @@ test "P2-5 E/C: 48-layer forward matches host + Tier0 residency + VRAM headroom"
   let tok = 9419
   let (dev_fin, dev_norms) = match @engine.hy_forward_dev(f, tok, stream) {
     Ok(x) => x
-    Err(e) => { println("P2-5 E forward: " + @engine.transport_error_string(e)); assert_eq("ok", "forward"); return }
+    Err(e) => { println("P2-5 E forward: " + @engine.transport_error_string(e)); @engine.hy_forward_free(f); ignore(@engine.stream_destroy(stream)); assert_eq("ok", "forward"); return }
   }
   // host forward port
   let emb = match t_read(m, "token_embd.weight") { Some((b, _)) => b; None => { assert_eq("ok", "emb"); return } }

@@ -37,7 +37,7 @@ ATTR 归因(修泄漏前): fwd0_ms=736 head_ms=0 → LM head/采样零瓶颈, 10
 5. H 测试自身缺陷两处(prompt 回灌漏分支; kv_reset 默认流竞态)已在提交 a0c1bd9 前修复。
 
 ## 门禁
-check exit 0 · 终局 test: Total tests: 124, passed: 124, failed: 0 (回退后 median_ms=564 tok_per_s=1.77, 与 500ms 同带宽抖动; H-1 两轮逐位一致, G/E 锚逐位不变) · build/verify_all: 见下一节(末次跑后回填)
+check exit 0 · 终局 test: Total tests: 124, passed: 124, failed: 0 (回退后 median_ms=564 tok_per_s=1.77, 与 500ms 同带宽抖动; H-1 两轮逐位一致, G/E 锚逐位不变) · build exit 0 · VERIFY-ALL: PASS(check --deny-warn + 124/124 + 红绿自测 + build + SELFCHECK C1-C5(bit_identical=true) + bench first_token_ids=[15,1,198,2,3])
 
 ## 后续建议(交用户裁决, 不自动开工)
 A. 接受 2-5 tok/s 为本机口径: P2-8 以实测封顶收口, L18/Q1 目标带改判, 转 P2-6 服务面(单并发流式可用)。

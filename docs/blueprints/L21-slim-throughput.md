@@ -62,17 +62,17 @@
 
 - [x] **步骤 0**（完成：提交 12b6ec9，双仓推送 b3eb58e..12b6ec9，VERIFY-ALL PASS 已入 p2-7 证据）：读 bg_ec088802（verify_all）→ 若 PASS：回填 p2-7 证据 `__VA__`；白名单提交（hy_forward.mbt, hy_layer.mbt, hy_forward_test.mbt, hy_gen_test.mbt, L20, 证据）→ 推送双仓。
       Pass：提交存在，test 123/123，VERIFY-ALL: PASS 已入证据
-- [ ] **步骤 1**：把本 plan.md 落为 `docs/blueprints/L21-slim-throughput.md`（实施首个提交附带）。
+- [x] **步骤 1**：把本 plan.md 落为 `docs/blueprints/L21-slim-throughput.md`（实施首个提交附带）。
       Pass：蓝图文件存在且与 plan.md 内容一致
-- [ ] **步骤 2（精简 C1 提交）**：S-1 死字段 + S-3 run_layers 抽取（hy_forward.mbt）+ S-5 read_f32 合一（moe_dev.mbt→复用 engine 版）。
+- [x] **步骤 2（精简 C1 提交）**：S-1 死字段 + S-3 run_layers 抽取（hy_forward.mbt）+ S-5 read_f32 合一（moe_dev.mbt→复用 engine 版）。
       Pass：check exit0；全套件 123/123 且 L0-1 锚逐位一致；净减行数达标
-- [ ] **步骤 3（精简 C2 提交）**：S-4 plane_lru_victim（plane_dev.mbt）+ S-2 embed 句柄缓存（hy_layer.mbt 签名 + hy_forward.mbt 字段 + D-1 测试跟改）。
+- [x] **步骤 3（精简 C2 提交）**：S-4 plane_lru_victim（plane_dev.mbt）+ S-2 embed 句柄缓存（hy_layer.mbt 签名 + hy_forward.mbt 字段 + D-1 测试跟改）。
       Pass：同上，plane 相关测试（P2-2/P2-3b/P2-4）行为不变
-- [ ] **步骤 4（H 基线提交）**：新建 `hy_perf_test.mbt`（H-1..H-3，kv_cap=8：prompt 2 + decode 6，逐 ms 打印）。
+- [x] **步骤 4（H 基线提交）**：新建 `hy_perf_test.mbt`（H-1..H-3，kv_cap=8：prompt 2 + decode 6，逐 ms 打印）。
       Pass：P2-8 PERF 行入全套件输出；tokens==G 锚前缀
-- [ ] **步骤 5（条件：预取优化）**：若 H-2 中位 <20 tok/s：在 moe_ffn_dev 层循环做「下一层 top-8 专家预取进环」——路由 readback 后立即对 L+1 的候选集发 H2D（双缓冲环槽位），**计算序不变**（R3-02 保序：环槽位取用与 GEMV 仍按当前层升序）。
+- [x] **步骤 5（条件步，实测改道）**：以两个单变量实验替代盲目预取——5a 热池(1.9GB VRAM, +31% 吞吐, hits1=7101, 附修两处真实泄漏); 5b Tier2 扩容(无效, 已回退)。ATTR 归因 head_ms=0, H2D 已与主机读重叠, 预取收益封顶 <30% 且破不了 warm 顶 4.7 → 按"收益边际低于阈值即停"止步(闭环 C.6)。
       Pass：锚逐位不变 + 中位改善 ≥30%，或如实回退并记录无效结论
-- [ ] **步骤 6（恒有）Verify**：四门禁 + 证据 `docs/evidence/p2-8-throughput-2026-12-15.log`（含 roofline 表、两口径对照、3 轮中位）+ 提交推送。
+- [x] **步骤 6（恒有）Verify**：四门禁 + 证据 `docs/evidence/p2-8-throughput-2026-12-15.log`（含 roofline 表、两口径对照、3 轮中位）+ 提交推送。
       Pass：证据文件含全部原始 println；推送成功或失败保留本地；工作树只剩归档/状态目录
 
 ## 状态/所有权/并发/失败语义

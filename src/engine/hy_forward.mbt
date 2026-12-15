@@ -83,7 +83,11 @@ pub fn hy_forward_build(m : GgufMeta, path : String, n_layers : Int,
   // 1.9 GB tier1: MoonBit Int is 32-bit and the plane tier1 byte counter
   // is still Int, so this build stays below 2 GiB (structural Int64
   // widening of tier1/2 accounting is a separate L21 follow-up).
-  let plane = plane_new(1900000000, 268435456)
+  // L21 step 5b: Tier 2 pinned RAM raised to 1.45 GB (~600 hot slices vs the
+  // 376-slice per-token set) so cross-token routing locality can finally hit;
+  // at 256 MiB the RAM tier thrashed exactly like the old 42-expert ring
+  // (hits2=0). RAM budget guard: host has ~3 GB free, pinned stays below it.
+  let plane = plane_new(1900000000, 1450000000)
   let asc = match hy_attn_scratch_alloc(dim, q_dim, kv_dim, nh, kv_cap, half, kv_cap) {
     Ok(x) => x; Err(e) => return Err(e)
   }

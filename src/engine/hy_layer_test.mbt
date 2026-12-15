@@ -218,12 +218,13 @@ test "P2-5 D-1: bf16_embed_row matches host BF16 decode" {
   let dim = 2048
   let emb = match t_read(m, "token_embd.weight") { Some((b, _)) => b; None => { assert_eq("ok", "emb"); return } }
   let d_emb = match t_upload(emb) { Some(d) => d; None => { assert_eq("ok", "up emb"); return } }
+  let akn = match @engine.load_hy_attn_kernels() { Ok(x) => x; Err(_) => { assert_eq("ok", "akn"); return } }
   let d_out = match t_upload(t_f32_bytes(FixedArray::make(dim, (0.0 : Float)))) { Some(d) => d; None => { assert_eq("ok", "out"); return } }
   let st = FixedArray::make(1, 0UL)
   guard @engine.stream_create(st) is Ok(stream) else { assert_eq("ok", "stream"); return }
   let mut maxdiff : Float = 0.0
   for tok in [0, 1, 9419, 120831] {
-    let r = @engine.hy_embed_dev(d_emb, d_out, tok, dim, stream)
+    let r = @engine.hy_embed_dev(akn.embed, d_emb, d_out, tok, dim, stream)
     guard r is Ok(_) else { assert_eq("ok", "embed"); return }
     assert_eq(@engine.stream_sync(stream), 0)
     let dev = t_readback(d_out, dim)

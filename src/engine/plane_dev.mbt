@@ -134,25 +134,33 @@ pub fn plane_tier0_bytes(p : WeightPlane) -> Int64 {
   p.tier0_bytes
 }
 
-///| Drop the least recently used Tier 1 entry (the caller frees its device
-///| buffer). Returns the evicted key and its byte length, or an empty string
-///| when nothing had to be evicted.
-pub fn plane_evict_tier1(p : WeightPlane) -> (String, Int) {
+///| Find and remove the least recently used entry of a tier map (single
+///| LRU scan shared by both eviction paths and the slot-ring reclaim).
+fn plane_lru_take(m : Map[String, PlaneEntry]) -> (String, PlaneEntry?) {
   let mut victim = ""
   let mut victim_tick = 0
   let mut first = true
-  for (k, e) in p.tier1 {
+  for (k, e) in m {
     if first || e.tick < victim_tick {
       victim = k
       victim_tick = e.tick
       first = false
     }
   }
-  if victim == "" { return ("", 0) }
-  match p.tier1.get(victim) {
+  if victim == "" { return ("", None) }
+  let ent = match m.get(victim) { Some(x) => x; None => return ("", None) }
+  m.remove(victim)
+  (victim, Some(ent))
+}
+
+///| Drop the least recently used Tier 1 entry (the caller frees its device
+///| buffer). Returns the evicted key and its byte length, or an empty string
+///| when nothing had to be evicted.
+pub fn plane_evict_tier1(p : WeightPlane) -> (String, Int) {
+  let (victim, eo) = plane_lru_take(p.tier1)
+  match eo {
     Some(e) => {
       p.tier1_bytes = p.tier1_bytes - e.bytes
-      p.tier1.remove(victim)
       p.evictions = p.evictions + 1
       (victim, e.bytes)
     }
@@ -162,21 +170,10 @@ pub fn plane_evict_tier1(p : WeightPlane) -> (String, Int) {
 
 ///| Drop the least recently used Tier 2 entry.
 pub fn plane_evict_tier2(p : WeightPlane) -> (String, Int) {
-  let mut victim = ""
-  let mut victim_tick = 0
-  let mut first = true
-  for (k, e) in p.tier2 {
-    if first || e.tick < victim_tick {
-      victim = k
-      victim_tick = e.tick
-      first = false
-    }
-  }
-  if victim == "" { return ("", 0) }
-  match p.tier2.get(victim) {
+  let (victim, eo) = plane_lru_take(p.tier2)
+  match eo {
     Some(e) => {
       p.tier2_bytes = p.tier2_bytes - e.bytes
-      p.tier2.remove(victim)
       p.evictions = p.evictions + 1
       (victim, e.bytes)
     }
@@ -257,29 +254,19 @@ pub fn plane_fetch_expert(p : WeightPlane, path : String, key : String,
       match ring.free.pop() {
         Some(i) => slot_idx = i
         None => {
-          let mut victim = ""
-          let mut victim_tick = 0
-          let mut victim_dev = 0UL
-          let mut first = true
-          for (k, e) in p.tier1 {
-            if first || e.tick < victim_tick {
-              victim = k
-              victim_tick = e.tick
-              victim_dev = e.dev
-              first = false
-            }
-          }
+          let (victim, eo) = plane_lru_take(p.tier1)
+          let vdev = match eo { Some(e) => e.dev; None => 0UL }
           if victim == "" {
             return Err(Unsupported("slot ring full with no tier1 entry"))
           }
-          match p.tier1.get(victim) {
+          match eo {
             Some(e) => {
               p.tier1_bytes = p.tier1_bytes - e.bytes
-              p.tier1.remove(victim)
               p.evictions = p.evictions + 1
             }
             None => ()
           }
+          let victim_dev = vdev
           for i in 0..<ring.slots.length() {
             if ring.slots[i] == victim_dev {
               slot_idx = i

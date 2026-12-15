@@ -194,7 +194,7 @@ fn upload_f32_zeros(v : FixedArray[Float], stream : UInt64) -> Result[UInt64, Tr
 ///| recorded every 6 layers (and the last layer).
 pub fn hy_forward_dev(f : HyForward, tok : Int, stream : UInt64)
                        -> Result[(FixedArray[Float], Array[Float]), TransportError] {
-  let e = hy_embed_dev(f.embed_dev, f.hA, tok, f.dim, stream)
+  let e = hy_embed_dev(f.ka.embed, f.embed_dev, f.hA, tok, f.dim, stream)
   guard e is Ok(_) else { return Err(Unsupported("forward embed failed")) }
   let norms : Array[Float] = []
   match hy_layers(f, f.hA, 0, Some(norms), "forward ", stream) {
@@ -297,7 +297,7 @@ pub fn hy_generate_dev(f : HyForward, prompt : Array[Int], max_new : Int,
   }
   let mut tok = prompt[0]
   for step in 0..<total {
-    let e = hy_embed_dev(f.embed_dev, f.hA, tok, f.dim, stream)
+    let e = hy_embed_dev(f.ka.embed, f.embed_dev, f.hA, tok, f.dim, stream)
     guard e is Ok(_) else { return Err(Unsupported("generate embed failed")) }
     match hy_layers(f, f.hA, step, None, "generate step " + step.to_string() + " ", stream) {
       Ok(_) => ()

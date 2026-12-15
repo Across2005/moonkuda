@@ -25,12 +25,11 @@ pub const PTX_BF16_EMBED_ROW : String =
   " add.u32 %i,%i,256; bra LP;\n" +
   "DONE: ret;\n}"
 
-///| Write one token embedding (BF16 row) into out_dev.
-pub fn hy_embed_dev(emb_dev : UInt64, out_dev : UInt64, tok : Int, dim : Int,
+///| Write one token embedding (BF16 row) into out_dev. The kernel handle
+///| comes from HyAttnKernels.embed (loaded once at build, L21 S-2).
+pub fn hy_embed_dev(kn : KernelHandle, emb_dev : UInt64, out_dev : UInt64,
+                     tok : Int, dim : Int,
                      stream : UInt64) -> Result[Unit, TransportError] {
-  let kn = match load_kernel(PTX_BF16_EMBED_ROW, "bf16_embed_row") {
-    Ok(h) => h; Err(_) => return Err(Unsupported("load failed: bf16_embed_row"))
-  }
   let r = launch(kn, [emb_dev, out_dev, tok.to_uint64(), dim.to_uint64()], 1U, 256U, stream)
   guard r is Ok(_) else { return Err(Unsupported("bf16 embed failed")) }
   Ok(())

@@ -96,6 +96,7 @@ pub struct HyAttnKernels {
   softmax : KernelHandle
   scale : KernelHandle
   add : KernelHandle
+  embed : KernelHandle
 }
 
 ///| Load the hy attention kernels.
@@ -130,8 +131,12 @@ pub fn load_hy_attn_kernels() -> Result[HyAttnKernels, TransportError] {
       let add = match load_kernel(PTX_VEC_ADD, "vec_add") {
         Ok(h) => h; Err(_) => return Err(Unsupported("load failed: vec_add"))
       }
+      let embed = match load_kernel(PTX_BF16_EMBED_ROW, "bf16_embed_row") {
+        Ok(h) => h; Err(_) => return Err(Unsupported("load failed: bf16_embed_row"))
+      }
       Ok({ rms: rms, fq6k: fq6k, fq8: fq8, rope: rope, kvwrite: kvwrite,
-           gemv_f32: gemv_f32, softmax: softmax, scale: scale, add: add })
+           gemv_f32: gemv_f32, softmax: softmax, scale: scale, add: add,
+           embed: embed })
     }
   }
 }

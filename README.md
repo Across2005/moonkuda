@@ -34,21 +34,32 @@ MoonKUDA 是 MoonBit 原生的本地大语言模型推理引擎核心。配置�
 3. **主机编排与同步受限**：qwen4exp 当前仍是 MoonBit 主机编排 + 1515 次独立 GEMV/stream sync；最新 token1 profile 中 `ms_sync≈352 ms`、`moe≈490 ms`、`hc≈194 ms`、`lm≈77 ms`，且日常为 native debug 构建，进一步放大了主机标量循环成本。
 4. **功能与调度边界**：当前为单流、单 token 串行；qwen4exp 仅支持短窗口 `pos<4`（QSA 长上下文 indexer 未实现）；无量化 GEMM / tensor-core / FlashAttention、无并发批处理与设备侧 PagedAttention。因此 qwen4exp 0.97–1.39 s/token（约 0.7–1.0 tok/s）与 hy-mt3 2.9 tok/s 是“8 GB 主机 + 流式供给 + 单流主机编排”的口径，不代表模型或 GPU 上限。
 
-### 在性能充沛主机上的预测（两个完整权重的 MoE 模型）
+### 主机档位区分与两个 MoE 模型的预测
 
-**假设的充沛主机**：单卡 VRAM ≥32 GB（24 GB 可紧装，32–80 GB 宽裕，两模型可整体驻留、不再访问 NVMe）、HBM 带宽约 1.5–3.0 TB/s（如 RTX 5090 32 GB ≈1.8 TB/s、A100 80 GB ≈2.0 TB/s、H100 80 GB ≈3.35 TB/s）、PCIe 4/5、≥64 GB RAM、release 构建。以下为基于本仓库实测权重字节流量的**推算，不是实测**。
+先澄清硬件口径：**“单卡 ≥32 GB VRAM + HBM 1.5–3.0 TB/s + ≥64 GB RAM”不是单一档位，原来的组合把消费旗舰与企业级混在了一起**。32 GB 消费旗舰（RTX 5090）用的是 GDDR7 而不是 HBM；HBM 1.5–3.0 TB/s 对应 A100/H100 级数据中心卡；64 GB 系统内存对普通主流偏高，但相对显卡便宜。按当下个人/机构可获得性可分四档：
 
-| 模型 | 每 token 活跃权重流量 | 全驻显存带宽 roofline | 现实单流预测（完成批处理后） |
+| 档位 | 代表配置（约值） | 可获得性 | 能否容纳两模型之一（约 20 GB 权重） |
 | --- | --- | --- | --- |
-| hy-mt3 30B-A3B（Q4_K_M，19.5 GB） | ≈3.4 GB（token 无关 ≈2.33 GB + top-8 专家 ≈1.06 GB） | 1.8 TB/s → ≈1.9 ms（≈530 tok/s）；3.35 TB/s → ≈1.0 ms（≈1000 tok/s） | RTX 5090 / A100 约 80–250 tok/s；H100 约 150–400 tok/s |
-| qwen4exp 35B-A3B（IQ1_S，20.5 GB） | ≈1.95 GB raw（token 无关 ≈1.7 GB + 活跃专家 ≈0.25 GB；F32 等效 13.23 GB） | 1.8 TB/s → ≈1.1 ms（≈900 tok/s）；3.35 TB/s → ≈0.6 ms（≈1700 tok/s） | RTX 5090 / A100 约 100–300 tok/s；H100 约 200–500 tok/s |
+| 普通主流消费级 | 8–16 GB VRAM（RTX 5060/5070 级）、32–64 GB RAM、显存带宽约 0.3–1.0 TB/s | 普通人常规购买 | 不能；必须流式供给（本机 RTX 5060 Laptop 8 GB 属于此档偏低） |
+| 消费旗舰 / 发烧友 | RTX 4090 24 GB（≈1.0 TB/s GDDR6X）、RTX 5090 32 GB（≈1.8 TB/s GDDR7）、64 GB RAM | 预算较高的发烧友/个人开发者；非普通主流，旗舰卡价格与功耗高 | 4090 24 GB 紧装；5090 32 GB 可单模型常驻，两模型不能同时 |
+| 专业工作站 / 小工作室 | RTX PRO 6000 Blackwell 96 GB（≈1.8 TB/s GDDR7）、RTX 6000 Ada 48 GB（≈0.96 TB/s）、Mac Studio 大统一内存（带宽较低） | 专业用户/小工作室；单价远高于消费卡 | 48–96 GB 宽裕，可常驻单模型并留 KV/激活余量 |
+| 企业 / 数据中心（或云租） | A100 80 GB HBM2e（≈2.0 TB/s）、H100 80 GB HBM3（≈3.35 TB/s）、H200/B200 更高 | 企业采购或按小时云租；普通人自购不现实 | 80 GB+ 非常宽裕；多卡可做并发与大上下文 |
+
+**结论**：≥64 GB RAM 属于发烧友/工作站配置；≥32 GB VRAM 可以是消费旗舰（RTX 5090 32 GB）或工作站/企业卡；**HBM 1.5–3.0 TB/s 本身属于企业/数据中心档，不是普通人日常配置**。普通人当下更常见的是 8–16 GB VRAM + 32–64 GB RAM（第一档），仍需走 `E:`/NVMe 或 PCIe 流式供给。
+
+基于上述分档，对两个完整权重的 MoE 模型预测如下（按本仓库实测权重字节流量的**推算，不是实测**；假设 release 构建且完成 L39 T3/T4 的权重常驻、激活驻留、批处理与减少 sync，否则当前主机编排会先限制吞吐）：
+
+| 模型 | 每 token 活跃权重流量 | 普通主流（8–16 GB，不能全驻） | 消费旗舰（RTX 5090 32 GB，≈1.8 TB/s GDDR7） | 专业工作站（RTX PRO 6000 96 GB，≈1.8 TB/s GDDR7；48 GB/0.96 TB/s 卡按带宽折半） | 企业/数据中心（H100 80 GB HBM3 ≈3.35 TB/s；A100 80 GB ≈2.0 TB/s） |
+| --- | --- | --- | --- | --- | --- |
+| hy-mt3 30B-A3B（Q4_K_M，19.5 GB） | ≈3.4 GB（token 无关 ≈2.33 GB + top-8 专家 ≈1.06 GB） | 现状 2.91 tok/s（344 ms/token，受 `E:` 读链限制） | roofline ≈530 tok/s；现实单流约 80–250 tok/s | 96 GB 档同 1.8 TB/s 档（约 80–250 tok/s）；0.96 TB/s 卡约 40–120 tok/s | roofline ≈1000 tok/s；现实单流 H100 约 150–400 tok/s，A100 约 100–300 tok/s |
+| qwen4exp 35B-A3B（IQ1_S，20.5 GB） | ≈1.95 GB raw（token 无关 ≈1.7 GB + 活跃专家 ≈0.25 GB；F32 等效 13.23 GB） | 现状 0.97–1.39 s/token（约 0.7–1.0 tok/s，主机编排 + 流式供给） | roofline ≈900 tok/s；现实单流约 100–300 tok/s | 96 GB 档同上（约 100–300 tok/s）；0.96 TB/s 卡约 50–150 tok/s | roofline ≈1700 tok/s；现实单流 H100 约 200–500 tok/s，A100 约 120–350 tok/s |
 
 **预测成立的前提与边界**
 
+- 消费旗舰/工作站 24–32 GB 档只能**一次装一个模型**：权重 19.5–20.5 GB 加状态、激活与 KV（qwen4exp 仅 30 层 SSM delta 状态就 60 MiB）会挤压显存，长上下文需按 `mem_get_info` 动态分层或卸载；RTX 4090 24 GB 带宽约折半（现实单流约 hy-mt3 40–120、qwen4exp 50–150 tok/s）且需要限制上下文或部分卸载。64 GB RAM 可做 host 缓存，但装不下两模型全部权重。
 - 上述现实预测假设后续完成剩余工程：权重 Tier0 常驻 VRAM、Tier1 专家 LRU、激活与 SSM/KV 状态驻留、GEMV/算子批处理并减少 stream sync（L39 T3/T4），并使用 release 构建；若直接搬运当前以主机编排和逐 GEMV 同步为主的实现，实际吞吐会先被主机调度限制，低于该区间。
 - 两模型当前都没有 prefill 批处理、并发调度和设备侧 PagedAttention；预测仅描述单流 decode 的权重带宽上限与工程化后的可达量级，不等于服务吞吐。
 - qwen4exp 的长上下文能力仍受 `pos<4` 的 QSA 窗口限制，需完成 T5 indexer/pooled-key 后才能利用高显存主机的大上下文；hy-mt3 已有 KV 快照/会话能力，但同样需要补齐批量与调度。
-- 若主机只有 24 GB VRAM，两模型可紧装但 KV、激活与长上下文会挤压显存，需要按 `mem_get_info` 动态分层（Tier0 常驻 + 专家 LRU + host/NVMe 回退）。
 
 ## 纯 GPU 引擎重写（进行中）
 

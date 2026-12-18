@@ -25,6 +25,7 @@ MoonKUDA 是 MoonBit 原生的本地大语言模型推理引擎核心。配置�
 - **平台与仓库**：Windows；工作区 `E:/A3.8`，活跃仓库 `E:/A3.8/release/moonkuda`；MoonBit 原生工具链（`moon check/test/build --target native`），日常验证使用 native debug 构建 `_build/native/debug/build/src/src.exe`，部分历史基线为 release。
 - **主机硬件**：i7-14650HX（16C/24T），RAM 15.7 GB（可用约 3–8 GB），GPU 为 NVIDIA RTX 5060 Laptop 8 GB（8,518,369,280 B，空闲约 4.4–4.6 GB），通过 `nvcuda.dll` 做 PTX JIT（sm_120 兼容路径）。数据面只有内部 NVMe `E:`（1 TB；`F:` 已退出，不参与任何热路径）。
 - **实测链路带宽**：VRAM D2D ≈145–149 GB/s；pinned H2D ≈15–26 GB/s；`E:` NVMe 1 线程随机切片 ≈0.7 GB/s，8–16 线程 × 256 KiB–1 MiB ≈2.4–3.0 GB/s；warm OS cache 重放约 5 GB/s。
+- **已退出的原 F: 移动硬盘**：外置 USB HDD（EAGET PHDD，非 NVMe），实测顺序读 77–88 MB/s、写 54–81 MB/s，随机 4K 约 261 IOPS；比 `E:` 多线程切片慢约 30–37×。重新接入不会提速 decode，只适合作为冷 KV/会话快照/归档的容量层（评估见 `docs/blueprints/L40-next-steps-and-storage.md`），热权重与热 KV 保持在 `E:`/RAM/VRAM。
 - **模型规模与资源矛盾**：hy-mt3（Hy-MT3-30B-A3B，Q4_K_M）权重 19.5 GB；qwen4exp（Qwen4-35B-A3B，IQ1_S 两分片）20.48 GB。两者都远超 8 GB VRAM 与 15.7 GB RAM，只能通过 GIDX 按张量切片/专家切片流式供给：qwen4exp token 无关 raw ≈1.7 GB + 每 token 活跃专家 ≈0.25 GB；hy-mt3 token 无关 Tier0 ≈2.33 GB + 每 token top-8 专家 ≈1.064 GB。
 
 ### 明确的性能受限
@@ -420,6 +421,7 @@ bash tools/run_batch_tests.sh \
 | Qwen4 L37 GPU 前向 | `docs/evidence/l37-qwen4-gpu-2026-12-17.log` |
 | Qwen4 L38 全量融合 | `docs/evidence/l38-qwen4-fused-2026-12-17.log` |
 | Qwen4 L39 E盘/GPU 协同 | `docs/evidence/l39-io-profile-2026-12-17.log` |
+| 下一步规划与移动硬盘评估 | `docs/blueprints/L40-next-steps-and-storage.md` |
 | 验收日志 | `docs/evidence/selfcheck.log`、`docs/evidence/batch-hy-mt3.log` |
 
 ## 第三方许可与致谢

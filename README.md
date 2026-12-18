@@ -18,6 +18,38 @@ MoonKUDA 是 MoonBit 原生的本地大语言模型推理引擎核心。配置�
 | 验收 | `selfcheck` 五项自洽性契约（qwen4exp / hy_v3 等全 PASS）；147 项测试全过；证据日志留在 `docs/evidence/` |
 | 许可 | MIT；仅参考 KUDA 设计思想，不包含其源码 |
 
+## 开发环境、性能边界与性能充沛主机预测（2026-12-17）
+
+### 当前开发 / 验证环境
+
+- **平台与仓库**：Windows；工作区 `E:/A3.8`，活跃仓库 `E:/A3.8/release/moonkuda`；MoonBit 原生工具链（`moon check/test/build --target native`），日常验证使用 native debug 构建 `_build/native/debug/build/src/src.exe`，部分历史基线为 release。
+- **主机硬件**：i7-14650HX（16C/24T），RAM 15.7 GB（可用约 3–8 GB），GPU 为 NVIDIA RTX 5060 Laptop 8 GB（8,518,369,280 B，空闲约 4.4–4.6 GB），通过 `nvcuda.dll` 做 PTX JIT（sm_120 兼容路径）。数据面只有内部 NVMe `E:`（1 TB；`F:` 已退出，不参与任何热路径）。
+- **实测链路带宽**：VRAM D2D ≈145–149 GB/s；pinned H2D ≈15–26 GB/s；`E:` NVMe 1 线程随机切片 ≈0.7 GB/s，8–16 线程 × 256 KiB–1 MiB ≈2.4–3.0 GB/s；warm OS cache 重放约 5 GB/s。
+- **模型规模与资源矛盾**：hy-mt3（Hy-MT3-30B-A3B，Q4_K_M）权重 19.5 GB；qwen4exp（Qwen4-35B-A3B，IQ1_S 两分片）20.48 GB。两者都远超 8 GB VRAM 与 15.7 GB RAM，只能通过 GIDX 按张量切片/专家切片流式供给：qwen4exp token 无关 raw ≈1.7 GB + 每 token 活跃专家 ≈0.25 GB；hy-mt3 token 无关 Tier0 ≈2.33 GB + 每 token top-8 专家 ≈1.064 GB。
+
+### 明确的性能受限
+
+1. **不是 GPU 算力受限**：5060 Laptop 的 D2D 带宽（≈148 GB/s）远高于当前实际权重供给链路；qwen4exp 融合 GEMV 的 GPU 部分 `ms_fused≈0.45 s`，SSM 阶段已压到 127–153 ms。
+2. **容量受限导致流式供给**：约 20 GB 权重无法驻留本机，只能走 `E:` NVMe 与 PCIe 切片搬运（≈2.4–3.0 GB/s NVMe、15–26 GB/s pinned H2D）。hy-mt3 纯 GPU decode 实测 2.91 tok/s（344 ms/token）主要受 `E:` 读链与 1.064 GB/token 专家流量限制；qwen4exp 冷 token 2 曾出现 `ms_wait=702 ms`。
+3. **主机编排与同步受限**：qwen4exp 当前仍是 MoonBit 主机编排 + 1515 次独立 GEMV/stream sync；最新 token1 profile 中 `ms_sync≈352 ms`、`moe≈490 ms`、`hc≈194 ms`、`lm≈77 ms`，且日常为 native debug 构建，进一步放大了主机标量循环成本。
+4. **功能与调度边界**：当前为单流、单 token 串行；qwen4exp 仅支持短窗口 `pos<4`（QSA 长上下文 indexer 未实现）；无量化 GEMM / tensor-core / FlashAttention、无并发批处理与设备侧 PagedAttention。因此 qwen4exp 0.97–1.39 s/token（约 0.7–1.0 tok/s）与 hy-mt3 2.9 tok/s 是“8 GB 主机 + 流式供给 + 单流主机编排”的口径，不代表模型或 GPU 上限。
+
+### 在性能充沛主机上的预测（两个完整权重的 MoE 模型）
+
+**假设的充沛主机**：单卡 VRAM ≥32 GB（24 GB 可紧装，32–80 GB 宽裕，两模型可整体驻留、不再访问 NVMe）、HBM 带宽约 1.5–3.0 TB/s（如 RTX 5090 32 GB ≈1.8 TB/s、A100 80 GB ≈2.0 TB/s、H100 80 GB ≈3.35 TB/s）、PCIe 4/5、≥64 GB RAM、release 构建。以下为基于本仓库实测权重字节流量的**推算，不是实测**。
+
+| 模型 | 每 token 活跃权重流量 | 全驻显存带宽 roofline | 现实单流预测（完成批处理后） |
+| --- | --- | --- | --- |
+| hy-mt3 30B-A3B（Q4_K_M，19.5 GB） | ≈3.4 GB（token 无关 ≈2.33 GB + top-8 专家 ≈1.06 GB） | 1.8 TB/s → ≈1.9 ms（≈530 tok/s）；3.35 TB/s → ≈1.0 ms（≈1000 tok/s） | RTX 5090 / A100 约 80–250 tok/s；H100 约 150–400 tok/s |
+| qwen4exp 35B-A3B（IQ1_S，20.5 GB） | ≈1.95 GB raw（token 无关 ≈1.7 GB + 活跃专家 ≈0.25 GB；F32 等效 13.23 GB） | 1.8 TB/s → ≈1.1 ms（≈900 tok/s）；3.35 TB/s → ≈0.6 ms（≈1700 tok/s） | RTX 5090 / A100 约 100–300 tok/s；H100 约 200–500 tok/s |
+
+**预测成立的前提与边界**
+
+- 上述现实预测假设后续完成剩余工程：权重 Tier0 常驻 VRAM、Tier1 专家 LRU、激活与 SSM/KV 状态驻留、GEMV/算子批处理并减少 stream sync（L39 T3/T4），并使用 release 构建；若直接搬运当前以主机编排和逐 GEMV 同步为主的实现，实际吞吐会先被主机调度限制，低于该区间。
+- 两模型当前都没有 prefill 批处理、并发调度和设备侧 PagedAttention；预测仅描述单流 decode 的权重带宽上限与工程化后的可达量级，不等于服务吞吐。
+- qwen4exp 的长上下文能力仍受 `pos<4` 的 QSA 窗口限制，需完成 T5 indexer/pooled-key 后才能利用高显存主机的大上下文；hy-mt3 已有 KV 快照/会话能力，但同样需要补齐批量与调度。
+- 若主机只有 24 GB VRAM，两模型可紧装但 KV、激活与长上下文会挤压显存，需要按 `mem_get_info` 动态分层（Tier0 常驻 + 专家 LRU + host/NVMe 回退）。
+
 ## 纯 GPU 引擎重写（进行中）
 
 生产前向目前仍由主机标量循环执行（0.8B 0.319 tok/s，release），GPU 档与强制 CPU 档同速是这一事实的直接证据。设备侧的完整算子层已经建成并通过对拍，接入层循环后的上界可按实测带宽直接推算：

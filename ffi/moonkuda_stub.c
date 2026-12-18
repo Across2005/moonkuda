@@ -412,12 +412,14 @@ int moonku_cu_memset(uint64_t ptr, size_t offset, unsigned char value,
 #define MKR_MAXSLOT 64
 #define MKR_NJOBS 256
 #define MKR_MAXREADERS 4
+#define MKR_MAXTHREADS 16
 
 typedef struct { volatile LONG state; int64_t off; int len; } mkr_slot_t;
 typedef struct { volatile LONG valid; int slot; int64_t off; int len; } mkr_job_t;
 typedef struct {
     volatile LONG quit;
-    HANDLE th[2];
+    HANDLE th[MKR_MAXTHREADS];
+    int nthreads;
     CRITICAL_SECTION cs;
     CONDITION_VARIABLE cv;
     int64_t head, tail;
@@ -432,8 +434,21 @@ static mkr_reader_t *g_mkr[MKR_MAXREADERS];
 
 static DWORD WINAPI mkr_worker(LPVOID arg) {
     mkr_reader_t *r = (mkr_reader_t *)arg;
-    HANDLE f = CreateFileA(r->path, GENERIC_READ, FILE_SHARE_READ, NULL,
-                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE f = INVALID_HANDLE_VALUE;
+    /* Reader paths are UTF-8 bytes; open with CreateFileW so non-ASCII
+     * workspace paths work regardless of the ANSI code page. */
+    int wn = MultiByteToWideChar(CP_UTF8, 0, r->path, -1, NULL, 0);
+    if (wn > 0 && wn <= 32768) {
+        wchar_t *wp = (wchar_t *)malloc((size_t)wn * sizeof(wchar_t));
+        if (wp) {
+            if (MultiByteToWideChar(CP_UTF8, 0, r->path, -1, wp, wn) > 0) {
+                f = CreateFileW(wp, GENERIC_READ,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+            }
+            free(wp);
+        }
+    }
     for (;;) {
         mkr_job_t job;
         int found = 0;
@@ -469,10 +484,11 @@ done:
     return 0;
 }
 
-int64_t moonku_reader_init(const uint8_t *path, int path_len, int nslots,
-                           int slot_bytes, uint64_t *ptrs_out) {
+int64_t moonku_reader_init_n(const uint8_t *path, int path_len, int nslots,
+                             int slot_bytes, int nworkers, uint64_t *ptrs_out) {
     if (!path || path_len <= 0 || path_len >= 32768) return -1;
     if (nslots <= 0 || nslots > MKR_MAXSLOT || slot_bytes <= 0) return -1;
+    if (nworkers < 1 || nworkers > MKR_MAXTHREADS) return -1;
     if (!p_cuMemHostAlloc) return -996;
     int rid = -1;
     for (int i = 0; i < MKR_MAXREADERS; i++)
@@ -484,6 +500,7 @@ int64_t moonku_reader_init(const uint8_t *path, int path_len, int nslots,
     r->path[path_len] = 0;
     r->nslots = nslots;
     r->slot_bytes = slot_bytes;
+    r->nthreads = nworkers;
     InitializeCriticalSection(&r->cs);
     InitializeConditionVariable(&r->cv);
     for (int i = 0; i < nslots; i++) {
@@ -497,10 +514,11 @@ int64_t moonku_reader_init(const uint8_t *path, int path_len, int nslots,
         r->buf[i] = hp;
         ptrs_out[i] = (uint64_t)(uintptr_t)hp;
     }
-    for (int t = 0; t < 2; t++) {
+    for (int t = 0; t < nworkers; t++) {
         r->th[t] = CreateThread(NULL, 0, mkr_worker, r, 0, NULL);
         if (!r->th[t]) {
             r->quit = 1;
+            WakeAllConditionVariable(&r->cv);
             for (int s = 0; s < t; s++) WaitForSingleObject(r->th[s], 2000);
             for (int i = 0; i < nslots; i++) p_cuMemFreeHost(r->buf[i]);
             DeleteCriticalSection(&r->cs);
@@ -510,6 +528,11 @@ int64_t moonku_reader_init(const uint8_t *path, int path_len, int nslots,
     }
     g_mkr[rid] = r;
     return (int64_t)(rid + 1) * 1000;
+}
+
+int64_t moonku_reader_init(const uint8_t *path, int path_len, int nslots,
+                           int slot_bytes, uint64_t *ptrs_out) {
+    return moonku_reader_init_n(path, path_len, nslots, slot_bytes, 2, ptrs_out);
 }
 
 /* claim a free slot (0 none) and queue a read job; off/len published under
@@ -581,6 +604,37 @@ int moonku_reader_reclaim(int64_t h) {
     return n;
 }
 
+int moonku_reader_wait(int64_t h, int slot, int timeout_ms) {
+    mkr_reader_t *r = g_mkr[(int)(h / 1000) - 1];
+    if (!r || r == (mkr_reader_t *)1 || slot < 0 || slot >= r->nslots) return -2;
+    uint64_t start = GetTickCount64();
+    for (;;) {
+        LONG s = r->meta[slot].state;
+        MemoryBarrier();
+        if (s != 1) return (int)s;
+        if (timeout_ms >= 0 && (int64_t)(GetTickCount64() - start) >= timeout_ms) return -3;
+        Sleep(0);
+    }
+}
+
+/* Release a filled slot back to free (after the consumer's H2D completed). */
+int moonku_reader_done(int64_t h, int slot) {
+    mkr_reader_t *r = g_mkr[(int)(h / 1000) - 1];
+    if (!r || r == (mkr_reader_t *)1 || slot < 0 || slot >= r->nslots) return -1;
+    LONG s = r->meta[slot].state;
+    if (s == 2 || s == 3 || s == -1) { r->meta[slot].state = 0; return 0; }
+    return -2;
+}
+
+int moonku_reader_copy_out(int64_t h, int slot, uint8_t *out, int len) {
+    mkr_reader_t *r = g_mkr[(int)(h / 1000) - 1];
+    if (!r || r == (mkr_reader_t *)1 || slot < 0 || slot >= r->nslots) return -1;
+    if (!out || len < 0 || len > r->slot_bytes) return -2;
+    if (r->meta[slot].state != 2) return -3;
+    memcpy(out, r->buf[slot], (size_t)len);
+    return len;
+}
+
 int moonku_reader_free(int64_t h) {
     int idx = (int)(h / 1000) - 1;
     if (idx < 0 || idx >= MKR_MAXREADERS) return -1;
@@ -590,7 +644,7 @@ int moonku_reader_free(int64_t h) {
     r->quit = 1;
     WakeAllConditionVariable(&r->cv);
     LeaveCriticalSection(&r->cs);
-    for (int t = 0; t < 2; t++) if (r->th[t]) WaitForSingleObject(r->th[t], 3000);
+    for (int t = 0; t < r->nthreads; t++) if (r->th[t]) WaitForSingleObject(r->th[t], 3000);
     if (p_cuMemFreeHost) for (int i = 0; i < r->nslots; i++) p_cuMemFreeHost(r->buf[i]);
     DeleteCriticalSection(&r->cs);
     g_mkr[idx] = NULL;

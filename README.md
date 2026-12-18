@@ -13,16 +13,16 @@ MoonKUDA 是 MoonBit 原生的本地大语言模型推理引擎核心。配置�
 | 后端 | Windows `nvcuda.dll` PTX JIT；CPU sim 同语义后端 |
 | 权重格式 | MKW1 快照；GGUF 直连索引 GIDX v1 / v2 |
 | 反量化 | F32、Q4_0、Q8_0、Q4_K、Q6_K、BF16、IQ1_S；专家切片按需读取 |
-| 设备算子 | 13 个 PTX kernel：9 个通用算子 + 4 个量化融合 GEMV 核（Q8_0/Q4_K/Q6_K/BF16），三方逐位一致 |
-| 模型覆盖 | Qwen dense / SSM 完整层；gemma4 MoE 30 层；hy_v3 MoE 48 层；qwen4exp 40 层 GPU 加速前向（Q4_K/Q8_0/Q5_K/IQ 融合内核，约 3.3–3.9 s/token，短窗口 pos<4） |
-| 验收 | `selfcheck` 五项自洽性契约；146 项测试全过；证据日志留在 `docs/evidence/` |
+| 设备算子 | 基础 PTX 算子 + 量化融合 GEMV 核（Q4_K/Q8_0/Q5_K/Q6_K/BF16/IQ1_S/IQ2_XXS/IQ2_XS/IQ1_M，设备查表）+ qwen4exp SSM delta GPU 核；量化融合核与 CPU/ggml 对拍一致 |
+| 模型覆盖 | Qwen dense / SSM 完整层；gemma4 MoE 30 层；hy_v3 MoE 48 层；qwen4exp 40 层 GPU 加速前向（Q4_K/Q8_0/Q5_K/IQ/BF16 融合内核 + 异步切片预取 + SSM delta 设备常驻，约 1.0–1.4 s/token，短窗口 pos<4） |
+| 验收 | `selfcheck` 五项自洽性契约（qwen4exp / hy_v3 等全 PASS）；147 项测试全过；证据日志留在 `docs/evidence/` |
 | 许可 | MIT；仅参考 KUDA 设计思想，不包含其源码 |
 
 ## 纯 GPU 引擎重写（进行中）
 
 生产前向目前仍由主机标量循环执行（0.8B 0.319 tok/s，release），GPU 档与强制 CPU 档同速是这一事实的直接证据。设备侧的完整算子层已经建成并通过对拍，接入层循环后的上界可按实测带宽直接推算：
 
-- **13 个 PTX kernel 逐位精确**：9 个通用算子加 4 个量化融合 GEMV 核（Q8_0/Q4_K/Q6_K/BF16）。融合核在设备端直接反量化并完成点积，与 MoonBit 孪生实现、ggml 权威实现三方一致（实测相对误差 0，验证块取自真实 GGUF）。
+- **13 个基础 PTX kernel 逐位精确**：9 个通用算子加 4 个量化融合 GEMV 核（Q8_0/Q4_K/Q6_K/BF16），与 MoonBit 孪生实现、ggml 权威实现三方一致（实测相对误差 0，验证块取自真实 GGUF）；后续 L37–L39 又扩展了 Q5_K/IQ 系列融合核、设备查表与 qwen4exp SSM delta GPU 核。
 - **0.8B 模型整体驻留显存，逐字节无损**：284 个张量共 800,881,920 B（763.8 MiB）原始量化字节直传设备，回读比对 0 差异；6 个注意力层的 KV cache 与 18 个 recurrent 层的 SSM 状态同在设备。
 - **设备能力实测基准**：设备内拷贝 147.4 GB/s（128 MiB）/ 137.9 GB/s（512 MiB），pinned H2D 26.4 GB/s（CUDA event 计时）。
 - **接入层循环后的推算上界**：0.8B 全驻显存约 172 tok/s（每 token 0.801 GB ÷ 138 GB/s ≈ 5.8 ms；主机路径为 0.319）；hy-mt3 30B 分层驻留约 22.9 tok/s（token 无关权重 1.64 GiB 常驻，跨 PCIe 字节 2.50 → 1.15 GB；零常驻为 10.6 tok/s）。端到端验收门槛 ≥50 tok/s。
@@ -120,7 +120,7 @@ tests/      MKW1 加载器单测夹具
 ```bash
 # 类型检查 / 单测（不需要 GPU）
 moon check --target native
-moon test --target native          # 146/146
+moon test --target native          # 147/147
 
 # CPU sim 端到端
 moon build --target native
@@ -311,7 +311,7 @@ SKIPPED 表示该架构的对应契约尚未定义；引擎不对其下结论，
 
 | 检查项 | 结果 | 证据 |
 | --- | --- | --- |
-| `moon check` / `moon test` | 0 error；146/146 通过 | 本地构建输出 |
+| `moon check` / `moon test` | 0 error；147/147 通过 | 本地构建输出 |
 | 量化融合 GEMV 设备核 | 4 核与 CPU 孪生、ggml 权威实现三方逐位一致（真实 GGUF 块） | `docs/evidence/r1-02-q4k-fix-2026-12-11.log` |
 | 设备带宽基准 | D2D 147.4/137.9 GB/s；pinned H2D 26.4 GB/s（CUDA event 计时） | `docs/evidence/p1-0-reconcile-2026-12-12.log` |
 | 0.8B 权重驻留显存 | 284 张量 800,881,920 B，逐字节回读 0 差异 | `docs/evidence/p1-2-weight-residency-2026-12-12.log` |
@@ -328,6 +328,7 @@ SKIPPED 表示该架构的对应契约尚未定义；引擎不对其下结论，
 | qwen4exp L37 前向基线 | trunk=40 / 10 attn + 30 SSM；`q4full` token 1/2 finite、top10 有区分、重复一致；selfcheck C1–C5 PASS | `docs/evidence/l37-qwen4-forward-2026-12-17.log` |
 | qwen4exp GPU 前向（P1/P2） | GPU F32 GEMV + 并行反量化 + Q4_K/Q8_0 融合内核；`q4full` token 1/2 约 3.92/3.97 s/token（host 基线 34.2 s，约 8.7×），RMS/top10 与基线一致；selfcheck 与 146 测试全过 | `docs/evidence/l37-qwen4-gpu-2026-12-17.log` |
 | qwen4exp L38 全量融合 | Q5_K + IQ1_S/IQ2_XXS/IQ2_XS/IQ1_M 融合 kernel + 设备查表 + expert 原始切片上传 + GGUF 句柄缓存；`q4full` token 1/2 约 3.34/3.89 s/token（`fused=1473/1513`、`ms_dequant≈42 ms`），RMS/top10 与 host 基线一致；selfcheck 与 146 测试全过 | `docs/evidence/l38-qwen4-fused-2026-12-17.log` |
+| qwen4exp L39 E盘/GPU 协同 | E: NVMe 异步切片 reader（多线程/pinned 槽）+ token-independent 513 切片与 MoE 960 专家切片预取（`pref_hits=513`、`exp_hits=960`、`ms_raw≈0`）+ PLE BF16 融合 GEMV + SSM delta 两遍融合并上 GPU（设备常驻转置状态，`ssm` 1073→127–153 ms，30 层 60 MiB VRAM）；`q4full` token 1/2 **0.97–1.39 / 0.99 s/token**（L38 3.9 s，host 34.2 s），top10 一致，RMS 容差内；147 测试全过 | `docs/evidence/l39-io-profile-2026-12-17.log` |
 | 工作台与 MoE 接入 | 全盘检索 99 个 GGUF / 53 个逻辑模型；hy-mt3 三级探测全 PASS 且服务生成 token；qwen4exp 元数据 PASS、端到端标未实现 | `docs/evidence/workbench-and-moe.log` |
 
 hy-mt3 Q4_K_M 为 19,502,694,048 字节。48 层前向单次约 25.1 s（层 17.3 s + LM head 7.3 s，release），层 RMS 平滑无爆炸，两次不同 token 的 top-10 完全不同。批量复跑：
@@ -348,12 +349,12 @@ bash tools/run_batch_tests.sh \
 | Qwen3.8-0.8B / Qwen3.5-2B | 完整层堆叠真实权重前向通过；SSM 按 Gated Delta Net 公式在 MoonBit 侧实现 |
 | gemma4 26B A4B | 30 层、128 专家 / top-8、GELU GEGLU、共享专家 + 路由专家；完整前向与 token 区分度通过；GIDX v1 未定义 hy_v3 张量名，C2-C5 为 SKIPPED |
 | hy_v3 / Hy-MT3-30B-A3B | 48 层、dim=2048、heads=32/4、128 专家 / top-8、ffn_exp=768、sigmoid gating、`expert_weights_norm=1`、scale=2.826、RoPE base=11158840；`selfcheck` 全项 PASS |
-| qwen4exp / Qwen4-35B-A3B | 41 层（40 trunk + blk.40 MTP 排除）、256 专家 / top-8、RoPE dim=64；两分片下载完成；元数据、IQ1_S 切片、反量化、HC/PLE/SSM/短窗口注意力/MoE 与 selfcheck C1–C5 全 PASS。端到端已 GPU 化（`q4full` 约 3.3–3.9 s/token，相对 host 34 s/token 约 9–10×；Q4_K/Q8_0/Q5_K/IQ 全部融合，仅剩 40 次 F32 router 走 CPU）；QSA 长上下文 indexer（pos>=4）、host 侧 PLE/SSM 编排与服务接线待后续 |
+| qwen4exp / Qwen4-35B-A3B | 41 层（40 trunk + blk.40 MTP 排除）、256 专家 / top-8、RoPE dim=64；两分片下载完成；元数据、IQ1_S 切片、反量化、HC/PLE/SSM/短窗口注意力/MoE 与 selfcheck C1–C5 全 PASS。端到端已 GPU 化（`q4full` 约 1.0–1.4 s/token，相对 host 34 s/token 约 25–35×；Q4_K/Q8_0/Q5_K/IQ/BF16 融合 + 异步预取，PLE 走 BF16 GPU GEMV、SSM delta 两遍融合 + 设备常驻状态 GPU kernel）；QSA 长上下文 indexer（pos>=4）、剩余 host 侧 SSM/HC/MoE 编排与服务接线待后续 |
 
 能力边界如下：
 
 - 生成 token 来自真实权重，但文本连贯性与困惑度未纳入契约；tokenizer `decode` 逐 token 拼接字节，未处理跨 token 的 UTF-8 边界。
-- 生产前向仍为主机侧 FP32 编排（设备算子层已建成、逐位对拍，接入层循环进行中）；无量化 GEMM / tensor-core / FlashAttention。
+- 小模型与 hy_v3 生产前向仍以主机侧 FP32 编排为主；qwen4exp 已完成 GPU 加速前向（融合 GEMV + 异步切片预取 + SSM delta 设备常驻），但 HC/MoE/SSM 其余段仍有主机编排；无量化 GEMM / tensor-core / FlashAttention。
 - KV 块表与写时复制是管理层；device 侧 PagedAttention、抢占换出与 CUDA Graph 未实现。
 - 全量前向为单 token 串行、prompt 逐 token 重算，复杂度 O(n²)；无增量预填充优化。
 - HTTP 服务一次只绑定一个 ready 模型，且仍走单层路径；完整层堆叠由 `full` 子命令提供。
@@ -375,6 +376,7 @@ bash tools/run_batch_tests.sh \
 | Qwen4 批次 D | `docs/evidence/qwen4-batch-d.md` |
 | Qwen4 L37 GPU 前向 | `docs/evidence/l37-qwen4-gpu-2026-12-17.log` |
 | Qwen4 L38 全量融合 | `docs/evidence/l38-qwen4-fused-2026-12-17.log` |
+| Qwen4 L39 E盘/GPU 协同 | `docs/evidence/l39-io-profile-2026-12-17.log` |
 | 验收日志 | `docs/evidence/selfcheck.log`、`docs/evidence/batch-hy-mt3.log` |
 
 ## 第三方许可与致谢

@@ -355,6 +355,8 @@ pub fn run_selfcheck(gidx_path : String) -> Bool {
             sc_line("C5-FORWARD", false, "qwen4 forward failed")
           }
         }
+        q4_state_free(st1)
+        q4_state_free(st2)
         q4_forward_free(f)
       }
     }

@@ -1,0 +1,162 @@
+# L39 — P0 阶段画像 + E: NVMe 基准 + T1/T2 异步切片预取证据
+日期: 2026-12-17
+基线: HEAD `2dcd2a6`（工作树含 L39 蓝图/实现）
+设备: i7-14650HX (16C/24T), RTX 5060 Laptop 8 GB, RAM 15.7 GB,
+      活跃数据面 E:\（内部 NVMe SKHynix 1 TB；F: 已退出，不参与任何热路径）
+
+## 1. E:\ NVMe 随机切片读取基准（Python ThreadPool + 独立句柄 seek/read）
+模型文件: `models/moe/qwen4-35b-a3b-iq1s-00001-of-00002.gguf`（9.75 GB），
+每个配置随机读取 128 MiB（偏移固定种子 12345，读后丢弃数据）。
+
+| 块大小 | 1 线程 | 4 线程 | 8 线程 | 16 线程 |
+|---:|---:|---:|---:|---:|
+| 64 KiB | 0.27 GB/s | 0.89 | 1.86 | 2.39 |
+| 256 KiB | 0.67 GB/s | 1.44 | 2.41 | **3.03** |
+| 1 MiB | 0.69 GB/s | 2.17 | 2.76 | 2.82 |
+| 4 MiB | 0.77 GB/s | 2.05 | 2.56 | 2.10 |
+
+结论：单线程同步读（当前 q4 raw 路径）只有 0.7 GB/s 量级；多线程/深队列在
+256 KiB–1 MiB 块上可达 2.4–3.0 GB/s（约 4×）。reader 采用多工作线程 + 多槽
+预 pin 槽环，块大小覆盖到 14 MiB 大切片与 ~0.2–0.6 MiB 专家切片两类。
+
+## 2. P0 阶段画像（q4full token 1，新增 Q4 PHASES）
+Q4 PHASES 在 q4_forward_token 内按阶段累计（us→ms）：
+```
+Q4 PHASES: embed=0 ple=700 hc=342 attn=146 ssm=1664 moe=483 lm=211
+```
+（同次 Q4 PROFILE: ms_fused=1368 ms_raw=878 ms_sync=284 pref_hits=0）
+结论：L38 之后的瓶颈已不是 GPU GEMV（全融合 kernel/copy 合计约 0.4–0.5 s），
+最大项是 host 侧 SSM（≈1.66 s），其次 PLE（≈0.70 s）、MoE（≈0.48 s）、
+HC（≈0.34 s）、LM（≈0.21 s）、attention（≈0.15 s）；其中还包含各阶段内
+同步 raw 读取的等待（ms_raw≈0.88 s）。
+
+## 3. T1 通用异步切片 reader
+- C 扩展 `moonku_reader_init_n(path,nslots,slot_bytes,nworkers)`（1..16 工作线程，
+  1..64 pinned 槽）；worker 线程零 CUDA，只做 CreateFileW/ReadFile（UTF-8 路径）；
+- 新增 `moonku_reader_wait`（状态轮询+超时）、`moonku_reader_done`（显式归还槽，
+  不误回收已填未消费槽）、`moonku_reader_copy_out`（测试校验字节）；
+- MoonBit 包装 `src/engine/slice_reader.mbt`：open/post/state/wait/ptr/copy_out/
+  done/close，`SliceReader` 显式错误语义（StorageError）；
+- 单测 `src/engine/slice_reader_test.mbt`（L39 T1）：
+  4 线程 4 槽并行 post/wait、槽满返回 None、越界/负数/超长拒绝、字节前缀校验、
+  两次独立读逐字节一致、槽归还复用、close 幂等 → PASS。
+
+## 4. T2 qwen4 权重预取与 I/O/计算重叠
+- 在 `q4_forward_build` 时为 qwen4 建立两张固定 schedule：
+  1) token-independent row 切片（HC/SSM/attention/shared/LM head 543 切片，
+     按前向顺序，6 槽 × max slice ≈ 14 MiB pinned，6 workers）；
+  2) MoE expert 切片（按 router top-8 的 8 专家 × gate/up/down = 24 切片批量
+     post，32 槽 × max expert slice≈0.6 MiB pinned，6 workers）。
+- `q4_gpu_gemv_rows` / `q4_gpu_gemv_expert` 优先从预取槽取 raw 指针做
+  `pinned_h2d_async`，消费后 `slice_reader_done`；预取槽与同步路径（`g.stage`）
+  共用同一融合 kernel 启动函数；无预取/失败自动回退同步读取。
+- 开关：`MOONKUDA_Q4_PREFETCH=0` 关闭（默认开启）。
+
+### A/B（同一时段，q4full token 1，pref off/on）
+| 项目 | pref=0 | pref=1（row+expert） |
+|---|---:|---:|
+| Q4 FULL ms | 3609 / 3562 | **3250 / 3406**（另一次 3250） |
+| ms_raw（暴露同步 raw） | 907 / 878 ms | **0 ms** |
+| ms_fused | 1402 / 1368 ms | 396–479 ms |
+| pref_hits / misses | 0 / 0 | **513 / 0** |
+| exp_hits / misses | 0 / 0 | **960 / 0** |
+| ms_wait（预取等待累计） | — | **2 ms** |
+| Q4 PHASES（pass1） | ple700 hc342 attn146 ssm1664 moe483 lm211 | ple737 hc335 attn44 ssm1421 moe710 lm143 |
+
+结论：所有 513 个 row 切片和 960 个 expert 切片命中预取，等待仅 2 ms；
+同会话 A/B 总时间从约 3.56 s 降至 3.25–3.41 s（暴露 raw 878 ms 全部隐藏）。
+剩余时间几乎全是 host 数值编排（SSM≈1.4 s、PLE≈0.7 s、MoE≈0.7 s、HC≈0.3 s），
+下一步应进入 L39 T3/T4（Tier0 VRAM 常驻 + host 编排下沉 GPU），而不是继续加 I/O 槽。
+
+## 4.1 T4 部分：PLE GPU BF16 + SSM delta 融合（同日续）
+- PLE `ple_key`/`ple_value` 原为 BF16 张量但每次 token 用 `lazy_tensor` 物化
+  F32 并在 MoonBit 做 8192×2048 + 2048×2048 = 21M MAC → `ple` 阶段 692 ms。
+  改：新增 BF16 融合 GEMV 选择（复用 engine `PTX_GEMV_BF16` / `gemv_bf16`），
+  `q4_ple_step_kv` 接收 GPU 预计算的 key/value，消除 host 大 matvec 与 F32 权重
+  物化；`ple` 阶段 → **32–33 ms**。
+- SSM delta：`q4_delta_step` 把原 `DeltaState::step` 的 4 遍 128×128 扫描
+  （decay / k-dot / rank-1 update / q-readout）融合为 2 遍（decay 并入 k-dot，
+  update 并入 q-readout），FP 运算顺序不变（位级等价，无临时数组）；
+  `ssm` 阶段 1369 ms → **1069–1073 ms**。
+
+### 最新速度（pref=1，同机）
+| 版本 | token 1 | token 2 |
+|---|---:|---:|
+| L38 首版（无预取） | 2797–3560 ms | 3562–4047 ms |
+| L39 T2 预取（row+expert） | 3250–3406 ms | 3562–4047 ms |
+| L39 T4 部分（PLE BF16 + delta 融合） | **2281–2297 ms** | **2828 ms** |
+
+token 1 profile（pass1）:
+```
+Q4 PROFILE: calls=1515 fused=1475 bytes=13234077696 ms_fused=448 ms_raw=24
+            ms_dequant=45 ms_copy=121 ms_launch=37 ms_read=22 ms_sync=219
+            ms_unpack=37 pref_hits=513 pref_misses=2 exp_hits=960 exp_misses=0 ms_wait=7
+Q4 PHASES: embed=0 ple=33 hc=384 attn=40 ssm=1073 moe=628 lm=125
+```
+token 2 profile（冷专家切片）:
+```
+Q4 PROFILE: ... ms_fused=455 ms_raw=20 ms_dequant=44 ms_sync=259
+            pref_hits=513 pref_misses=2 exp_hits=960 exp_misses=0 ms_wait=702
+Q4 PHASES: ple=32 hc=408 attn=64 ssm=989 moe=1208 lm=117
+```
+- token 1 RMS/top-10：`rms=1.803554 top10=[1,220,13,63,332,487,83,294,2,510]`
+  （top-10 与 host 基线一致；RMS vs 1.8035547 相对差 3.9e-7，来自 BF16 GPU
+  warp 归约与 host 顺序累加的舍入差，容差判据 1e-5 内）。
+- token 2 RMS/top-10：`rms=1.8552363 top10=[12,198,6,2,11668,504,19,24,41982,46701]`
+  （top-10 一致；RMS vs 1.8552368 相对差 2.7e-7）。
+- token 2 `ms_wait=702 ms`：host 提速后冷专家切片 I/O 重新暴露（top-8 不同、
+  约 240 MB 未缓存）；token 1 重复运行时 `ms_wait=3–7 ms`。
+
+## 5. 正确性与门禁
+- q4full token 1：`Q4 HIDDEN: finite=true rms=1.8035547
+  top10=[1,220,13,63,332,487,83,294,2,510]`（与 host 基线逐项一致）
+- q4full token 2（pref=1）：`Q4 HIDDEN: finite=true rms=1.8552368
+  top10=[12,198,6,2,11668,504,19,24,41982,46701]`（与 host 基线一致）；
+  `Q4 FULL: PASS ms=4047`（`pref_hits=513/0`、`exp_hits=960/0`、`ms_wait=59 ms`；
+  同 token 时间受 host 编排/机器波动影响在 3.5–4.0 s 间）
+- `selfcheck qwen4-exp.gidx`：C1–C5 全 PASS
+- `moon check --target native --deny-warn`：exit 0
+- `moon test --target native`：**147/147 passed**（新增 L39 T1 1 项）
+- `moon test` 中 F: 相关既有测试仍按预期 SKIP（F: 已退出）
+
+## 4.2 T4 续：SSM delta 状态上 GPU（设备常驻，2026-12-17）
+- 新内核 `src/engine/ptx_q4_delta.mbt`（`PTX_Q4_DELTA_STEP` / entry `q4_delta_step`）：
+  grid.x = heads(32)，blockDim.x = s(128)；线程 j 负责 value 行 j，两遍扫描 i=0..s-1。
+  设备状态采用**转置布局** T[head][i][j] = S_host[head][j][i]，同一 warp 的连续 lane
+  访问连续 float（合并访存）。decay = expf(gate) 在 host 预计算，与 beta/scale 打包为
+  `bg`（长度 2*heads+1）传入；FP 顺序与 host `q4_delta_step` 一致（fma）。
+- `Q4Gpu` 新增可选内核句柄 `delta_k`（`MOONKUDA_Q4_DELTA_GPU=0` 不加载，用于回退/A-B）。
+  q/k/v/bg 复用现有 `x_dev`/`y_dev` 暂存，输出经 `y_dev` + pinned `y_stage` 回传，
+  不新增大显存缓冲；几何/容量在 `q4_state_new` 校验，不匹配则保持 host 路径。
+- `Q4State` 新增 `delta_dev : Array[UInt64]`（每层 heads*s*s*4 = 2 MiB，30 个 SSM 层共
+  60 MiB，`dev_alloc` 后 `moonku_cu_memset` 清零）与 `delta_gpu : Bool`；新增幂等
+  `q4_state_free` 释放，`run_q4_full_forward` 与 `selfcheck C5` 的调用点均已接入。
+- `q4_ssm_step` 在 `delta_gpu` 时调用 `q4_delta_step_gpu`（q/k/v/bg H2D → launch →
+  out D2H → stream_sync）；失败返回错误而不是静默切回陈旧 host 状态；否则仍走 host
+  `q4_delta_step`。
+
+### 性能（同机同会话 A/B，token 1，pref=1）
+| 项目 | delta off (`MOONKUDA_Q4_DELTA_GPU=0`) | delta on |
+|---|---:|---:|
+| Q4 FULL ms | 1546 | **968** |
+| Q4 PHASES ssm | 751 | **153** |
+| hc / moe / lm | 181 / 469 / 69 | 194 / 490 / 77 |
+- 首次 GPU run（机器较慢的一次）：token1 1390 ms（ple=28 hc=304 attn=37 ssm=131
+  moe=762 lm=123），token2 985 ms（ple=19 hc=180 attn=30 ssm=127 moe=554 lm=72，
+  `ms_wait=2`）；`ssm` 阶段 1073 → **127–153 ms**。
+- 最新 token1 profile（delta on，968 ms 那一次）：
+  `Q4 PROFILE: calls=1515 fused=1475 bytes=13234077696 ms_fused=449 ms_raw=11
+   ms_dequant=23 ms_copy=59 ms_launch=15 ms_read=9 ms_sync=352 ms_unpack=16
+   pref_hits=513 pref_misses=2 exp_hits=960 exp_misses=0 ms_wait=0`
+  `Q4 PHASES: embed=0 ple=20 hc=194 attn=37 ssm=153 moe=490 lm=77`
+
+### 正确性
+- delta on token1: `rms=1.8035545 top10=[1,220,13,63,332,487,83,294,2,510]`
+  （top10 与 host 基线一致；RMS 相对差 ~2.8e-7）；
+- delta off token1: `rms=1.803554`，top10 相同（回退路径保持原值，`ssm=751 ms`）；
+- token2: `rms=1.8552363 top10=[12,198,6,2,11668,504,19,24,41982,46701]`
+  （与 host 基线一致，RMS 相对差 ~2.7e-7）；
+- `selfcheck qwen4-exp.gidx`：C1–C5 PASS（`tokenA rms=1.8035545 tokenB rms=1.8552363`）；
+- `moon check --target native --deny-warn` exit 0；`moon build --target native` exit 0；
+  `moon test --target native` **147/147 passed**（一次运行中 engine 测试进程出现
+  0xc0000005 崩溃，隔离 engine 65/65 与重跑全套 147/147 均通过）。

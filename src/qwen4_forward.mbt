@@ -26,6 +26,8 @@ pub struct Q4State {
   k_cache : Array[Array[Float]]
   v_cache : Array[Array[Float]]
   ssm : Array[SsmState?]
+  delta_dev : Array[UInt64]
+  delta_gpu : Bool
   mut ple_hist : Array[Float]
   prev_tokens : Array[Int]
   mut pos : Int
@@ -37,9 +39,30 @@ pub struct Q4Result {
   hidden_rms : Float
   layer_rms : Array[Float]
   finite : Bool
+  prof_embed : Int64
+  prof_ple : Int64
+  prof_hc : Int64
+  prof_attn : Int64
+  prof_ssm : Int64
+  prof_moe : Int64
+  prof_lm : Int64
 }
 
 // ---- GPU F32 GEMV context (L37 P1) ----
+
+struct Q4Slice {
+  key : String
+  off : Int64
+  len : Int
+}
+
+struct Q4Pref {
+  r : @engine.SliceReader
+  sched : Array[Q4Slice]
+  slots : Map[String, Int]
+  n_slots : Int
+  mut next : Int
+}
 
 struct Q4Gpu {
   stream : UInt64
@@ -51,6 +74,8 @@ struct Q4Gpu {
   gemv_iq2xxs : @engine.KernelHandle
   gemv_iq2xs : @engine.KernelHandle
   gemv_iq1m : @engine.KernelHandle
+  gemv_bf16 : @engine.KernelHandle
+  delta_k : @engine.KernelHandle?
   a_dev : UInt64
   x_dev : UInt64
   y_dev : UInt64
@@ -71,6 +96,13 @@ struct Q4Gpu {
   mut t_fused : Int64
   mut t_raw : Int64
   mut fused_calls : Int
+  mut pref : Q4Pref?
+  mut pref_hits : Int
+  mut pref_misses : Int
+  mut epref : Q4Pref?
+  mut exp_hits : Int
+  mut exp_misses : Int
+  mut t_wait : Int64
 }
 
 fn q4_gpu_init() -> Q4Gpu? {
@@ -203,6 +235,16 @@ fn q4_gpu_init() -> Q4Gpu? {
       return None
     }
   }
+  let gemv_bf16 = match @engine.load_kernel(@engine.PTX_GEMV_BF16, "gemv_bf16") {
+    Ok(k) => k
+    Err(_) => {
+      ignore(@engine.stream_destroy(stream))
+      ignore(@engine.pinned_release(ph)); ignore(@engine.pinned_release(yph))
+      ignore(@engine.dev_free(a_dev)); ignore(@engine.dev_free(x_dev))
+      ignore(@engine.dev_free(y_dev))
+      return None
+    }
+  }
   if @engine.dev_alloc(32768L, out) != 0 {
     ignore(@engine.stream_destroy(stream))
     ignore(@engine.pinned_release(ph)); ignore(@engine.pinned_release(yph))
@@ -220,17 +262,35 @@ fn q4_gpu_init() -> Q4Gpu? {
     ignore(@engine.dev_free(y_dev)); ignore(@engine.dev_free(tab_dev))
     return None
   }
+  let delta_k = match @env.get_env_var("MOONKUDA_Q4_DELTA_GPU") {
+    Some("0") => None
+    _ =>
+      match @engine.load_kernel(@engine.PTX_Q4_DELTA_STEP, "q4_delta_step") {
+        Ok(k) => Some(k)
+        Err(_) => None
+      }
+  }
   Some({ stream, gemv, gemv_q4k, gemv_q8_0, gemv_q5k, gemv_iq1s,
-         gemv_iq2xxs, gemv_iq2xs, gemv_iq1m,
+         gemv_iq2xxs, gemv_iq2xs, gemv_iq1m, gemv_bf16, delta_k,
          a_dev, x_dev, y_dev,
          stage: ph, y_stage: yph, tab_dev,
          max_elems, max_x, max_y,
          t_dequant: 0L, t_copy: 0L, t_launch: 0L, t_read: 0L, t_sync: 0L,
          t_unpack: 0L, t_fused: 0L, t_raw: 0L,
-         calls: 0, fused_calls: 0, bytes: 0L })
+         calls: 0, fused_calls: 0, bytes: 0L,
+         pref: None, pref_hits: 0, pref_misses: 0,
+         epref: None, exp_hits: 0, exp_misses: 0, t_wait: 0L })
 }
 
 fn q4_gpu_free(g : Q4Gpu) -> Unit {
+  match g.pref {
+    Some(p) => @engine.slice_reader_close(p.r)
+    None => ()
+  }
+  match g.epref {
+    Some(p) => @engine.slice_reader_close(p.r)
+    None => ()
+  }
   ignore(@engine.stream_destroy(g.stream))
   ignore(@engine.pinned_release(g.stage))
   ignore(@engine.pinned_release(g.y_stage))
@@ -243,6 +303,268 @@ fn q4_gpu_free(g : Q4Gpu) -> Unit {
 pub fn q4_forward_free(f : Q4Forward) -> Unit {
   match f.gpu {
     Some(g) => q4_gpu_free(g)
+    None => ()
+  }
+}
+
+// ---- L39 T1/T2: async slice prefetch for token-independent qwen4 weights ----
+
+fn q4_slice_key(t : LazyTensor, row_start : Int, row_count : Int) -> String {
+  "\{t.data_off}:\{row_start}:\{row_count}"
+}
+
+fn q4_fused_type(gg_type : Int) -> Bool {
+  gg_type == 12 || gg_type == 8 || gg_type == 13 ||
+  gg_type == 16 || gg_type == 17 || gg_type == 19 || gg_type == 29 ||
+  gg_type == 30
+}
+
+fn q4_pref_add(arr : Array[Q4Slice], snap : LazySnapshot, name : String,
+               row_start : Int, row_count : Int) -> Unit {
+  let t = match lazy_tensor_meta(snap, name) {
+    Some(t) => t
+    None => return
+  }
+  if t.dims.length() < 2 || !q4_fused_type(t.gg_type) { return }
+  let in_dim = t.dims[0]
+  let rows_total = t.dims[1]
+  if row_start < 0 || row_count <= 0 || row_start + row_count > rows_total {
+    return
+  }
+  let rb = match q4_row_bytes(t.gg_type, in_dim) {
+    Some(v) => v
+    None => return
+  }
+  let len64 = rb * row_count.to_int64()
+  if len64 <= 0L || len64 > 1073741824L { return }
+  let off = t.data_off + rb * row_start.to_int64()
+  arr.push({ key: q4_slice_key(t, row_start, row_count), off, len: len64.to_int() })
+}
+
+fn q4_pref_schedule(snap : LazySnapshot, trunk : Int, attn_layers : Array[Bool],
+                    max_y : Int, max_elems : Int) -> Array[Q4Slice] {
+  let out : Array[Q4Slice] = []
+  let dim = snap.dim
+  let hc = snap.hc_count
+  let lr = snap.hc_low_rank
+  let hc_dim = hc * dim
+  let hd = snap.head_dim
+  let nh = snap.n_heads
+  let nkv = snap.n_kv
+  let qdim = nh * hd
+  let kvdim = nkv * hd
+  let conv_dim = 2 * snap.ssm_group * snap.ssm_state +
+                 snap.ssm_dt_rank * snap.ssm_state
+  let inner = snap.ssm_inner
+  let hv = snap.ssm_dt_rank
+  let fe = snap.ffn_exp
+  for il in 0..<trunk {
+    let pre = "blk." + il.to_string() + "."
+    q4_pref_add(out, snap, pre + "hc_attn_down_inject.weight", 0, lr)
+    q4_pref_add(out, snap, pre + "hc_attn_up.weight", 0, hc_dim)
+    q4_pref_add(out, snap, pre + "hc_attn_down_inject.weight", lr, hc)
+    if attn_layers[il] {
+      q4_pref_add(out, snap, pre + "attn_q.weight", 0, 2 * qdim)
+      q4_pref_add(out, snap, pre + "attn_k.weight", 0, kvdim)
+      q4_pref_add(out, snap, pre + "attn_v.weight", 0, kvdim)
+      q4_pref_add(out, snap, pre + "attn_output.weight", 0, dim)
+    } else {
+      q4_pref_add(out, snap, pre + "attn_qkv_gate.weight", 0, conv_dim + inner)
+      q4_pref_add(out, snap, pre + "ssm_beta_alpha.weight", 0, 2 * hv)
+      q4_pref_add(out, snap, pre + "ssm_out.weight", 0, dim)
+    }
+    q4_pref_add(out, snap, pre + "hc_ffn_down_inject.weight", 0, lr)
+    q4_pref_add(out, snap, pre + "hc_ffn_up.weight", 0, hc_dim)
+    q4_pref_add(out, snap, pre + "hc_ffn_down_inject.weight", lr, hc)
+    q4_pref_add(out, snap, pre + "ffn_gate_shexp.weight", 0, fe)
+    q4_pref_add(out, snap, pre + "ffn_up_shexp.weight", 0, fe)
+    q4_pref_add(out, snap, pre + "ffn_down_shexp.weight", 0, dim)
+  }
+  q4_pref_add(out, snap, "output_hc_down.weight", 0, lr)
+  q4_pref_add(out, snap, "output_hc_up.weight", 0, hc_dim)
+  let vocab = snap.vocab
+  let chunk_e = max_elems / dim
+  let chunk = if max_y < chunk_e { max_y } else { chunk_e }
+  if chunk > 0 {
+    let mut start = 0
+    while start < vocab {
+      let cnt = if vocab - start < chunk { vocab - start } else { chunk }
+      q4_pref_add(out, snap, "output.weight", start, cnt)
+      start = start + cnt
+    }
+  }
+  out
+}
+
+fn q4_pref_pump(g : Q4Gpu) -> Unit {
+  match g.pref {
+    Some(p) => {
+      while p.next < p.sched.length() && p.slots.length() < p.n_slots {
+        let s = p.sched[p.next]
+        if p.slots.get(s.key) is Some(_) {
+          p.next = p.next + 1
+        } else {
+          match @engine.slice_reader_post(p.r, s.off, s.len) {
+            Some(slot) => {
+              p.slots.set(s.key, slot)
+              p.next = p.next + 1
+            }
+            None => break
+          }
+        }
+      }
+    }
+    None => ()
+  }
+}
+
+fn q4_pref_take(g : Q4Gpu, key : String) -> Int? {
+  match g.pref {
+    Some(p) =>
+      match p.slots.get(key) {
+        Some(slot) => {
+          let tw = @ffi.moonku_time_us()
+          let st = @engine.slice_reader_wait(p.r, slot, 5000)
+          g.t_wait += @ffi.moonku_time_us() - tw
+          p.slots.remove(key)
+          if st == 2 {
+            g.pref_hits += 1
+            return Some(slot)
+          } else {
+            ignore(@engine.slice_reader_done(p.r, slot))
+            g.pref_misses += 1
+            return None
+          }
+        }
+        None => {
+          g.pref_misses += 1
+          return None
+        }
+      }
+    None => None
+  }
+}
+
+fn q4_pref_release(g : Q4Gpu, slot : Int) -> Unit {
+  match g.pref {
+    Some(p) => ignore(@engine.slice_reader_done(p.r, slot))
+    None => ()
+  }
+  q4_pref_pump(g)
+}
+
+fn q4_pref_attach(g : Q4Gpu, snap : LazySnapshot, trunk : Int,
+                  attn_layers : Array[Bool]) -> Unit {
+  let sched = q4_pref_schedule(snap, trunk, attn_layers, g.max_y, g.max_elems)
+  if sched.length() == 0 { return }
+  let mut max_len = 0
+  for s in sched {
+    if s.len > max_len { max_len = s.len }
+  }
+  if max_len <= 0 { return }
+  let n_slots = 6
+  match @engine.slice_reader_open(snap.path, n_slots, max_len, n_slots) {
+    Ok(rd) => {
+      let slots : Map[String, Int] = Map([])
+      g.pref = Some({ r: rd, sched, slots, n_slots, next: 0 })
+      q4_pref_pump(g)
+    }
+    Err(_) => ()
+  }
+}
+
+fn q4_expert_key(t : LazyTensor, expert : Int) -> String {
+  "\{t.data_off}:\{expert}"
+}
+
+fn q4_epref_attach(g : Q4Gpu, snap : LazySnapshot) -> Unit {
+  let mut max_len = 0
+  for t in snap.tensors {
+    if t.dims.length() >= 3 && q4_fused_type(t.gg_type) {
+      let rb = match q4_row_bytes(t.gg_type, t.dims[0]) {
+        Some(v) => v
+        None => continue
+      }
+      let len64 = rb * t.dims[1].to_int64()
+      if len64 > 0L && len64 < 1073741824L {
+        let l = len64.to_int()
+        if l > max_len { max_len = l }
+      }
+    }
+  }
+  if max_len <= 0 { return }
+  let n_slots = 32
+  match @engine.slice_reader_open(snap.path, n_slots, max_len, 6) {
+    Ok(rd) => {
+      let slots : Map[String, Int] = Map([])
+      g.epref = Some({ r: rd, sched: [], slots, n_slots, next: 0 })
+    }
+    Err(_) => ()
+  }
+}
+
+fn q4_epref_post(g : Q4Gpu, snap : LazySnapshot, pre : String,
+                 experts : Array[Int]) -> Unit {
+  match g.epref {
+    Some(p) => {
+      let names = [pre + "ffn_gate_exps.weight", pre + "ffn_up_exps.weight",
+                   pre + "ffn_down_exps.weight"]
+      for e in experts {
+        for name in names {
+          let t = match lazy_tensor_meta(snap, name) {
+            Some(t) => t
+            None => continue
+          }
+          if t.dims.length() < 3 || !q4_fused_type(t.gg_type) { continue }
+          let rb = match q4_row_bytes(t.gg_type, t.dims[0]) {
+            Some(v) => v
+            None => continue
+          }
+          let ne1 = t.dims[1]
+          let len64 = rb * ne1.to_int64()
+          if len64 <= 0L || len64 > 1073741824L { continue }
+          let off = t.data_off + rb * ne1.to_int64() * e.to_int64()
+          match @engine.slice_reader_post(p.r, off, len64.to_int()) {
+            Some(slot) => p.slots.set(q4_expert_key(t, e), slot)
+            None => ()
+          }
+        }
+      }
+    }
+    None => ()
+  }
+}
+
+fn q4_epref_take(g : Q4Gpu, key : String) -> Int? {
+  match g.epref {
+    Some(p) =>
+      match p.slots.get(key) {
+        Some(slot) => {
+          let tw = @ffi.moonku_time_us()
+          let st = @engine.slice_reader_wait(p.r, slot, 5000)
+          g.t_wait += @ffi.moonku_time_us() - tw
+          p.slots.remove(key)
+          if st == 2 {
+            g.exp_hits += 1
+            return Some(slot)
+          } else {
+            ignore(@engine.slice_reader_done(p.r, slot))
+            g.exp_misses += 1
+            return None
+          }
+        }
+        None => {
+          g.exp_misses += 1
+          return None
+        }
+      }
+    None => None
+  }
+}
+
+fn q4_epref_release(g : Q4Gpu, slot : Int) -> Unit {
+  match g.epref {
+    Some(p) => ignore(@engine.slice_reader_done(p.r, slot))
     None => ()
   }
 }
@@ -262,6 +584,8 @@ fn q4_select_fused_kernel(g : Q4Gpu, gg_type : Int) -> @engine.KernelHandle? {
     Some(g.gemv_iq2xs)
   } else if gg_type == 29 {
     Some(g.gemv_iq1m)
+  } else if gg_type == 30 {
+    Some(g.gemv_bf16)
   } else {
     None
   }
@@ -269,13 +593,13 @@ fn q4_select_fused_kernel(g : Q4Gpu, gg_type : Int) -> @engine.KernelHandle? {
 
 fn q4_gpu_fused_run(g : Q4Gpu, kh : @engine.KernelHandle, gg_type : Int,
                     x : Array[Float], m : Int, k : Int, raw_bytes : Int64,
-                    t_start : Int64) -> Array[Float]? {
+                    raw_ptr : UInt64, t_start : Int64) -> Array[Float]? {
   let t1 = @ffi.moonku_time_us()
   let xf = q4_to_fa(x)
   if @engine.h2d_async(g.x_dev, xf, (k * 4).to_int64(), g.stream) != 0 {
     return None
   }
-  if @engine.pinned_h2d_async(g.stage, g.a_dev, raw_bytes, g.stream) != 0 {
+  if @engine.pinned_h2d_async(raw_ptr, g.a_dev, raw_bytes, g.stream) != 0 {
     return None
   }
   let t2 = @ffi.moonku_time_us()
@@ -343,6 +667,21 @@ fn q4_gpu_gemv_rows(g : Q4Gpu, snap : LazySnapshot, t : LazyTensor,
       }
       let raw_bytes = rb * row_count.to_int64()
       if raw_bytes > (g.max_elems * 4).to_int64() { return None }
+      let key = q4_slice_key(t, row_start, row_count)
+      match q4_pref_take(g, key) {
+        Some(slot) => {
+          let ptr = match g.pref {
+            Some(p) => @engine.slice_reader_ptr(p.r, slot)
+            None => 0UL
+          }
+          let t0 = @ffi.moonku_time_us()
+          let res = q4_gpu_fused_run(g, kh, t.gg_type, x, row_count, in_dim,
+                                     raw_bytes, ptr, t0)
+          q4_pref_release(g, slot)
+          return res
+        }
+        None => ()
+      }
       let t0 = @ffi.moonku_time_us()
       let p = lw_path_bytes(snap.path)
       let rc = @ffi.moonku_gguf_raw_rows_ptr(p, snap.path.length(), t.data_off,
@@ -351,8 +690,10 @@ fn q4_gpu_gemv_rows(g : Q4Gpu, snap : LazySnapshot, t : LazyTensor,
       if rc != 0 { return None }
       let t1 = @ffi.moonku_time_us()
       g.t_raw += t1 - t0
-      return q4_gpu_fused_run(g, kh, t.gg_type, x, row_count, in_dim,
-                              raw_bytes, t0)
+      let res = q4_gpu_fused_run(g, kh, t.gg_type, x, row_count, in_dim,
+                                 raw_bytes, g.stage, t0)
+      q4_pref_pump(g)
+      return res
     }
     None => ()
   }
@@ -418,6 +759,21 @@ fn q4_gpu_gemv_expert(g : Q4Gpu, snap : LazySnapshot, t : LazyTensor,
       }
       let raw_bytes = rb * ne1.to_int64()
       if raw_bytes > (g.max_elems * 4).to_int64() { return None }
+      let key = q4_expert_key(t, expert)
+      match q4_epref_take(g, key) {
+        Some(slot) => {
+          let ptr = match g.epref {
+            Some(p) => @engine.slice_reader_ptr(p.r, slot)
+            None => 0UL
+          }
+          let t0 = @ffi.moonku_time_us()
+          let res = q4_gpu_fused_run(g, kh, t.gg_type, x, ne1, ne0, raw_bytes,
+                                     ptr, t0)
+          q4_epref_release(g, slot)
+          return res
+        }
+        None => ()
+      }
       let t0 = @ffi.moonku_time_us()
       let p = lw_path_bytes(snap.path)
       let rc = @ffi.moonku_gguf_raw_expert_ptr(p, snap.path.length(), t.data_off,
@@ -425,7 +781,8 @@ fn q4_gpu_gemv_expert(g : Q4Gpu, snap : LazySnapshot, t : LazyTensor,
       if rc != 0 { return None }
       let t1 = @ffi.moonku_time_us()
       g.t_raw += t1 - t0
-      return q4_gpu_fused_run(g, kh, t.gg_type, x, ne1, ne0, raw_bytes, t0)
+      return q4_gpu_fused_run(g, kh, t.gg_type, x, ne1, ne0, raw_bytes,
+                              g.stage, t0)
     }
     None => ()
   }
@@ -715,6 +1072,19 @@ pub fn q4_forward_build(gidx_path : String, ctx_cap : Int)
     None
   }
   let gpu = q4_gpu_init()
+  let pref_on = match @env.get_env_var("MOONKUDA_Q4_PREFETCH") {
+    Some("0") => false
+    _ => true
+  }
+  if pref_on {
+    match gpu {
+      Some(g) => {
+        q4_pref_attach(g, snap, trunk, attn_layers)
+        q4_epref_attach(g, snap)
+      }
+      None => ()
+    }
+  }
   Ok({
     snap,
     ple,
@@ -730,19 +1100,60 @@ pub fn q4_state_new(f : Q4Forward, ctx_cap : Int) -> Q4State {
   let dim = snap.dim
   let hd = snap.head_dim
   let nkv = snap.n_kv
+  let sdim = snap.ssm_state
+  let hv = snap.ssm_dt_rank
+  let hk = snap.ssm_group
   let k_cache : Array[Array[Float]] = []
   let v_cache : Array[Array[Float]] = []
   let ssm : Array[SsmState?] = []
+  let delta_dev : Array[UInt64] = []
+  // L39 T4: device-resident delta state when the GPU delta kernel is loaded
+  // and the geometry matches its transposed [head][i][j] layout.
+  let delta_gpu_geom = match f.gpu {
+    Some(g) =>
+      g.delta_k is Some(_) &&
+      sdim > 0 && sdim <= 1024 &&
+      hv > 0 && snap.ssm_inner % hv == 0 &&
+      snap.ssm_inner / hv == sdim &&
+      2 * hk * sdim + snap.ssm_inner <= g.max_x &&
+      256 + snap.ssm_inner <= g.max_y &&
+      2 * hv + 1 <= 256
+    None => false
+  }
+  let mut delta_gpu = delta_gpu_geom
+  let delta_bytes = (hv * sdim * sdim * 4).to_int64()
   let conv_dim = 2 * snap.ssm_group * snap.ssm_state + snap.ssm_dt_rank * snap.ssm_state
   for i in 0..<f.trunk_layers {
     if f.attn_layers[i] {
       k_cache.push(Array::make(ctx_cap * nkv * hd, (0.0 : Float)))
       v_cache.push(Array::make(ctx_cap * nkv * hd, (0.0 : Float)))
       ssm.push(None)
+      delta_dev.push(0UL)
     } else {
       k_cache.push([])
       v_cache.push([])
       ssm.push(Some(SsmState::new(i, conv_dim, snap.ssm_conv, snap.ssm_dt_rank, snap.ssm_state)))
+      let mut dev = 0UL
+      if delta_gpu {
+        let out = FixedArray::make(1, 0UL)
+        if @engine.dev_alloc(delta_bytes, out) != 0 {
+          delta_gpu = false
+        } else if @ffi.moonku_cu_memset(out[0], 0L, (0 : Byte), delta_bytes) != 0 {
+          ignore(@engine.dev_free(out[0]))
+          delta_gpu = false
+        } else {
+          dev = out[0]
+        }
+      }
+      delta_dev.push(dev)
+    }
+  }
+  if !delta_gpu {
+    for i in 0..<delta_dev.length() {
+      if delta_dev[i] != 0UL {
+        ignore(@engine.dev_free(delta_dev[i]))
+        delta_dev[i] = 0UL
+      }
     }
   }
   let ple_hist = if snap.ple_layer >= 0 {
@@ -753,7 +1164,17 @@ pub fn q4_state_new(f : Q4Forward, ctx_cap : Int) -> Q4State {
   }
   let n_prev = if snap.ple_layer >= 0 && snap.ple_ngram > 1 { snap.ple_ngram - 1 } else { 0 }
   let prev = Array::make(n_prev, -1)
-  { k_cache, v_cache, ssm, ple_hist, prev_tokens: prev, pos: 0, ctx_cap }
+  { k_cache, v_cache, ssm, delta_dev, delta_gpu, ple_hist, prev_tokens: prev, pos: 0, ctx_cap }
+}
+
+///| Release the device-resident delta states owned by `st` (idempotent).
+pub fn q4_state_free(st : Q4State) -> Unit {
+  for i in 0..<st.delta_dev.length() {
+    if st.delta_dev[i] != 0UL {
+      ignore(@engine.dev_free(st.delta_dev[i]))
+      st.delta_dev[i] = 0UL
+    }
+  }
 }
 
 // ---- HC mix/combine ----
@@ -859,14 +1280,6 @@ fn q4_ple_apply(f : Q4Forward, st : Q4State, tok : Int,
     for v in row { emb.push(v) }
   }
   let pre = "blk." + snap.ple_layer.to_string() + "."
-  let key_w = match lazy_tensor(snap, pre + "ple_key.weight") {
-    Some(w) => q4_to_arr(w)
-    None => return None
-  }
-  let value_w = match lazy_tensor(snap, pre + "ple_value.weight") {
-    Some(w) => q4_to_arr(w)
-    None => return None
-  }
   let norm_key = match lazy_tensor(snap, pre + "ple_norm_key.weight") {
     Some(w) => q4_to_arr(w)
     None => return None
@@ -883,10 +1296,44 @@ fn q4_ple_apply(f : Q4Forward, st : Q4State, tok : Int,
     Some(w) => q4_to_arr(w)
     None => return None
   }
-  let res = q4_ple_step_core(emb, res_hc, key_w, value_w, norm_key, norm_query,
-                             norm_conv, conv_w, st.ple_hist, snap.hc_count,
-                             snap.dim, snap.eps, snap.ple_conv_kernel,
-                             snap.ple_ngram)
+  // qwen4 PLE key/value are BF16 matrices; use the fused BF16 GEMV on device
+  // instead of materializing both F32 weights and running a 21M-MAC host loop.
+  let mut kv : (Array[Float], Array[Float])? = None
+  match f.gpu {
+    Some(_) => {
+      let key_opt = q4_gemv(f.gpu, snap, pre + "ple_key.weight", 0,
+                            snap.hc_count * snap.dim, emb)
+      match key_opt {
+        Some(key) => match q4_gemv(f.gpu, snap, pre + "ple_value.weight", 0,
+                                   snap.dim, emb) {
+          Some(value) => kv = Some((key, value))
+          None => ()
+        }
+        None => ()
+      }
+    }
+    None => ()
+  }
+  let res = match kv {
+    Some((key, value)) =>
+      q4_ple_step_kv(key, value, res_hc, norm_key, norm_query, norm_conv,
+                     conv_w, st.ple_hist, snap.hc_count, snap.dim, snap.eps,
+                     snap.ple_conv_kernel, snap.ple_ngram)
+    None => {
+      let key_w = match lazy_tensor(snap, pre + "ple_key.weight") {
+        Some(w) => q4_to_arr(w)
+        None => return None
+      }
+      let value_w = match lazy_tensor(snap, pre + "ple_value.weight") {
+        Some(w) => q4_to_arr(w)
+        None => return None
+      }
+      q4_ple_step_core(emb, res_hc, key_w, value_w, norm_key, norm_query,
+                       norm_conv, conv_w, st.ple_hist, snap.hc_count,
+                       snap.dim, snap.eps, snap.ple_conv_kernel,
+                       snap.ple_ngram)
+    }
+  }
   match res {
     Some((out, ns)) => {
       st.ple_hist = ns
@@ -897,6 +1344,108 @@ fn q4_ple_apply(f : Q4Forward, st : Q4State, tok : Int,
 }
 
 // ---- SSM (qwen4 variant: sigmoid output gate, no internal residual/FFN) ----
+
+///| qwen4 delta step: fuse decay into the k-dot pass and delta-update into the
+///| q-readout pass. Same FP operation order as DeltaState::step (bit-identical),
+///| but two passes over the 128x128 state instead of four and no temp arrays.
+fn q4_delta_step(state : DeltaState, h : Int, kh : Int, q : Array[Float],
+                 k : Array[Float], v : Array[Float], beta : Float, gate : Float,
+                 scale : Float, out : Array[Float]) -> Unit {
+  let s = state.state_dim
+  let head_v = v.length() / state.heads
+  let data = state.data
+  let base = h * s * s
+  let kb = kh * s
+  let vb = h * head_v
+  let ob = h * head_v
+  let decay = @math.expf(gate)
+  for j in 0..<s {
+    let row = base + j * s
+    let mut sk : Float = 0.0
+    for i in 0..<s {
+      let a = data[row + i] * decay
+      data[row + i] = a
+      sk = sk + a * k[kb + i]
+    }
+    let dj = (v[vb + j] - sk) * beta
+    let mut acc : Float = 0.0
+    for i in 0..<s {
+      let up = data[row + i] + k[kb + i] * dj
+      data[row + i] = up
+      acc = acc + up * q[kb + i]
+    }
+    out[ob + j] = acc * scale
+  }
+}
+
+///| L39 T4: run the delta step on device. q/k/v/bg are staged into the shared
+///| x_dev/y_dev scratch (all prior GPU calls are stream-synchronized), the
+///| device state stays resident between tokens, and only `out` returns to host.
+fn q4_delta_step_gpu(g : Q4Gpu, dev_state : UInt64, q : Array[Float],
+                     k : Array[Float], v : Array[Float], bg : Array[Float],
+                     out : Array[Float], heads : Int, hk : Int, s : Int) -> Bool {
+  let kh = match g.delta_k {
+    Some(h) => h
+    None => return false
+  }
+  if dev_state == 0UL || heads <= 0 || s <= 0 || s > 1024 || hk <= 0 {
+    return false
+  }
+  let qk_len = hk * s
+  let v_len = heads * s
+  let out_off = 256
+  if q.length() != qk_len || k.length() != qk_len || v.length() != v_len {
+    return false
+  }
+  if out.length() < v_len || bg.length() == 0 || bg.length() > out_off {
+    return false
+  }
+  if qk_len + qk_len + v_len > g.max_x || out_off + v_len > g.max_y {
+    return false
+  }
+  let qf = q4_to_fa(q)
+  let kf = q4_to_fa(k)
+  let vf = q4_to_fa(v)
+  let bgf = q4_to_fa(bg)
+  if @engine.h2d_async(g.x_dev, qf, (qk_len * 4).to_int64(), g.stream) != 0 {
+    return false
+  }
+  let k_dst = g.x_dev + (qk_len * 4).to_uint64()
+  if @engine.h2d_async(k_dst, kf, (qk_len * 4).to_int64(), g.stream) != 0 {
+    return false
+  }
+  let v_dst = g.x_dev + ((qk_len + qk_len) * 4).to_uint64()
+  if @engine.h2d_async(v_dst, vf, (v_len * 4).to_int64(), g.stream) != 0 {
+    return false
+  }
+  if @engine.h2d_async(g.y_dev, bgf, (bg.length() * 4).to_int64(), g.stream) != 0 {
+    return false
+  }
+  let out_dst = g.y_dev + (out_off * 4).to_uint64()
+  let params = FixedArray::make(8, 0UL)
+  params[0] = dev_state
+  params[1] = g.x_dev
+  params[2] = k_dst
+  params[3] = v_dst
+  params[4] = g.y_dev
+  params[5] = out_dst
+  params[6] = s.to_uint64()
+  params[7] = hk.to_uint64()
+  match @engine.launch(kh, params, heads.reinterpret_as_uint(),
+                       s.reinterpret_as_uint(), g.stream) {
+    Err(_) => return false
+    Ok(_) => ()
+  }
+  if @engine.pinned_d2h_async(g.y_stage, out_dst, (v_len * 4).to_int64(),
+                              g.stream) != 0 {
+    return false
+  }
+  if @engine.stream_sync(g.stream) != 0 { return false }
+  let of = FixedArray::make(v_len, (0.0 : Float))
+  if @engine.pinned_read_f32(g.y_stage, of, v_len) != 0 { return false }
+  for i in 0..<v_len { out[i] = of[i] }
+  true
+}
 
 fn q4_ssm_step(f : Q4Forward, st : Q4State, layer : Int,
                x : Array[Float]) -> Array[Float]? {
@@ -998,8 +1547,25 @@ fn q4_ssm_step(f : Q4Forward, st : Q4State, layer : Int,
   }
   let scale = Float::from_int(1) / @math.powf(Float::from_int(ss_dim), (0.5 : Float))
   let out = Array::make(inner, (0.0 : Float))
-  for h in 0..<hv {
-    state.delta.step(h, h % hk, q, k, v, beta[h], gate[h], scale, out)
+  if st.delta_gpu {
+    let g = match f.gpu {
+      Some(g) => g
+      None => return None
+    }
+    let dev = if layer < st.delta_dev.length() { st.delta_dev[layer] } else { 0UL }
+    let bg = Array::make(2 * hv + 1, (0.0 : Float))
+    for h in 0..<hv {
+      bg[h] = beta[h]
+      bg[hv + h] = @math.expf(gate[h])
+    }
+    bg[2 * hv] = scale
+    if !q4_delta_step_gpu(g, dev, q, k, v, bg, out, hv, hk, ss_dim) {
+      return None
+    }
+  } else {
+    for h in 0..<hv {
+      q4_delta_step(state.delta, h, h % hk, q, k, v, beta[h], gate[h], scale, out)
+    }
   }
 
   let norm_w = match lazy_tensor(snap, pre + "ssm_norm.weight") {
@@ -1167,6 +1733,10 @@ fn q4_moe_ffn(f : Q4Forward, layer : Int, x : Array[Float])
     Some(r) => r
     None => return None
   }
+  match f.gpu {
+    Some(g) => q4_epref_post(g, snap, pre, experts)
+    None => ()
+  }
   let acc = Array::make(dim, (0.0 : Float))
   for j in 0..<experts.length() {
     let e = experts[j]
@@ -1299,6 +1869,7 @@ pub fn q4_forward_token(f : Q4Forward, st : Q4State, tok : Int)
     Some(t) => t
     None => return Err("Q4: token_embd missing")
   }
+  let t_embed0 = @ffi.moonku_time_us()
   let e0 = match q4_dequant_row(snap.path, te.data_off, te.gg_type, dim, tok) {
     Some(v) => v
     None => return Err("Q4: embedding row dequant failed")
@@ -1307,19 +1878,31 @@ pub fn q4_forward_token(f : Q4Forward, st : Q4State, tok : Int)
   for c in 0..<hc {
     for d in 0..<dim { res_hc[c * dim + d] = e0[d] }
   }
+  let prof_embed = @ffi.moonku_time_us() - t_embed0
+  let mut prof_ple : Int64 = 0L
+  let mut prof_hc : Int64 = 0L
+  let mut prof_attn : Int64 = 0L
+  let mut prof_ssm : Int64 = 0L
+  let mut prof_moe : Int64 = 0L
+  let mut prof_lm : Int64 = 0L
   let layer_rms : Array[Float] = []
   let mut finite = q4_all_finite(res_hc)
   for il in 0..<f.trunk_layers {
     if snap.ple_layer == il {
+      let tt = @ffi.moonku_time_us()
       res_hc = match q4_ple_apply(f, st, tok, res_hc) {
         Some(v) => v
         None => return Err("Q4: PLE step failed at layer " + il.to_string())
       }
+      prof_ple += @ffi.moonku_time_us() - tt
     }
+    let tc0 = @ffi.moonku_time_us()
     let (mixed, inj_attn) = match q4_hc_mix_layer(f, "blk." + il.to_string() + ".hc_attn", res_hc) {
       Some(v) => v
       None => return Err("Q4: HC attn mix failed at layer " + il.to_string())
     }
+    prof_hc += @ffi.moonku_time_us() - tc0
+    let tb0 = @ffi.moonku_time_us()
     let block_out = if f.attn_layers[il] {
       match q4_attention_step(f, st, il, mixed) {
         Some(v) => v
@@ -1331,22 +1914,32 @@ pub fn q4_forward_token(f : Q4Forward, st : Q4State, tok : Int)
         None => return Err("Q4: SSM failed at layer " + il.to_string())
       }
     }
+    let tb1 = @ffi.moonku_time_us()
+    if f.attn_layers[il] { prof_attn += tb1 - tb0 } else { prof_ssm += tb1 - tb0 }
+    let tc1 = @ffi.moonku_time_us()
     res_hc = match q4_hc_combine_core(res_hc, block_out, inj_attn, hc, dim) {
       Some(v) => v
       None => return Err("Q4: HC attn combine failed at layer " + il.to_string())
     }
+    prof_hc += @ffi.moonku_time_us() - tc1
+    let tc2 = @ffi.moonku_time_us()
     let (mixed2, inj_ffn) = match q4_hc_mix_layer(f, "blk." + il.to_string() + ".hc_ffn", res_hc) {
       Some(v) => v
       None => return Err("Q4: HC ffn mix failed at layer " + il.to_string())
     }
+    prof_hc += @ffi.moonku_time_us() - tc2
+    let tm0 = @ffi.moonku_time_us()
     let ffn_out = match q4_moe_ffn(f, il, mixed2) {
       Some(v) => v
       None => return Err("Q4: MoE failed at layer " + il.to_string())
     }
+    prof_moe += @ffi.moonku_time_us() - tm0
+    let tc3 = @ffi.moonku_time_us()
     res_hc = match q4_hc_combine_core(res_hc, ffn_out, inj_ffn, hc, dim) {
       Some(v) => v
       None => return Err("Q4: HC ffn combine failed at layer " + il.to_string())
     }
+    prof_hc += @ffi.moonku_time_us() - tc3
     if !q4_all_finite(res_hc) { finite = false }
     layer_rms.push(q4_rms(res_hc))
   }
@@ -1357,18 +1950,23 @@ pub fn q4_forward_token(f : Q4Forward, st : Q4State, tok : Int)
     st.prev_tokens[np - 1] = tok
   }
   st.pos = st.pos + 1
+  let tc4 = @ffi.moonku_time_us()
   let compact = match q4_hc_final(f, res_hc) {
     Some(v) => v
     None => return Err("Q4: final HC mixer failed")
   }
+  prof_hc += @ffi.moonku_time_us() - tc4
   if !q4_all_finite(compact) { finite = false }
   let hidden_rms = q4_rms(compact)
+  let tl0 = @ffi.moonku_time_us()
   let (top, logits_ok) = match q4_lm_head(f, compact, 10) {
     Some(r) => r
     None => return Err("Q4: LM head failed")
   }
+  prof_lm += @ffi.moonku_time_us() - tl0
   if !logits_ok { finite = false }
-  Ok({ top, hidden_rms, layer_rms, finite })
+  Ok({ top, hidden_rms, layer_rms, finite,
+       prof_embed, prof_ple, prof_hc, prof_attn, prof_ssm, prof_moe, prof_lm })
 }
 
 ///| CLI harness: one real token through the 40-layer trunk.
@@ -1390,6 +1988,7 @@ pub fn run_q4_full_forward(gidx_path : String, tok : Int) -> Bool {
     Ok(r) => r
     Err(e) => {
       println("Q4 FULL: FAIL " + e)
+      q4_state_free(st)
       q4_forward_free(f)
       return false
     }
@@ -1405,10 +2004,20 @@ pub fn run_q4_full_forward(gidx_path : String, tok : Int) -> Bool {
               "ms_launch=\{(g.t_launch / 1000L).to_string()} " +
               "ms_read=\{(g.t_read / 1000L).to_string()} " +
               "ms_sync=\{(g.t_sync / 1000L).to_string()} " +
-              "ms_unpack=\{(g.t_unpack / 1000L).to_string()}")
+              "ms_unpack=\{(g.t_unpack / 1000L).to_string()} " +
+              "pref_hits=\{g.pref_hits} pref_misses=\{g.pref_misses} " +
+              "exp_hits=\{g.exp_hits} exp_misses=\{g.exp_misses} " +
+              "ms_wait=\{(g.t_wait / 1000L).to_string()}")
     }
     None => ()
   }
+  println("Q4 PHASES: embed=\{(res.prof_embed / 1000L).to_string()} " +
+          "ple=\{(res.prof_ple / 1000L).to_string()} " +
+          "hc=\{(res.prof_hc / 1000L).to_string()} " +
+          "attn=\{(res.prof_attn / 1000L).to_string()} " +
+          "ssm=\{(res.prof_ssm / 1000L).to_string()} " +
+          "moe=\{(res.prof_moe / 1000L).to_string()} " +
+          "lm=\{(res.prof_lm / 1000L).to_string()}")
   let mut lr = "Q4 LAYER-RMS:"
   for i in 0..<res.layer_rms.length() {
     if i % 4 == 0 || i == res.layer_rms.length() - 1 {
@@ -1420,6 +2029,7 @@ pub fn run_q4_full_forward(gidx_path : String, tok : Int) -> Bool {
           "top10=\{@debug.to_string(res.top)}")
   let ok = res.finite && res.top.length() >= 10 &&
            res.hidden_rms > (0.0 : Float) && res.hidden_rms < (10000.0 : Float)
+  q4_state_free(st)
   q4_forward_free(f)
   println("Q4 FULL: \{if ok { "PASS" } else { "FAIL" }} ms=\{(t1 - t0).to_string()}")
   ok

@@ -171,9 +171,6 @@ fn q4_ple_step_core(emb : Array[Float], hidden : Array[Float],
   let ple_in = key_w.length() / hc_dim
   if emb.length() != ple_in || value_w.length() != dim * dim { return None }
   if hidden.length() != hc_dim { return None }
-  let hist = (kern - 1) * dil
-  if state.length() != hist * hc_dim { return None }
-  if conv_w.length() != kern * hc_dim { return None }
   // key = key_w @ emb -> [hc_dim]; value = value_w @ emb -> [dim]
   let key = Array::make(hc_dim, (0.0 : Float))
   for o in 0..<hc_dim {
@@ -189,6 +186,25 @@ fn q4_ple_step_core(emb : Array[Float], hidden : Array[Float],
     for i in 0..<dim { acc = acc + emb[i] * value_w[ob + i] }
     value[o] = acc
   }
+  q4_ple_step_kv(key, value, hidden, norm_key, norm_query, norm_conv, conv_w,
+                 state, hc, dim, eps, kern, dil)
+}
+
+///| PLE tail with key/value precomputed (GPU BF16 GEMV path for qwen4exp).
+fn q4_ple_step_kv(key : Array[Float], value : Array[Float],
+                  hidden : Array[Float],
+                  norm_key : Array[Float], norm_query : Array[Float],
+                  norm_conv : Array[Float], conv_w : Array[Float],
+                  state : Array[Float],
+                  hc : Int, dim : Int, eps : Float,
+                  kern : Int, dil : Int) -> (Array[Float], Array[Float])? {
+  let hc_dim = hc * dim
+  if kern < 1 || dil < 1 { return None }
+  if key.length() != hc_dim || value.length() != dim { return None }
+  if hidden.length() != hc_dim { return None }
+  let hist = (kern - 1) * dil
+  if state.length() != hist * hc_dim { return None }
+  if conv_w.length() != kern * hc_dim { return None }
   let kn = q4_grouped_norm(key, norm_key, hc, dim, eps)
   guard kn is Some(key_n) else { return None }
   let qn = q4_grouped_norm(hidden, norm_query, hc, dim, eps)

@@ -83,11 +83,19 @@ pub extern "C" fn moonku_cu_host_read_f32(host_ptr : UInt64, out : FixedArray[Fl
 
 #borrow(path_ptr, ptrs_out)
 pub extern "C" fn moonku_reader_init(path_ptr : FixedArray[Byte], path_len : Int, nslots : Int, slot_bytes : Int, ptrs_out : FixedArray[UInt64]) -> Int64 = "moonku_reader_init"
+
+#borrow(path_ptr, ptrs_out)
+pub extern "C" fn moonku_reader_init_n(path_ptr : FixedArray[Byte], path_len : Int, nslots : Int, slot_bytes : Int, nworkers : Int, ptrs_out : FixedArray[UInt64]) -> Int64 = "moonku_reader_init_n"
 pub extern "C" fn moonku_reader_post(h : Int64, off : Int64, len : Int) -> Int = "moonku_reader_post"
 pub extern "C" fn moonku_reader_state(h : Int64, slot : Int) -> Int = "moonku_reader_state"
 pub extern "C" fn moonku_reader_ptr(h : Int64, slot : Int) -> UInt64 = "moonku_reader_ptr"
 pub extern "C" fn moonku_reader_sent(h : Int64, slot : Int) -> Int = "moonku_reader_sent"
 pub extern "C" fn moonku_reader_reclaim(h : Int64) -> Int = "moonku_reader_reclaim"
+pub extern "C" fn moonku_reader_wait(h : Int64, slot : Int, timeout_ms : Int) -> Int = "moonku_reader_wait"
+pub extern "C" fn moonku_reader_done(h : Int64, slot : Int) -> Int = "moonku_reader_done"
+
+#borrow(out)
+pub extern "C" fn moonku_reader_copy_out(h : Int64, slot : Int, out : FixedArray[Byte], len : Int) -> Int = "moonku_reader_copy_out"
 pub extern "C" fn moonku_reader_free(h : Int64) -> Int = "moonku_reader_free"
 
 pub extern "C" fn moonku_cu_memset(ptr : UInt64, offset : Int64, value : Byte, bytes : Int64) -> Int = "moonku_cu_memset"

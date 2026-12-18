@@ -318,6 +318,105 @@ GPU 档与强制 CPU 档同速说明生产前向尚未接入设备算子：0.8B 
 7. `stack.mbt` 的 Q+gate 解包：融合 Q 投影按 head 交错排布，原实现当成两段。
 8. `tokenizer.mbt` 词表按 UTF-8 正确解码，并实现 GPT-2 字节↔Unicode 双向映射（此前空格被整体丢弃、中文变乱码）。
 
+## 如何使用与验证实际能力（2026-12-17）
+
+### 1. 快速自检（不依赖具体大模型权重）
+
+```bash
+moon check --target native --deny-warn
+moon build --target native
+moon test --target native          # 147/147；包含 GPU 算子、qwen35 0.8B 设备路径与 qwen4 配置/router 测试
+```
+
+`moon test` 默认并行执行测试可执行文件（需要 GPU 的测试在 RTX 5060 8 GB 上已可通过；
+引擎 GPU 测试本身会占用较大显存，运行其他 GPU 程序时可用 `moon test --target native --no-parallelize` 或 `-j 1`）。
+
+### 2. 用现有权重复现 MoE 模型能力
+
+仓库跟踪的权重索引在 `docs/evidence/moonkuda/weights/`（`.gidx` 与少量 `.idx`）；
+真实 `.gguf` 权重与 MKW1 `.bin` 快照不随仓库分发（被 `.gitignore` 忽略），需按索引中记录的
+本地 GGUF 路径自行准备。当前工作区已有可用的 `qwen4-exp.gidx`、`hy-mt3.gidx`、
+`gemma4moe.gidx` 与 `qwen08b-full.bin` / `qwen2b-full.bin` 本地文件。
+
+```bash
+# 先确认索引与本地 GGUF 元数据匹配
+./_build/native/debug/build/src/src.exe ginfo docs/evidence/moonkuda/weights/qwen4-exp.gidx
+./_build/native/debug/build/src/src.exe ginfo docs/evidence/moonkuda/weights/hy-mt3.gidx
+
+# qwen4exp（MoE，40 trunk 层，短窗口 pos<4）：单 token 完整前向 + 阶段/prof 输出
+./_build/native/debug/build/src/src.exe q4full docs/evidence/moonkuda/weights/qwen4-exp.gidx 1
+# 期望：Q4 FULL: PASS；token1 rms≈1.8035543–1.8035545
+#       top10=[1, 220, 13, 63, 332, 487, 83, 294, 2, 510]
+./_build/native/debug/build/src/src.exe q4full docs/evidence/moonkuda/weights/qwen4-exp.gidx 2
+# 期望：token2 rms≈1.855236–1.8552363
+#       top10=[12, 198, 6, 2, 11668, 504, 19, 24, 41982, 46701]
+# 当前本机 warm 约 0.30–0.47 s/token（冷专家读盘 ms_wait 波动时 0.5–0.7 s）
+
+# 自洽性契约 C1–C5（qwen4exp / hy-mt3）
+./_build/native/debug/build/src/src.exe selfcheck docs/evidence/moonkuda/weights/qwen4-exp.gidx
+./_build/native/debug/build/src/src.exe selfcheck docs/evidence/moonkuda/weights/hy-mt3.gidx
+# 期望：SELF-CONTRACT: PASS / SELFCHECK: PASS
+
+# hy_v3（Hy-MT3-30B-A3B，48 层 MoE）：单 token 完整前向
+./_build/native/debug/build/src/src.exe hyfull docs/evidence/moonkuda/weights/hy-mt3.gidx 1
+
+# gemma4（MoE，30 层）：完整前向（C2–C5 在自洽性契约中标记 SKIPPED）
+./_build/native/debug/build/src/src.exe gfull docs/evidence/moonkuda/weights/gemma4moe.gidx 1
+```
+
+qwen4exp 可用环境开关做 A/B 与回退：
+`MOONKUDA_Q4_PREFETCH=0`（关闭切片预取）、`MOONKUDA_Q4_TIER0=0`（关闭 1.46 GB 权重常驻）、
+`MOONKUDA_Q4_BATCH=0`（关闭 MoE/shared 批处理）、`MOONKUDA_Q4_DELTA_GPU=0`（关闭 SSM delta GPU 状态）、
+`MOONKUDA_Q4_AUX=0`（关闭 HC/SSM 小 kernel 回退 host 循环）。
+
+### 3. 非 MoE 模型是否支持与如何测试
+
+**支持**。当前非 MoE 前向覆盖 **Qwen3.8-0.8B** 与 **Qwen3.5-2B**（`qwen35` 架构：全注意力 +
+Gated Delta Net SSM 完整层，使用 MKW1 快照 `.bin` + 同目录 `.idx`），且引擎测试覆盖 0.8B
+全驻显存纯 GPU 路径（`moon test --target native` 内 P1-x 测试，0.8B device decode 约 93 tok/s 量级）。
+非 MoE CLI 验证命令：
+
+```bash
+# 0.8B 完整层生成度量（需要 qwen08b-full.bin 与 .idx；可用 --rounds 多次）
+./_build/native/debug/build/src/src.exe bench docs/evidence/moonkuda/weights/qwen08b-full.bin --tokens 8 --rounds 1
+# 2B 快照同理
+./_build/native/debug/build/src/src.exe bench docs/evidence/moonkuda/weights/qwen2b-full.bin --tokens 8 --rounds 1
+# 文本完整前向（第三个参数为 tokenizer.mkt1 路径，可用 tools/export_tokenizer.py 生成）
+./_build/native/debug/build/src/src.exe full docs/evidence/moonkuda/weights/qwen08b-full.bin \
+  "The capital of France is" <tokenizer.mkt1>
+```
+
+注意：MKW1 快照的 CLI `bench`/`full` 当前仍走主机 FP32 编排（0.8B release 约 0.319 tok/s、
+debug 约 0.145 tok/s），与引擎测试中的纯 GPU 设备层循环（93 tok/s）不是同一条入口；
+不要用 CLI host 吞吐误解设备算子能力。
+
+### 4. 模型适用范围与“允许用别的模型吗”
+
+- **代码许可**：仓库代码为 MIT，不含模型白名单或锁定；**你可以用本引擎加载自己合法拥有/许可允许的权重**。
+  模型权重本身不随仓库分发，其许可（Apache-2.0/MIT/自定义等）独立于代码 MIT，请遵守上游模型卡与权重许可。
+- **支持架构**（当前实现并验证过的完整前向）：
+  - `qwen4exp`（Qwen4-35B-A3B，MoE，`q4full` / `selfcheck`）
+  - `hy_v3`（Hy-MT3-30B-A3B，MoE，`hyfull` / `selfcheck`）
+  - `qwen35`（Qwen3.8-0.8B / Qwen3.5-2B，非 MoE，`bench` / `full`；引擎测试）
+  - `gemma4`（Gemma4 26B A4B MoE，`gfull`，部分契约 SKIPPED）
+- **不支持任意 GGUF 通用推理**：没有实现 Llama / Mistral / 通用 Qwen2 dense / DeepSeek 等架构的
+  tensor 映射与完整前向；`ginfo` 只能读元数据，workbench 会把这类模型标为 `forward-pending`，
+  `selfcheck` 的 C5 不会对其给出通过结论。要支持新架构必须新增 arch 解析、tensor 名称映射、前向实现与测试，
+  不能仅把文件名改掉就运行。
+- **支持量化类型**：F32/Q4_0/Q8_0/Q4_K/Q5_K/Q6_K/BF16/IQ1_S/IQ2_XXS/IQ2_XS/IQ1_M；
+  其他 ggml 类型（如 F16/IQ4_NL 等）在缺 kernel/反量化路径时会显式失败或回退，并非任意量化 GGUF 可直接跑。
+- **同架构的新 checkpoint**：理论上可复用对应架构路径，但需要与本地 GGUF 路径/元数据匹配的 GIDX/MKW1 索引
+  （当前仓库未附带通用“任意 GGUF→GIDX”导出 CLI，且 fused 权重路径对张量名/维度/类型有断言）；
+  更换量化/分片后请先 `ginfo`、`selfcheck` 并核对 top10/RMS 基线，未验证模型不支持服务化声称。
+
+### 5. 服务与工作台边界
+
+- HTTP 服务 `/v1/completions` 对 MKW1 快照小模型返回 `engine_scope=full-stack`（真实完整层）；
+  对 GIDX MoE 大模型（qwen4exp/hy-mt3）的完整 GPU 前向目前主要通过 CLI `q4full`/`hyfull`/`selfcheck` 与
+  引擎测试验证，HTTP 服务仍未接入 qwen4exp 的长上下文/完整 GPU 路径，走旧单层/探针路径时响应会标明
+  `engine_scope=single-full-attention-layer`，不要将其等同于 CLI 的 GPU 加速前向。
+- qwen4exp 目前仅支持短窗口 `pos<4`；QSA 长上下文 indexer、服务接线与并发批处理仍是后续 T5 项。
+
 ## CLI 验收入口
 
 下表中的 `moonkuda` 指 `./_build/native/debug/build/src/src.exe` 或 `./moonrun.sh`。
@@ -403,7 +502,7 @@ bash tools/run_batch_tests.sh \
 - 小模型与 hy_v3 生产前向仍以主机侧 FP32 编排为主；qwen4exp 已完成 GPU 加速前向（融合 GEMV + 异步切片预取 + SSM delta 设备常驻），但 HC/MoE/SSM 其余段仍有主机编排；无量化 GEMM / tensor-core / FlashAttention。
 - KV 块表与写时复制是管理层；device 侧 PagedAttention、抢占换出与 CUDA Graph 未实现。
 - 全量前向为单 token 串行、prompt 逐 token 重算，复杂度 O(n²)；无增量预填充优化。
-- HTTP 服务一次只绑定一个 ready 模型，且仍走单层路径；完整层堆叠由 `full` 子命令提供。
+- HTTP 服务一次只绑定一个 ready 模型；MKW1 快照小模型服务走 full-stack，GIDX MoE 大模型（qwen4exp/hy-mt3）的完整 GPU 前向目前仍以 CLI `q4full`/`hyfull`/`selfcheck` 与引擎测试为主，服务对 GIDX 条目可能返回旧单层探针口径（`engine_scope=single-full-attention-layer`）。
 - 小快照旧 harness 保留，用于 GPU / sim 逐阶段数值验证，但不作为新架构前向验收门槛。
 
 ## 文档索引

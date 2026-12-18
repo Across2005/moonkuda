@@ -1,0 +1,74 @@
+# L40 P2b/P3 — F32 router Tier0 + HC/SSM 小 kernel 证据
+日期: 2026-12-17
+基线: HEAD `2718517`（P1/P2 已推送）→ 本工作树
+设备: i7-14650HX (16C/24T), RTX 5060 Laptop 8 GB, RAM 15.7 GB, E: NVMe（F: 不参与）
+
+## 1. 实现内容
+
+### P2b：F32 router 权重也进 Tier0
+- qwen4 的 `ffn_gate_inp.weight` 为 ggml type 0（F32，40 层 × 256×2048 = 80 MB），
+  原先走非融合路径：每层 `moonku_gguf_dequant_rows_ptr`（F32 直读）+ H2D + F32 GEMV，
+  `ms_dequant≈44 ms`。
+- `q4_t0_add_f32` 把 40 个 router 切片加入 `q4_tier0_attach`；`q4_gpu_gemv_rows`
+  对 type 0 查 Tier0 map，命中时走 `q4_gpu_fused_f32_devptr`（直接以 `g.gemv`
+  = PTX_GEMV_F32 读取 device raw F32 指针，仅上传 x + D2H 输出）。
+- Tier0 由 1384 MB → **1464 MB**（+80 MB），`t0_hits` 435 → **475**，`ms_dequant` 44 → **0 ms**。
+
+### P3：HC / SSM 小算子 GPU 化（`src/engine/ptx_q4_small.mbt`）
+新增 3 个可选 kernel（加载失败/尺寸不符自动回退 host 循环，开关 `MOONKUDA_Q4_AUX=0`）：
+1. `q4_hc_mix`（grid=ceil(dim/256)，block=256）：`mixed[d]=Σ_c xn[c,d]*sigmoid(gate[c,d])*inv_hc`，
+   `ex2.approx + rcp.approx` 求 sigmoid；替代 80 次 ×8192 次 host sigmoid/乘加。
+2. `q4_ssm_conv`（grid=ceil(conv_dim/256)，block=256）：从 host 上传 conv ring + conv_w
+   （a_dev 暂存），计算 depthwise conv1d + SiLU；替代 30 次 ×32768 tap 乘加 + 245k sigmoid。
+3. `q4_ssm_gnorm`（grid=heads=32，block=1）：每头 RMS + `w[d]` + sigmoid(z) 门控；
+   替代 30 次 ×4096 host 循环（含 123k sigmoid）。
+- `Q4Gpu` 增 `hc_mix_k/ssm_conv_k/ssm_gnorm_k` 可选句柄；`Q4Forward.aux` 开关。
+- 另外把 GPU/Tier0 初始化从 `q4_forward_build` 改为惰性（`q4_forward_ensure_gpu`，
+  在 `q4_state_new`/`q4_forward_token`/CLI 打印前调用）：避免仅做配置/router 测试
+  （`q4_forward_test`）时分配 1.46 GB 显存；修复 `moon test` 并行执行测试可执行文件时
+  src 测试 Tier0 与 engine 测试 6.4 GB 显存叠加导致的 engine test 0xc0000005 崩溃。
+
+## 2. A/B（同机同时段，token 1，batch/Tier0 on）
+
+| 项目 | AUX off | AUX on |
+|---|---:|---:|
+| Q4 FULL ms | 407 | **297** |
+| Q4 PHASES ple/hc/attn/ssm/moe/lm | 4/78/14/94/194/16 | **3/60/14/62/150/15** |
+| Q4 PROFILE syncs | 585 | **725**（+80 hc +30 conv +30 gnorm） |
+| ms_fused / ms_sync | 179 / 118 | **136 / 76** |
+| ms_dequant | 0 | 0 |
+| tier0_mb / t0_hits | 1464 / 475 | 1464 / 475 |
+| Q4 HIDDEN | rms=1.8035545 top10=[1,220,13,63,332,487,83,294,2,510] | rms=1.8035543 top10 相同 |
+
+### 最新速度（debug，pref/exp 命中 960/0，tier0_mb=1464，t0_hits=475）
+- token 1：**297–359 ms**（多次运行；另一次 484 ms 因 `ms_wait=50`，703 ms 因 `ms_wait=207`
+  为 E: 冷专家读波动）
+- token 1 profile（297 ms 那次）：
+```
+Q4 PROFILE: calls=1435 fused=1395 syncs=725 bytes=13234077696 ms_fused=136
+            ms_raw=0 ms_dequant=0 ms_copy=25 ms_launch=11 ms_read=4 ms_sync=76
+            ms_unpack=18 tier0_mb=1464 t0_hits=475 pref_hits=0 pref_misses=0
+            exp_hits=960 exp_misses=0 ms_wait=1
+Q4 PHASES: embed=0 ple=3 hc=60 attn=14 ssm=62 moe=150 lm=15
+```
+- token 2：**468 ms**（同配置 aux on；`ms_wait=25`）
+  profile: `ms_fused=159 ms_dequant=0 ms_copy=24 ms_sync=96 ms_wait=25`
+  phases: `ple=5 hc=65 attn=15 ssm=64 moe=297 lm=17`；
+  `rms=1.855236 top10=[12,198,6,2,11668,504,19,24,41982,46701]`（top10 一致）
+
+## 3. 正确性 / 门禁
+
+- token 1: `rms=1.8035543`（vs 之前 1.8035545，相对差 ~1.1e-7，来自 ex2/rcp.approx），
+  top10 逐项一致；token 2: `rms=1.855236`（vs 1.8552363，相对差 ~1.6e-7），top10 一致。
+- `moon check --target native --deny-warn`：exit 0
+- `moon build --target native`：exit 0
+- `moon test --target native`：**147/147 passed**（并行默认；修复前曾因显存叠加崩溃）
+- `selfcheck qwen4-exp.gidx`：C1–C5 PASS（tokenA rms=1.8035543，tokenB rms=1.855236）
+- `selfcheck hy-mt3.gidx`：C1–C5 PASS
+
+## 4. 后续
+
+- MoE 仍有 `moe≈150–190 ms`（gate/up/down 批处理 + host SwiGLU/累加 + 专家预取等待）；
+  可做 device SwiGLU + 加权累加、跨层专家预取滑窗、热点专家 LRU。
+- HC `grouped_norm` 与 SSM l2norm/copy 仍在 host；LM top-k 仍在 host（15–20 ms）。
+- 剩余风险：Tier0 首 token 前一次性加载 1.464 GB（~2 s 冷盘）；可并行化或按需懒加载。

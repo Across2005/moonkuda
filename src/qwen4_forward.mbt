@@ -19,6 +19,7 @@ pub struct Q4Forward {
   trunk_layers : Int
   attn_layers : Array[Bool]
   kpool : Int
+  batch : Bool
   gpu : Q4Gpu?
 }
 
@@ -54,6 +55,12 @@ struct Q4Slice {
   key : String
   off : Int64
   len : Int
+  t_off : Int64
+  gg_type : Int
+  in_dim : Int
+  rows_total : Int
+  row_start : Int
+  row_count : Int
 }
 
 struct Q4Pref {
@@ -91,6 +98,7 @@ struct Q4Gpu {
   mut t_read : Int64
   mut t_sync : Int64
   mut calls : Int
+  mut syncs : Int
   mut bytes : Int64
   mut t_unpack : Int64
   mut t_fused : Int64
@@ -103,6 +111,11 @@ struct Q4Gpu {
   mut exp_hits : Int
   mut exp_misses : Int
   mut t_wait : Int64
+  mut t0_dev : UInt64
+  mut t0_bytes : Int64
+  mut t0_ready : Bool
+  mut t0_map : Map[String, UInt64]
+  mut t0_hits : Int
 }
 
 fn q4_gpu_init() -> Q4Gpu? {
@@ -277,9 +290,11 @@ fn q4_gpu_init() -> Q4Gpu? {
          max_elems, max_x, max_y,
          t_dequant: 0L, t_copy: 0L, t_launch: 0L, t_read: 0L, t_sync: 0L,
          t_unpack: 0L, t_fused: 0L, t_raw: 0L,
-         calls: 0, fused_calls: 0, bytes: 0L,
+         calls: 0, syncs: 0, fused_calls: 0, bytes: 0L,
          pref: None, pref_hits: 0, pref_misses: 0,
-         epref: None, exp_hits: 0, exp_misses: 0, t_wait: 0L })
+         epref: None, exp_hits: 0, exp_misses: 0, t_wait: 0L,
+         t0_dev: 0UL, t0_bytes: 0L, t0_ready: false, t0_map: Map([]),
+         t0_hits: 0 })
 }
 
 fn q4_gpu_free(g : Q4Gpu) -> Unit {
@@ -291,6 +306,7 @@ fn q4_gpu_free(g : Q4Gpu) -> Unit {
     Some(p) => @engine.slice_reader_close(p.r)
     None => ()
   }
+  if g.t0_dev != 0UL { ignore(@engine.dev_free(g.t0_dev)) }
   ignore(@engine.stream_destroy(g.stream))
   ignore(@engine.pinned_release(g.stage))
   ignore(@engine.pinned_release(g.y_stage))
@@ -338,7 +354,9 @@ fn q4_pref_add(arr : Array[Q4Slice], snap : LazySnapshot, name : String,
   let len64 = rb * row_count.to_int64()
   if len64 <= 0L || len64 > 1073741824L { return }
   let off = t.data_off + rb * row_start.to_int64()
-  arr.push({ key: q4_slice_key(t, row_start, row_count), off, len: len64.to_int() })
+  arr.push({ key: q4_slice_key(t, row_start, row_count), off, len: len64.to_int(),
+             t_off: t.data_off, gg_type: t.gg_type, in_dim, rows_total,
+             row_start, row_count })
 }
 
 fn q4_pref_schedule(snap : LazySnapshot, trunk : Int, attn_layers : Array[Bool],
@@ -360,9 +378,8 @@ fn q4_pref_schedule(snap : LazySnapshot, trunk : Int, attn_layers : Array[Bool],
   let fe = snap.ffn_exp
   for il in 0..<trunk {
     let pre = "blk." + il.to_string() + "."
-    q4_pref_add(out, snap, pre + "hc_attn_down_inject.weight", 0, lr)
+    q4_pref_add(out, snap, pre + "hc_attn_down_inject.weight", 0, lr + hc)
     q4_pref_add(out, snap, pre + "hc_attn_up.weight", 0, hc_dim)
-    q4_pref_add(out, snap, pre + "hc_attn_down_inject.weight", lr, hc)
     if attn_layers[il] {
       q4_pref_add(out, snap, pre + "attn_q.weight", 0, 2 * qdim)
       q4_pref_add(out, snap, pre + "attn_k.weight", 0, kvdim)
@@ -373,9 +390,8 @@ fn q4_pref_schedule(snap : LazySnapshot, trunk : Int, attn_layers : Array[Bool],
       q4_pref_add(out, snap, pre + "ssm_beta_alpha.weight", 0, 2 * hv)
       q4_pref_add(out, snap, pre + "ssm_out.weight", 0, dim)
     }
-    q4_pref_add(out, snap, pre + "hc_ffn_down_inject.weight", 0, lr)
+    q4_pref_add(out, snap, pre + "hc_ffn_down_inject.weight", 0, lr + hc)
     q4_pref_add(out, snap, pre + "hc_ffn_up.weight", 0, hc_dim)
-    q4_pref_add(out, snap, pre + "hc_ffn_down_inject.weight", lr, hc)
     q4_pref_add(out, snap, pre + "ffn_gate_shexp.weight", 0, fe)
     q4_pref_add(out, snap, pre + "ffn_up_shexp.weight", 0, fe)
     q4_pref_add(out, snap, pre + "ffn_down_shexp.weight", 0, dim)
@@ -591,6 +607,34 @@ fn q4_select_fused_kernel(g : Q4Gpu, gg_type : Int) -> @engine.KernelHandle? {
   }
 }
 
+///| L40 P1: launch one fused dequant+GEMV kernel directly from raw device
+///| pointers into an explicit device x/y slot.
+fn q4_launch_fused_raw(g : Q4Gpu, kh : @engine.KernelHandle, gg_type : Int,
+                       a_ptr : UInt64, x_ptr : UInt64, y_ptr : UInt64,
+                       m : Int, k : Int) -> Bool {
+  let tab = gg_type == 16 || gg_type == 17 || gg_type == 19 || gg_type == 29
+  let params = if tab {
+    let p = FixedArray::make(5, 0UL)
+    p[0] = a_ptr
+    p[1] = x_ptr
+    p[2] = y_ptr
+    p[3] = k.to_uint64()
+    p[4] = g.tab_dev
+    p
+  } else {
+    let p = FixedArray::make(4, 0UL)
+    p[0] = a_ptr
+    p[1] = x_ptr
+    p[2] = y_ptr
+    p[3] = k.to_uint64()
+    p
+  }
+  match @engine.launch(kh, params, m.reinterpret_as_uint(), 32U, g.stream) {
+    Err(_) => false
+    Ok(_) => true
+  }
+}
+
 fn q4_gpu_fused_run(g : Q4Gpu, kh : @engine.KernelHandle, gg_type : Int,
                     x : Array[Float], m : Int, k : Int, raw_bytes : Int64,
                     raw_ptr : UInt64, t_start : Int64) -> Array[Float]? {
@@ -603,26 +647,8 @@ fn q4_gpu_fused_run(g : Q4Gpu, kh : @engine.KernelHandle, gg_type : Int,
     return None
   }
   let t2 = @ffi.moonku_time_us()
-  let tab = gg_type == 16 || gg_type == 17 || gg_type == 19 || gg_type == 29
-  let params = if tab {
-    let p = FixedArray::make(5, 0UL)
-    p[0] = g.a_dev
-    p[1] = g.x_dev
-    p[2] = g.y_dev
-    p[3] = k.to_uint64()
-    p[4] = g.tab_dev
-    p
-  } else {
-    let p = FixedArray::make(4, 0UL)
-    p[0] = g.a_dev
-    p[1] = g.x_dev
-    p[2] = g.y_dev
-    p[3] = k.to_uint64()
-    p
-  }
-  match @engine.launch(kh, params, m.reinterpret_as_uint(), 32U, g.stream) {
-    Err(_) => return None
-    Ok(_) => ()
+  if !q4_launch_fused_raw(g, kh, gg_type, g.a_dev, g.x_dev, g.y_dev, m, k) {
+    return None
   }
   let t3 = @ffi.moonku_time_us()
   if @engine.pinned_d2h_async(g.y_stage, g.y_dev, (m * 4).to_int64(), g.stream) != 0 {
@@ -630,6 +656,7 @@ fn q4_gpu_fused_run(g : Q4Gpu, kh : @engine.KernelHandle, gg_type : Int,
   }
   let t4 = @ffi.moonku_time_us()
   if @engine.stream_sync(g.stream) != 0 { return None }
+  g.syncs += 1
   let t5 = @ffi.moonku_time_us()
   let yf = FixedArray::make(m, (0.0 : Float))
   if @engine.pinned_read_f32(g.y_stage, yf, m) != 0 { return None }
@@ -645,6 +672,457 @@ fn q4_gpu_fused_run(g : Q4Gpu, kh : @engine.KernelHandle, gg_type : Int,
   g.calls += 1
   g.bytes += (m * k * 4).to_int64()
   Some(out)
+}
+
+fn q4_pref_peek(g : Q4Gpu, key : String) -> Bool {
+  match g.pref {
+    Some(p) => p.slots.get(key) is Some(_)
+    None => false
+  }
+}
+
+fn q4_epref_peek(g : Q4Gpu, key : String) -> Bool {
+  match g.epref {
+    Some(p) => p.slots.get(key) is Some(_)
+    None => false
+  }
+}
+
+///| L40 P1: two 2-D row-slice GEMVs sharing one x vector (e.g. shared-expert
+///| gate/up). Uses prefetched raw slots; returns None without consuming them
+///| if either slice is not ready or geometry is unsupported.
+fn q4_gpu_pair_rows(g : Q4Gpu, snap : LazySnapshot, name_a : String,
+                    name_b : String, x : Array[Float])
+                    -> (Array[Float], Array[Float])? {
+  let ta = match lazy_tensor_meta(snap, name_a) {
+    Some(t) => t
+    None => return None
+  }
+  let tb = match lazy_tensor_meta(snap, name_b) {
+    Some(t) => t
+    None => return None
+  }
+  if ta.dims.length() < 2 || tb.dims.length() < 2 { return None }
+  let in_dim = ta.dims[0]
+  let m = ta.dims[1]
+  if tb.dims[0] != in_dim || tb.dims[1] != m || x.length() != in_dim ||
+     m <= 0 || in_dim > g.max_x || 2 * m > g.max_y {
+    return None
+  }
+  let ka = match q4_select_fused_kernel(g, ta.gg_type) {
+    Some(k) => k
+    None => return None
+  }
+  let kb = match q4_select_fused_kernel(g, tb.gg_type) {
+    Some(k) => k
+    None => return None
+  }
+  let rba = match q4_row_bytes(ta.gg_type, in_dim) {
+    Some(v) => v
+    None => return None
+  }
+  let rbb = match q4_row_bytes(tb.gg_type, in_dim) {
+    Some(v) => v
+    None => return None
+  }
+  let rawa = rba * m.to_int64()
+  let rawb = rbb * m.to_int64()
+  let off_b = ((rawa + 255L) / 256L) * 256L
+  if rawa <= 0L || rawb <= 0L ||
+     off_b + rawb > (g.max_elems * 4).to_int64() {
+    return None
+  }
+  let keya = q4_slice_key(ta, 0, m)
+  let keyb = q4_slice_key(tb, 0, m)
+  if g.t0_ready {
+    match g.t0_map.get(keya) {
+      Some(pa) =>
+        match g.t0_map.get(keyb) {
+          Some(pb) => {
+            let t0 = @ffi.moonku_time_us()
+            let xf = q4_to_fa(x)
+            if @engine.h2d_async(g.x_dev, xf, (in_dim * 4).to_int64(), g.stream) != 0 {
+              return None
+            }
+            let t1 = @ffi.moonku_time_us()
+            let yb = g.y_dev + (m * 4).to_uint64()
+            let ok = q4_launch_fused_raw(g, ka, ta.gg_type, pa, g.x_dev,
+                                         g.y_dev, m, in_dim) &&
+                     q4_launch_fused_raw(g, kb, tb.gg_type, pb, g.x_dev, yb,
+                                         m, in_dim)
+            let t2 = @ffi.moonku_time_us()
+            if !ok {
+              ignore(@engine.stream_sync(g.stream))
+              return None
+            }
+            if @engine.pinned_d2h_async(g.y_stage, g.y_dev,
+                                        (2 * m * 4).to_int64(), g.stream) != 0 {
+              return None
+            }
+            let t3 = @ffi.moonku_time_us()
+            if @engine.stream_sync(g.stream) != 0 { return None }
+            g.syncs += 1
+            let t4 = @ffi.moonku_time_us()
+            let of = FixedArray::make(2 * m, (0.0 : Float))
+            if @engine.pinned_read_f32(g.y_stage, of, 2 * m) != 0 { return None }
+            let oa = Array::make(m, (0.0 : Float))
+            let ob = Array::make(m, (0.0 : Float))
+            for i in 0..<m {
+              oa[i] = of[i]
+              ob[i] = of[m + i]
+            }
+            let t5 = @ffi.moonku_time_us()
+            g.t_copy += t1 - t0
+            g.t_launch += t2 - t1
+            g.t_read += t3 - t2
+            g.t_sync += t4 - t3
+            g.t_unpack += t5 - t4
+            g.t_fused += t5 - t0
+            g.fused_calls += 2
+            g.calls += 2
+            g.bytes += (2 * m * in_dim * 4).to_int64()
+            g.t0_hits += 2
+            return Some((oa, ob))
+          }
+          None => ()
+        }
+      None => ()
+    }
+  }
+  if !q4_pref_peek(g, keya) || !q4_pref_peek(g, keyb) { return None }
+  let sa = match q4_pref_take(g, keya) {
+    Some(s) => s
+    None => return None
+  }
+  let sb = match q4_pref_take(g, keyb) {
+    Some(s) => s
+    None => {
+      q4_pref_release(g, sa)
+      return None
+    }
+  }
+  let p = match g.pref {
+    Some(p) => p
+    None => {
+      q4_pref_release(g, sa)
+      q4_pref_release(g, sb)
+      return None
+    }
+  }
+  let ptra = @engine.slice_reader_ptr(p.r, sa)
+  let ptrb = @engine.slice_reader_ptr(p.r, sb)
+  let t0 = @ffi.moonku_time_us()
+  let xf = q4_to_fa(x)
+  let mut ok = true
+  if @engine.h2d_async(g.x_dev, xf, (in_dim * 4).to_int64(), g.stream) != 0 ||
+     @engine.pinned_h2d_async(ptra, g.a_dev, rawa, g.stream) != 0 ||
+     @engine.pinned_h2d_async(ptrb, g.a_dev + off_b.reinterpret_as_uint64(), rawb, g.stream) != 0 {
+    ok = false
+  }
+  let t1 = @ffi.moonku_time_us()
+  if ok {
+    let yb = g.y_dev + (m * 4).to_uint64()
+    if !q4_launch_fused_raw(g, ka, ta.gg_type, g.a_dev, g.x_dev, g.y_dev, m, in_dim) ||
+       !q4_launch_fused_raw(g, kb, tb.gg_type, g.a_dev + off_b.reinterpret_as_uint64(),
+                            g.x_dev, yb, m, in_dim) {
+      ok = false
+    }
+  }
+  let t2 = @ffi.moonku_time_us()
+  if ok {
+    if @engine.pinned_d2h_async(g.y_stage, g.y_dev, (2 * m * 4).to_int64(), g.stream) != 0 {
+      ok = false
+    }
+  }
+  let t3 = @ffi.moonku_time_us()
+  if @engine.stream_sync(g.stream) != 0 { ok = false }
+  g.syncs += 1
+  let t4 = @ffi.moonku_time_us()
+  q4_pref_release(g, sa)
+  q4_pref_release(g, sb)
+  if !ok { return None }
+  let of = FixedArray::make(2 * m, (0.0 : Float))
+  if @engine.pinned_read_f32(g.y_stage, of, 2 * m) != 0 { return None }
+  let oa = Array::make(m, (0.0 : Float))
+  let ob = Array::make(m, (0.0 : Float))
+  for i in 0..<m {
+    oa[i] = of[i]
+    ob[i] = of[m + i]
+  }
+  let t5 = @ffi.moonku_time_us()
+  g.t_copy += t1 - t0
+  g.t_launch += t2 - t1
+  g.t_read += t3 - t2
+  g.t_sync += t4 - t3
+  g.t_unpack += t5 - t4
+  g.t_fused += t5 - t0
+  g.fused_calls += 2
+  g.calls += 2
+  g.bytes += (2 * m * in_dim * 4).to_int64()
+  Some((oa, ob))
+}
+
+///| L40 P1: run all routed experts with batched gate/up and grouped down
+///| launches on one stream sync each. Returns the weighted sum, or None to
+///| fall back to the per-expert path.
+fn q4_moe_experts_batch(g : Q4Gpu, snap : LazySnapshot, pre : String,
+                        x : Array[Float], experts : Array[Int],
+                        weights : Array[Float], dim : Int, fe : Int)
+                        -> Array[Float]? {
+  let n = experts.length()
+  if n <= 0 || weights.length() != n || x.length() != dim { return None }
+  let tg = match lazy_tensor_meta(snap, pre + "ffn_gate_exps.weight") {
+    Some(t) => t
+    None => return None
+  }
+  let tu = match lazy_tensor_meta(snap, pre + "ffn_up_exps.weight") {
+    Some(t) => t
+    None => return None
+  }
+  let td = match lazy_tensor_meta(snap, pre + "ffn_down_exps.weight") {
+    Some(t) => t
+    None => return None
+  }
+  if tg.dims.length() < 3 || tu.dims.length() < 3 || td.dims.length() < 3 {
+    return None
+  }
+  if tg.dims[0] != dim || tg.dims[1] != fe || tu.dims[0] != dim ||
+     tu.dims[1] != fe || td.dims[0] != fe || td.dims[1] != dim {
+    return None
+  }
+  if dim > g.max_x || 2 * n * fe > g.max_y { return None }
+  let kg = match q4_select_fused_kernel(g, tg.gg_type) {
+    Some(k) => k
+    None => return None
+  }
+  let ku = match q4_select_fused_kernel(g, tu.gg_type) {
+    Some(k) => k
+    None => return None
+  }
+  let kd = match q4_select_fused_kernel(g, td.gg_type) {
+    Some(k) => k
+    None => return None
+  }
+  let rbg = match q4_row_bytes(tg.gg_type, dim) {
+    Some(v) => v
+    None => return None
+  }
+  let rbu = match q4_row_bytes(tu.gg_type, dim) {
+    Some(v) => v
+    None => return None
+  }
+  let rbd = match q4_row_bytes(td.gg_type, fe) {
+    Some(v) => v
+    None => return None
+  }
+  let raw_g = rbg * fe.to_int64()
+  let raw_u = rbu * fe.to_int64()
+  let raw_d = rbd * dim.to_int64()
+  if raw_g <= 0L || raw_u <= 0L || raw_d <= 0L { return None }
+  let a_cap = (g.max_elems * 4).to_int64()
+  let align = 256L
+  let off_g = Array::make(n, 0UL)
+  let off_u = Array::make(n, 0UL)
+  let mut cursor = 0L
+  for j in 0..<n {
+    off_g[j] = cursor.reinterpret_as_uint64()
+    cursor = cursor + ((raw_g + align - 1L) / align) * align
+    off_u[j] = cursor.reinterpret_as_uint64()
+    cursor = cursor + ((raw_u + align - 1L) / align) * align
+  }
+  if cursor > a_cap { return None }
+  // Every gate/up slice must already be in the expert prefetch map.
+  for j in 0..<n {
+    if !q4_epref_peek(g, q4_expert_key(tg, experts[j])) ||
+       !q4_epref_peek(g, q4_expert_key(tu, experts[j])) {
+      return None
+    }
+  }
+  let ep = match g.epref {
+    Some(p) => p
+    None => return None
+  }
+  let gu_slots : Array[Int] = []
+  let mut take_ok = true
+  for j in 0..<n {
+    if !take_ok { break }
+    match q4_epref_take(g, q4_expert_key(tg, experts[j])) {
+      Some(s) => gu_slots.push(s)
+      None => { take_ok = false }
+    }
+    if take_ok {
+      match q4_epref_take(g, q4_expert_key(tu, experts[j])) {
+        Some(s) => gu_slots.push(s)
+        None => { take_ok = false }
+      }
+    }
+  }
+  if !take_ok || gu_slots.length() != 2 * n {
+    for s in gu_slots { q4_epref_release(g, s) }
+    return None
+  }
+  let t0 = @ffi.moonku_time_us()
+  let xf = q4_to_fa(x)
+  let mut ok = @engine.h2d_async(g.x_dev, xf, (dim * 4).to_int64(), g.stream) == 0
+  if ok {
+    for j in 0..<n {
+      if !ok { break }
+      let pg = @engine.slice_reader_ptr(ep.r, gu_slots[2 * j])
+      let pu = @engine.slice_reader_ptr(ep.r, gu_slots[2 * j + 1])
+      if @engine.pinned_h2d_async(pg, g.a_dev + off_g[j], raw_g, g.stream) != 0 ||
+         @engine.pinned_h2d_async(pu, g.a_dev + off_u[j], raw_u, g.stream) != 0 {
+        ok = false
+      }
+    }
+  }
+  let t1 = @ffi.moonku_time_us()
+  if ok {
+    for j in 0..<n {
+      if !ok { break }
+      let yg = g.y_dev + ((2 * j * fe) * 4).to_uint64()
+      let yu = g.y_dev + (((2 * j + 1) * fe) * 4).to_uint64()
+      if !q4_launch_fused_raw(g, kg, tg.gg_type, g.a_dev + off_g[j], g.x_dev,
+                              yg, fe, dim) ||
+         !q4_launch_fused_raw(g, ku, tu.gg_type, g.a_dev + off_u[j], g.x_dev,
+                              yu, fe, dim) {
+        ok = false
+      }
+    }
+  }
+  let t2 = @ffi.moonku_time_us()
+  let gu_total = 2 * n * fe
+  if ok {
+    if @engine.pinned_d2h_async(g.y_stage, g.y_dev, (gu_total * 4).to_int64(),
+                                g.stream) != 0 {
+      ok = false
+    }
+  }
+  let t3 = @ffi.moonku_time_us()
+  if @engine.stream_sync(g.stream) != 0 { ok = false }
+  g.syncs += 1
+  let t4 = @ffi.moonku_time_us()
+  for s in gu_slots { q4_epref_release(g, s) }
+  if !ok { return None }
+  let gu_vals = FixedArray::make(gu_total, (0.0 : Float))
+  if @engine.pinned_read_f32(g.y_stage, gu_vals, gu_total) != 0 { return None }
+  let t5 = @ffi.moonku_time_us()
+  g.t_copy += t1 - t0
+  g.t_launch += t2 - t1
+  g.t_read += t3 - t2
+  g.t_sync += t4 - t3
+  g.t_unpack += t5 - t4
+  g.t_fused += t5 - t0
+  g.fused_calls += 2 * n
+  g.calls += 2 * n
+  g.bytes += (n * (2 * fe * dim) * 4).to_int64()
+  let acts = Array::make(n * fe, (0.0 : Float))
+  for j in 0..<n {
+    let gb = (2 * j) * fe
+    let ub = (2 * j + 1) * fe
+    let ab = j * fe
+    for i in 0..<fe {
+      acts[ab + i] = hv_silu(gu_vals[gb + i]) * gu_vals[ub + i]
+    }
+  }
+  let out_acc = Array::make(dim, (0.0 : Float))
+  let max_group = g.max_y / dim
+  if max_group <= 0 { return None }
+  let group = if max_group > n { n } else { max_group }
+  let mut start = 0
+  while start < n {
+    let cnt = if n - start < group { n - start } else { group }
+    let d_offs = Array::make(cnt, 0UL)
+    let mut dcursor = 0L
+    for j in 0..<cnt {
+      d_offs[j] = dcursor.reinterpret_as_uint64()
+      dcursor = dcursor + ((raw_d + align - 1L) / align) * align
+    }
+    if dcursor > a_cap || cnt * fe > g.max_x || cnt * dim > g.max_y {
+      return None
+    }
+    let mut present = true
+    for j in 0..<cnt {
+      if !q4_epref_peek(g, q4_expert_key(td, experts[start + j])) {
+        present = false
+        break
+      }
+    }
+    if !present { return None }
+    let d_slots : Array[Int] = []
+    let mut d_ok = true
+    for j in 0..<cnt {
+      if !d_ok { break }
+      match q4_epref_take(g, q4_expert_key(td, experts[start + j])) {
+        Some(s) => d_slots.push(s)
+        None => { d_ok = false }
+      }
+    }
+    if !d_ok || d_slots.length() != cnt {
+      for s in d_slots { q4_epref_release(g, s) }
+      return None
+    }
+    let dt0 = @ffi.moonku_time_us()
+    let xfa = FixedArray::make(cnt * fe, (0.0 : Float))
+    for j in 0..<cnt {
+      let ab = (start + j) * fe
+      for i in 0..<fe { xfa[j * fe + i] = acts[ab + i] }
+    }
+    let mut dok = @engine.h2d_async(g.x_dev, xfa, (cnt * fe * 4).to_int64(),
+                                    g.stream) == 0
+    if dok {
+      for j in 0..<cnt {
+        if !dok { break }
+        let pd = @engine.slice_reader_ptr(ep.r, d_slots[j])
+        if @engine.pinned_h2d_async(pd, g.a_dev + d_offs[j], raw_d, g.stream) != 0 {
+          dok = false
+        }
+      }
+    }
+    let dt1 = @ffi.moonku_time_us()
+    if dok {
+      for j in 0..<cnt {
+        if !dok { break }
+        let xp = g.x_dev + (j * fe * 4).to_uint64()
+        let yp = g.y_dev + (j * dim * 4).to_uint64()
+        if !q4_launch_fused_raw(g, kd, td.gg_type, g.a_dev + d_offs[j], xp,
+                                yp, dim, fe) {
+          dok = false
+        }
+      }
+    }
+    let dt2 = @ffi.moonku_time_us()
+    if dok {
+      if @engine.pinned_d2h_async(g.y_stage, g.y_dev, (cnt * dim * 4).to_int64(),
+                                  g.stream) != 0 {
+        dok = false
+      }
+    }
+    let dt3 = @ffi.moonku_time_us()
+    if @engine.stream_sync(g.stream) != 0 { dok = false }
+    g.syncs += 1
+    let dt4 = @ffi.moonku_time_us()
+    for s in d_slots { q4_epref_release(g, s) }
+    if !dok { return None }
+    let dv = FixedArray::make(cnt * dim, (0.0 : Float))
+    if @engine.pinned_read_f32(g.y_stage, dv, cnt * dim) != 0 { return None }
+    for j in 0..<cnt {
+      let w = weights[start + j]
+      let off = j * dim
+      for i in 0..<dim { out_acc[i] = out_acc[i] + w * dv[off + i] }
+    }
+    let dt5 = @ffi.moonku_time_us()
+    g.t_copy += dt1 - dt0
+    g.t_launch += dt2 - dt1
+    g.t_read += dt3 - dt2
+    g.t_sync += dt4 - dt3
+    g.t_unpack += dt5 - dt4
+    g.t_fused += dt5 - dt0
+    g.fused_calls += cnt
+    g.calls += cnt
+    g.bytes += (cnt * dim * fe * 4).to_int64()
+    start = start + cnt
+  }
+  Some(out_acc)
 }
 
 fn q4_gpu_gemv_rows(g : Q4Gpu, snap : LazySnapshot, t : LazyTensor,
@@ -668,6 +1146,16 @@ fn q4_gpu_gemv_rows(g : Q4Gpu, snap : LazySnapshot, t : LazyTensor,
       let raw_bytes = rb * row_count.to_int64()
       if raw_bytes > (g.max_elems * 4).to_int64() { return None }
       let key = q4_slice_key(t, row_start, row_count)
+      if g.t0_ready {
+        match g.t0_map.get(key) {
+          Some(dev_ptr) => {
+            let t0 = @ffi.moonku_time_us()
+            return q4_gpu_fused_devptr(g, kh, t.gg_type, x, row_count, in_dim,
+                                       dev_ptr, t0)
+          }
+          None => ()
+        }
+      }
       match q4_pref_take(g, key) {
         Some(slot) => {
           let ptr = match g.pref {
@@ -727,6 +1215,7 @@ fn q4_gpu_gemv_rows(g : Q4Gpu, snap : LazySnapshot, t : LazyTensor,
   }
   let t4 = @ffi.moonku_time_us()
   if @engine.stream_sync(g.stream) != 0 { return None }
+  g.syncs += 1
   let t5 = @ffi.moonku_time_us()
   let yf = FixedArray::make(row_count, (0.0 : Float))
   if @engine.pinned_read_f32(g.y_stage, yf, row_count) != 0 { return None }
@@ -815,6 +1304,7 @@ fn q4_gpu_gemv_expert(g : Q4Gpu, snap : LazySnapshot, t : LazyTensor,
   }
   let t4 = @ffi.moonku_time_us()
   if @engine.stream_sync(g.stream) != 0 { return None }
+  g.syncs += 1
   let t5 = @ffi.moonku_time_us()
   let yf = FixedArray::make(ne1, (0.0 : Float))
   if @engine.pinned_read_f32(g.y_stage, yf, ne1) != 0 { return None }
@@ -1076,11 +1566,26 @@ pub fn q4_forward_build(gidx_path : String, ctx_cap : Int)
     Some("0") => false
     _ => true
   }
-  if pref_on {
+  let batch_on = match @env.get_env_var("MOONKUDA_Q4_BATCH") {
+    Some("0") => false
+    _ => true
+  }
+  let tier0_on = match @env.get_env_var("MOONKUDA_Q4_TIER0") {
+    Some("0") => false
+    _ => true
+  }
+  if pref_on || tier0_on {
     match gpu {
       Some(g) => {
-        q4_pref_attach(g, snap, trunk, attn_layers)
-        q4_epref_attach(g, snap)
+        let mut t0_ok = false
+        if tier0_on {
+          q4_tier0_attach(g, snap, trunk, attn_layers)
+          t0_ok = g.t0_ready
+        }
+        if pref_on {
+          if !t0_ok { q4_pref_attach(g, snap, trunk, attn_layers) }
+          q4_epref_attach(g, snap)
+        }
       }
       None => ()
     }
@@ -1091,6 +1596,7 @@ pub fn q4_forward_build(gidx_path : String, ctx_cap : Int)
     trunk_layers: trunk,
     attn_layers,
     kpool: 4,
+    batch: batch_on,
     gpu,
   })
 }
@@ -1194,13 +1700,17 @@ fn q4_hc_mix_layer(f : Q4Forward, stem : String, res_hc : Array[Float])
     Some(v) => v
     None => return None
   }
-  let down = match q4_gemv(f.gpu, snap, stem + "_down_inject.weight", 0, lr, xn) {
+  // L40 P1: one GEMV computes both the low-rank down rows and the tail
+  // inject rows (rows 0..lr and lr..lr+hc of down_inject).
+  let down_all = match q4_gemv(f.gpu, snap, stem + "_down_inject.weight", 0,
+                               lr + hc, xn) {
     Some(v) => v
     None => return None
   }
+  if down_all.length() < lr + hc { return None }
   let inv_hc = Float::from_int(1) / Float::from_int(hc)
   let lo = Array::make(lr, (0.0 : Float))
-  for i in 0..<lr { lo[i] = hv_silu(down[i] * inv_hc) }
+  for i in 0..<lr { lo[i] = hv_silu(down_all[i] * inv_hc) }
   let gate = match q4_gemv(f.gpu, snap, stem + "_up.weight", 0, hc_dim, lo) {
     Some(v) => v
     None => return None
@@ -1212,11 +1722,9 @@ fn q4_hc_mix_layer(f : Q4Forward, stem : String, res_hc : Array[Float])
       mixed[d] = mixed[d] + xn[base + d] * sigmoid(gate[base + d]) * inv_hc
     }
   }
-  // Inject rows are the tail low_rank..low_rank+hc of down_inject.
-  let inject = match q4_gemv(f.gpu, snap, stem + "_down_inject.weight", lr, hc, xn) {
-    Some(v) => v
-    None => return None
-  }
+  // Inject rows are the tail low_rank..low_rank+hc of down_all.
+  let inject = Array::make(hc, (0.0 : Float))
+  for i in 0..<hc { inject[i] = down_all[lr + i] }
   Some((mixed, inject))
 }
 
@@ -1441,6 +1949,7 @@ fn q4_delta_step_gpu(g : Q4Gpu, dev_state : UInt64, q : Array[Float],
     return false
   }
   if @engine.stream_sync(g.stream) != 0 { return false }
+  g.syncs += 1
   let of = FixedArray::make(v_len, (0.0 : Float))
   if @engine.pinned_read_f32(g.y_stage, of, v_len) != 0 { return false }
   for i in 0..<v_len { out[i] = of[i] }
@@ -1723,20 +2232,10 @@ pub fn q4_route_layer(snap : LazySnapshot, layer : Int, x : Array[Float])
   q4_route_impl(None, snap, layer, x)
 }
 
-fn q4_moe_ffn(f : Q4Forward, layer : Int, x : Array[Float])
-              -> Array[Float]? {
-  let snap = f.snap
-  let dim = snap.dim
-  let fe = snap.ffn_exp
-  let pre = "blk." + layer.to_string() + "."
-  let (experts, weights) = match q4_route_impl(f.gpu, snap, layer, x) {
-    Some(r) => r
-    None => return None
-  }
-  match f.gpu {
-    Some(g) => q4_epref_post(g, snap, pre, experts)
-    None => ()
-  }
+fn q4_moe_experts_seq(f : Q4Forward, snap : LazySnapshot, pre : String,
+                      x : Array[Float], experts : Array[Int],
+                      weights : Array[Float], dim : Int, fe : Int)
+                      -> Array[Float]? {
   let acc = Array::make(dim, (0.0 : Float))
   for j in 0..<experts.length() {
     let e = experts[j]
@@ -1757,14 +2256,64 @@ fn q4_moe_ffn(f : Q4Forward, layer : Int, x : Array[Float])
     let w = weights[j]
     for i in 0..<dim { acc[i] = acc[i] + w * down[i] }
   }
-  // shared expert + sigmoided 1-D gate
-  let sg = match q4_gemv(f.gpu, snap, pre + "ffn_gate_shexp.weight", 0, fe, x) {
-    Some(v) => v
+  Some(acc)
+}
+
+fn q4_moe_ffn(f : Q4Forward, layer : Int, x : Array[Float])
+              -> Array[Float]? {
+  let snap = f.snap
+  let dim = snap.dim
+  let fe = snap.ffn_exp
+  let pre = "blk." + layer.to_string() + "."
+  let (experts, weights) = match q4_route_impl(f.gpu, snap, layer, x) {
+    Some(r) => r
     None => return None
   }
-  let su = match q4_gemv(f.gpu, snap, pre + "ffn_up_shexp.weight", 0, fe, x) {
-    Some(v) => v
-    None => return None
+  match f.gpu {
+    Some(g) => q4_epref_post(g, snap, pre, experts)
+    None => ()
+  }
+  let mut acc_opt : Array[Float]? = None
+  if f.batch {
+    match f.gpu {
+      Some(g) => {
+        acc_opt = q4_moe_experts_batch(g, snap, pre, x, experts, weights, dim, fe)
+      }
+      None => ()
+    }
+  }
+  let acc = match acc_opt {
+    Some(a) => a
+    None =>
+      match q4_moe_experts_seq(f, snap, pre, x, experts, weights, dim, fe) {
+        Some(a) => a
+        None => return None
+      }
+  }
+  // shared expert + sigmoided 1-D gate
+  let mut shared_kv : (Array[Float], Array[Float])? = None
+  if f.batch {
+    match f.gpu {
+      Some(g) => {
+        shared_kv = q4_gpu_pair_rows(g, snap, pre + "ffn_gate_shexp.weight",
+                                     pre + "ffn_up_shexp.weight", x)
+      }
+      None => ()
+    }
+  }
+  let (sg, su) = match shared_kv {
+    Some(p) => p
+    None => {
+      let sg = match q4_gemv(f.gpu, snap, pre + "ffn_gate_shexp.weight", 0, fe, x) {
+        Some(v) => v
+        None => return None
+      }
+      let su = match q4_gemv(f.gpu, snap, pre + "ffn_up_shexp.weight", 0, fe, x) {
+        Some(v) => v
+        None => return None
+      }
+      (sg, su)
+    }
   }
   let sact = Array::make(fe, (0.0 : Float))
   for i in 0..<fe { sact[i] = hv_silu(sg[i]) * su[i] }
@@ -1996,7 +2545,7 @@ pub fn run_q4_full_forward(gidx_path : String, tok : Int) -> Bool {
   let t1 = @ffi.moonku_time_ms()
   match f.gpu {
     Some(g) => {
-      println("Q4 PROFILE: calls=\{g.calls} fused=\{g.fused_calls} bytes=\{g.bytes} " +
+      println("Q4 PROFILE: calls=\{g.calls} fused=\{g.fused_calls} syncs=\{g.syncs} bytes=\{g.bytes} " +
               "ms_fused=\{(g.t_fused / 1000L).to_string()} " +
               "ms_raw=\{(g.t_raw / 1000L).to_string()} " +
               "ms_dequant=\{(g.t_dequant / 1000L).to_string()} " +
@@ -2005,6 +2554,7 @@ pub fn run_q4_full_forward(gidx_path : String, tok : Int) -> Bool {
               "ms_read=\{(g.t_read / 1000L).to_string()} " +
               "ms_sync=\{(g.t_sync / 1000L).to_string()} " +
               "ms_unpack=\{(g.t_unpack / 1000L).to_string()} " +
+              "tier0_mb=\{(g.t0_bytes / 1048576L).to_string()} t0_hits=\{g.t0_hits} " +
               "pref_hits=\{g.pref_hits} pref_misses=\{g.pref_misses} " +
               "exp_hits=\{g.exp_hits} exp_misses=\{g.exp_misses} " +
               "ms_wait=\{(g.t_wait / 1000L).to_string()}")
@@ -2033,4 +2583,103 @@ pub fn run_q4_full_forward(gidx_path : String, tok : Int) -> Bool {
   q4_forward_free(f)
   println("Q4 FULL: \{if ok { "PASS" } else { "FAIL" }} ms=\{(t1 - t0).to_string()}")
   ok
+}
+///| L40 P2: promote token-independent raw slices (all fused 2-D rows used by
+///| the trunk plus PLE key/value) into one contiguous device buffer (Tier0).
+///| Falls back silently (map stays empty) if allocation or any read fails.
+fn q4_tier0_attach(g : Q4Gpu, snap : LazySnapshot, trunk : Int,
+                   attn_layers : Array[Bool]) -> Unit {
+  let sched = q4_pref_schedule(snap, trunk, attn_layers, g.max_y, g.max_elems)
+  let dim = snap.dim
+  if snap.ple_layer >= 0 {
+    let ple_pre = "blk." + snap.ple_layer.to_string() + "."
+    q4_pref_add(sched, snap, ple_pre + "ple_key.weight", 0,
+                snap.hc_count * dim)
+    q4_pref_add(sched, snap, ple_pre + "ple_value.weight", 0, dim)
+  }
+  if sched.length() == 0 { return }
+  let align = 256L
+  let mut total = 0L
+  for s in sched {
+    let l = s.len.to_int64()
+    if l <= 0L { return }
+    total = total + ((l + align - 1L) / align) * align
+  }
+  if total <= 0L { return }
+  let out = FixedArray::make(1, 0UL)
+  if @engine.dev_alloc(total, out) != 0 { return }
+  let base = out[0]
+  let p = lw_path_bytes(snap.path)
+  let stage_cap = (g.max_elems * 4).to_int64()
+  let map : Map[String, UInt64] = Map([])
+  let mut cursor = 0L
+  let mut ok = true
+  for s in sched {
+    if !ok { break }
+    let l = s.len.to_int64()
+    if l > stage_cap {
+      ok = false
+    } else if @ffi.moonku_gguf_raw_rows_ptr(p, snap.path.length(), s.t_off,
+                                             s.gg_type, s.in_dim, s.rows_total,
+                                             s.row_start, s.row_count,
+                                             g.stage) != 0 {
+      ok = false
+    } else {
+      let dst = base + cursor.reinterpret_as_uint64()
+      if @engine.pinned_h2d_async(g.stage, dst, l, g.stream) != 0 ||
+         @engine.stream_sync(g.stream) != 0 {
+        ok = false
+      } else {
+        map.set(s.key, dst)
+        cursor = cursor + ((l + align - 1L) / align) * align
+      }
+    }
+  }
+  if !ok {
+    ignore(@engine.dev_free(base))
+    return
+  }
+  g.t0_dev = base
+  g.t0_bytes = total
+  g.t0_map = map
+  g.t0_ready = true
+}
+
+///| L40 P2: fused GEMV straight from a device-resident raw weight pointer
+///| (Tier0): only x is uploaded and the output returns to host.
+fn q4_gpu_fused_devptr(g : Q4Gpu, kh : @engine.KernelHandle, gg_type : Int,
+                       x : Array[Float], m : Int, k : Int, raw_ptr : UInt64,
+                       t_start : Int64) -> Array[Float]? {
+  let t1 = @ffi.moonku_time_us()
+  let xf = q4_to_fa(x)
+  if @engine.h2d_async(g.x_dev, xf, (k * 4).to_int64(), g.stream) != 0 {
+    return None
+  }
+  let t2 = @ffi.moonku_time_us()
+  if !q4_launch_fused_raw(g, kh, gg_type, raw_ptr, g.x_dev, g.y_dev, m, k) {
+    return None
+  }
+  let t3 = @ffi.moonku_time_us()
+  if @engine.pinned_d2h_async(g.y_stage, g.y_dev, (m * 4).to_int64(), g.stream) != 0 {
+    return None
+  }
+  let t4 = @ffi.moonku_time_us()
+  if @engine.stream_sync(g.stream) != 0 { return None }
+  g.syncs += 1
+  let t5 = @ffi.moonku_time_us()
+  let yf = FixedArray::make(m, (0.0 : Float))
+  if @engine.pinned_read_f32(g.y_stage, yf, m) != 0 { return None }
+  let out = q4_to_arr(yf)
+  let t6 = @ffi.moonku_time_us()
+  g.t_copy += t2 - t1
+  g.t_launch += t3 - t2
+  g.t_read += t4 - t3
+  g.t_sync += t5 - t4
+  g.t_unpack += t6 - t5
+  g.t_fused += t6 - t_start
+  g.fused_calls += 1
+  g.calls += 1
+  g.bytes += (m * k * 4).to_int64()
+  g.t0_hits += 1
+  Some(out)
 }

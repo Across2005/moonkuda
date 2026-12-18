@@ -1,0 +1,90 @@
+# L40 P1/P2 — MoE/HC 批处理 + Tier0 VRAM 常驻证据
+日期: 2026-12-17
+基线: HEAD `dec3e08`（L39 已推送）→ 本工作树
+设备: i7-14650HX (16C/24T), RTX 5060 Laptop 8 GB（空闲约 4.4–4.6 GB）, RAM 15.7 GB,
+      E: 内部 NVMe（F: 不参与热路径）
+
+## 1. P1 实现内容（MoE/HC 调用合并）
+
+- MoE gate/up 批处理（`q4_moe_experts_batch`）：top-8 专家的 16 个 gate/up 原始切片
+  共享一次 x 上传，同一 stream 连续发射 16 个融合 GEMV，一次 D2H + stream_sync；
+  host 逐专家 SwiGLU 后，down 按 `max_y/dim=6` 分组（6+2）两批发射，一次 sync/批；
+  加权累加顺序仍是 expert 0..7，与逐专家路径逐 FP 操作一致。返回 None 时回退原
+  `q4_moe_experts_seq`。
+- shared expert gate/up 对（`q4_gpu_pair_rows`）：一次 x 上传、两 kernel 同 stream、
+  一次 D2H/sync；Tier0 与 prefetch 两条来源都支持，失败回退原两次 `q4_gemv`。
+- HC `down_inject` rows 0..lr 与 lr..lr+hc 合并为一次 GEMV（`q4_hc_mix_layer`），
+  预取 row 切片 513→433（少 80 次调用）；inject 取同一输出尾部。
+- 新增 `syncs` 计数器（`Q4 PROFILE` 输出），统计 GEMV/批处理/delta 的 stream_sync 次数；
+  新增 `MOONKUDA_Q4_BATCH=0` 开关（关闭 MoE/shared 批处理，保留 HC 合并）。
+
+### A/B（batch off vs on，Tier0 off，同机交替，token 1）
+| 项目 | batch off（两次） | batch on（两次） |
+|---|---:|---:|
+| Q4 FULL ms | 828 / 829 | **750 / 750** |
+| Q4 PHASES moe | 388 / 389 | **304 / 306** |
+| hc / ssm / lm | 142/155/72 · 144/149/82 | 144/153/77 · 143/156/82 |
+| Q4 PROFILE calls / fused / syncs | 1435 / 1395 / 1465 | 1435 / 1395 / **585** |
+| ms_fused / ms_sync | 424/335 · 406/316 | **341/262 · 345/269** |
+| Q4 HIDDEN | rms=1.8035545 top10=[1,220,13,63,332,487,83,294,2,510] | 相同（逐项一致） |
+
+结论：MoE+shared 批处理把 syncs 从 1465 压到 585（-880），`moe` 388→304 ms，
+token 1 828→750 ms；top10/RMS 完全一致。
+
+## 2. P2 实现内容（Tier0 VRAM 常驻）
+
+- `q4_tier0_attach`：在 `q4_forward_build` 时把全部 fused 2-D row 切片（HC/attention/
+  SSM/shared/LM head 分块，加 PLE key/value 两个大切片）汇总为 435 个切片，
+  按 256 B 对齐一次性上传到连续 device 缓冲（实测 `tier0_mb=1384`，约 1.38 GB）；
+  `q4_forward_free` 释放 `t0_dev`。dev_alloc 或任一 raw 读取失败时静默清理并保留旧
+  prefetch 路径。
+- `q4_gpu_fused_devptr`：x 仍由 host H2D，权重直接从 device raw 指针喂融合 kernel，
+  不再每次 token 重复 H2D 权重；`q4_gpu_pair_rows` 对 shared expert gate/up 同样走
+  Tier0 双 kernel + 单 sync。
+- Tier0 就绪时跳过 row 预取（不建 6 槽 pinned ring / 6 worker），仅保留 MoE 专家
+  预取 `epref`（`exp_hits=960/0`）；`pref_hits=0 pref_misses=0 t0_hits=435`。
+- 开关：`MOONKUDA_Q4_TIER0=0` 关闭 Tier0 回到 L39 row 预取路径（用于 A/B/回退）。
+- 一次性加载发生在 `q4_forward_build`，不计入 `Q4 FULL ms`；当前 435 切片顺序读取
+  + 逐片 sync 上传，后续可并行化缩短首 token 前加载时间。
+
+### A/B（Tier0 off vs on，batch on，同机交替，token 1）
+| 项目 | Tier0 off | Tier0 on |
+|---|---:|---:|
+| Q4 FULL ms | 1141 | **563** |
+| Q4 PHASES ple/hc/attn/ssm/moe/lm | 34/262/48/209/459/125 | **6/114/22/138/261/19** |
+| Q4 PROFILE ms_fused / ms_sync | 335 / 152 | **162 / 59** |
+| ms_copy / ms_dequant / ms_wait | 72 / 87 / 93 | **46 / 44 / 68** |
+| tier0_mb / t0_hits | 0 / 0 | **1384 / 435** |
+| pref_hits / pref_misses | 433 / 2 | **0 / 0** |
+| Q4 HIDDEN | rms=1.8035545 top10=[1,220,13,63,332,487,83,294,2,510] | 相同（逐项一致） |
+
+### 最新速度（debug 构建，pref/exp 命中 960/0）
+- token 1：**563–594 ms**（两次同配置运行；L39 为 0.97–1.39 s）
+- token 2：**625 ms**，`rms=1.8552363 top10=[12,198,6,2,11668,504,19,24,41982,46701]`
+  （与 host 基线 top10 一致）
+- token 1 profile（563 ms 那次）：
+```
+Q4 PROFILE: calls=1435 fused=1395 syncs=585 bytes=13234077696 ms_fused=162
+            ms_raw=0 ms_dequant=44 ms_copy=46 ms_launch=27 ms_read=8 ms_sync=59
+            ms_unpack=33 tier0_mb=1384 t0_hits=435 pref_hits=0 pref_misses=0
+            exp_hits=960 exp_misses=0 ms_wait=68
+Q4 PHASES: embed=0 ple=6 hc=114 attn=22 ssm=138 moe=261 lm=19
+```
+
+## 3. 正确性与门禁
+
+- token 1 / token 2 RMS 与 top10 与 host 基线一致（token1 rms=1.8035545，
+  token2 rms=1.8552363；RMS 相对差 ≤3e-7）
+- `moon check --target native --deny-warn`：exit 0
+- `moon build --target native`：exit 0
+- `moon test --target native`：**147/147 passed**
+- `selfcheck qwen4-exp.gidx`：C1–C5 PASS（tokenA rms=1.8035545，tokenB rms=1.8552363）
+- `selfcheck hy-mt3.gidx`：C1–C5 PASS（无回归）
+
+## 4. 下一步（待续）
+
+- P3：SSM（conv1d/SiLU、l2norm、gated norm）与 HC（grouped norm、mix/sigmoid）host
+  循环下沉或减遍数；LM top-k device 化。
+- P2 余量：利用剩余显存（tier0 1.38 GB 后本机仍约 3 GB 空闲）做热点专家 LRU；
+  首 token 前 Tier0 并行加载。
+- P4/P5：QSA pos>=4、服务接线、hy-mt3 异步 slice reader 复用。

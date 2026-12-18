@@ -14,7 +14,7 @@ MoonKUDA 是 MoonBit 原生的本地大语言模型推理引擎核心。配置�
 | 权重格式 | MKW1 快照；GGUF 直连索引 GIDX v1 / v2 |
 | 反量化 | F32、Q4_0、Q8_0、Q4_K、Q6_K、BF16、IQ1_S；专家切片按需读取 |
 | 设备算子 | 基础 PTX 算子 + 量化融合 GEMV 核（Q4_K/Q8_0/Q5_K/Q6_K/BF16/IQ1_S/IQ2_XXS/IQ2_XS/IQ1_M，设备查表）+ qwen4exp SSM delta GPU 核；量化融合核与 CPU/ggml 对拍一致 |
-| 模型覆盖 | Qwen dense / SSM 完整层；gemma4 MoE 30 层；hy_v3 MoE 48 层；qwen4exp 40 层 GPU 加速前向（Q4_K/Q8_0/Q5_K/IQ/BF16 融合内核 + 异步切片预取 + SSM delta 设备常驻，约 1.0–1.4 s/token，短窗口 pos<4） |
+| 模型覆盖 | Qwen dense / SSM 完整层；gemma4 MoE 30 层；hy_v3 MoE 48 层；qwen4exp 40 层 GPU 加速前向（Q4_K/Q8_0/Q5_K/IQ/BF16 融合内核 + MoE/共享专家批处理 + Tier0 权重常驻显存 + SSM delta 设备常驻，约 0.56–0.63 s/token，短窗口 pos<4） |
 | 验收 | `selfcheck` 五项自洽性契约（qwen4exp / hy_v3 等全 PASS）；147 项测试全过；证据日志留在 `docs/evidence/` |
 | 许可 | MIT；仅参考 KUDA 设计思想，不包含其源码 |
 
@@ -33,7 +33,7 @@ MoonKUDA 是 MoonBit 原生的本地大语言模型推理引擎核心。配置�
 1. **不是 GPU 算力受限**：5060 Laptop 的 D2D 带宽（≈148 GB/s）远高于当前实际权重供给链路；qwen4exp 融合 GEMV 的 GPU 部分 `ms_fused≈0.45 s`，SSM 阶段已压到 127–153 ms。
 2. **容量受限导致流式供给**：约 20 GB 权重无法驻留本机，只能走 `E:` NVMe 与 PCIe 切片搬运（≈2.4–3.0 GB/s NVMe、15–26 GB/s pinned H2D）。hy-mt3 纯 GPU decode 实测 2.91 tok/s（344 ms/token）主要受 `E:` 读链与 1.064 GB/token 专家流量限制；qwen4exp 冷 token 2 曾出现 `ms_wait=702 ms`。
 3. **主机编排与同步受限**：qwen4exp 当前仍是 MoonBit 主机编排 + 1515 次独立 GEMV/stream sync；最新 token1 profile 中 `ms_sync≈352 ms`、`moe≈490 ms`、`hc≈194 ms`、`lm≈77 ms`，且日常为 native debug 构建，进一步放大了主机标量循环成本。
-4. **功能与调度边界**：当前为单流、单 token 串行；qwen4exp 仅支持短窗口 `pos<4`（QSA 长上下文 indexer 未实现）；无量化 GEMM / tensor-core / FlashAttention、无并发批处理与设备侧 PagedAttention。因此 qwen4exp 0.97–1.39 s/token（约 0.7–1.0 tok/s）与 hy-mt3 2.9 tok/s 是“8 GB 主机 + 流式供给 + 单流主机编排”的口径，不代表模型或 GPU 上限。
+4. **功能与调度边界**：当前为单流、单 token 串行；qwen4exp 仅支持短窗口 `pos<4`（QSA 长上下文 indexer 未实现）；无量化 GEMM / tensor-core / FlashAttention、无并发批处理与设备侧 PagedAttention。因此 qwen4exp 0.56–0.63 s/token（约 1.6–1.8 tok/s，L40 P1/P2 后）与 hy-mt3 2.9 tok/s 是“8 GB 主机 + 流式/分层供给 + 单流主机编排”的口径，不代表模型或 GPU 上限。
 
 ### 主机档位区分与两个 MoE 模型的预测
 
@@ -53,7 +53,7 @@ MoonKUDA 是 MoonBit 原生的本地大语言模型推理引擎核心。配置�
 | 模型 | 每 token 活跃权重流量 | 普通主流（8–16 GB，不能全驻） | 消费旗舰（RTX 5090 32 GB，≈1.8 TB/s GDDR7） | 专业工作站（RTX PRO 6000 96 GB，≈1.8 TB/s GDDR7；48 GB/0.96 TB/s 卡按带宽折半） | 企业/数据中心（H100 80 GB HBM3 ≈3.35 TB/s；A100 80 GB ≈2.0 TB/s） |
 | --- | --- | --- | --- | --- | --- |
 | hy-mt3 30B-A3B（Q4_K_M，19.5 GB） | ≈3.4 GB（token 无关 ≈2.33 GB + top-8 专家 ≈1.06 GB） | 现状 2.91 tok/s（344 ms/token，受 `E:` 读链限制） | roofline ≈530 tok/s；现实单流约 80–250 tok/s | 96 GB 档同 1.8 TB/s 档（约 80–250 tok/s）；0.96 TB/s 卡约 40–120 tok/s | roofline ≈1000 tok/s；现实单流 H100 约 150–400 tok/s，A100 约 100–300 tok/s |
-| qwen4exp 35B-A3B（IQ1_S，20.5 GB） | ≈1.95 GB raw（token 无关 ≈1.7 GB + 活跃专家 ≈0.25 GB；F32 等效 13.23 GB） | 现状 0.97–1.39 s/token（约 0.7–1.0 tok/s，主机编排 + 流式供给） | roofline ≈900 tok/s；现实单流约 100–300 tok/s | 96 GB 档同上（约 100–300 tok/s）；0.96 TB/s 卡约 50–150 tok/s | roofline ≈1700 tok/s；现实单流 H100 约 200–500 tok/s，A100 约 120–350 tok/s |
+| qwen4exp 35B-A3B（IQ1_S，20.5 GB） | ≈1.95 GB raw（token 无关 ≈1.7 GB + 活跃专家 ≈0.25 GB；F32 等效 13.23 GB） | 现状 0.56–0.63 s/token（约 1.6–1.8 tok/s，Tier0 1.38 GB + 专家预取 + 主机编排） | roofline ≈900 tok/s；现实单流约 100–300 tok/s | 96 GB 档同上（约 100–300 tok/s）；0.96 TB/s 卡约 50–150 tok/s | roofline ≈1700 tok/s；现实单流 H100 约 200–500 tok/s，A100 约 120–350 tok/s |
 
 **预测成立的前提与边界**
 
@@ -373,6 +373,7 @@ SKIPPED 表示该架构的对应契约尚未定义；引擎不对其下结论，
 | qwen4exp GPU 前向（P1/P2） | GPU F32 GEMV + 并行反量化 + Q4_K/Q8_0 融合内核；`q4full` token 1/2 约 3.92/3.97 s/token（host 基线 34.2 s，约 8.7×），RMS/top10 与基线一致；selfcheck 与 146 测试全过 | `docs/evidence/l37-qwen4-gpu-2026-12-17.log` |
 | qwen4exp L38 全量融合 | Q5_K + IQ1_S/IQ2_XXS/IQ2_XS/IQ1_M 融合 kernel + 设备查表 + expert 原始切片上传 + GGUF 句柄缓存；`q4full` token 1/2 约 3.34/3.89 s/token（`fused=1473/1513`、`ms_dequant≈42 ms`），RMS/top10 与 host 基线一致；selfcheck 与 146 测试全过 | `docs/evidence/l38-qwen4-fused-2026-12-17.log` |
 | qwen4exp L39 E盘/GPU 协同 | E: NVMe 异步切片 reader（多线程/pinned 槽）+ token-independent 513 切片与 MoE 960 专家切片预取（`pref_hits=513`、`exp_hits=960`、`ms_raw≈0`）+ PLE BF16 融合 GEMV + SSM delta 两遍融合并上 GPU（设备常驻转置状态，`ssm` 1073→127–153 ms，30 层 60 MiB VRAM）；`q4full` token 1/2 **0.97–1.39 / 0.99 s/token**（L38 3.9 s，host 34.2 s），top10 一致，RMS 容差内；147 测试全过 | `docs/evidence/l39-io-profile-2026-12-17.log` |
+| qwen4exp L40 P1/P2 | MoE gate/up 批处理 + down 分组发射 + shared expert 双核单 sync + HC down_inject 合并；Tier0 `t0_dev` 1.38 GB 常驻（435 切片含 PLE key/value），`t0_hits=435`、`pref_hits=0/0`、`exp_hits=960/0`；`syncs` 1465→585；token 1 **0.56–0.59 s**、token 2 **0.625 s**（token1 Tier0 A/B 1141→563 ms），top10 一致，RMS 容差内，147 测试与双模型 selfcheck 全过 | `docs/evidence/l40-p1-p2-2026-12-17.log` |
 | 工作台与 MoE 接入 | 全盘检索 99 个 GGUF / 53 个逻辑模型；hy-mt3 三级探测全 PASS 且服务生成 token；qwen4exp 元数据 PASS、端到端标未实现 | `docs/evidence/workbench-and-moe.log` |
 
 hy-mt3 Q4_K_M 为 19,502,694,048 字节。48 层前向单次约 25.1 s（层 17.3 s + LM head 7.3 s，release），层 RMS 平滑无爆炸，两次不同 token 的 top-10 完全不同。批量复跑：
@@ -393,7 +394,7 @@ bash tools/run_batch_tests.sh \
 | Qwen3.8-0.8B / Qwen3.5-2B | 完整层堆叠真实权重前向通过；SSM 按 Gated Delta Net 公式在 MoonBit 侧实现 |
 | gemma4 26B A4B | 30 层、128 专家 / top-8、GELU GEGLU、共享专家 + 路由专家；完整前向与 token 区分度通过；GIDX v1 未定义 hy_v3 张量名，C2-C5 为 SKIPPED |
 | hy_v3 / Hy-MT3-30B-A3B | 48 层、dim=2048、heads=32/4、128 专家 / top-8、ffn_exp=768、sigmoid gating、`expert_weights_norm=1`、scale=2.826、RoPE base=11158840；`selfcheck` 全项 PASS |
-| qwen4exp / Qwen4-35B-A3B | 41 层（40 trunk + blk.40 MTP 排除）、256 专家 / top-8、RoPE dim=64；两分片下载完成；元数据、IQ1_S 切片、反量化、HC/PLE/SSM/短窗口注意力/MoE 与 selfcheck C1–C5 全 PASS。端到端已 GPU 化（`q4full` 约 1.0–1.4 s/token，相对 host 34 s/token 约 25–35×；Q4_K/Q8_0/Q5_K/IQ/BF16 融合 + 异步预取，PLE 走 BF16 GPU GEMV、SSM delta 两遍融合 + 设备常驻状态 GPU kernel）；QSA 长上下文 indexer（pos>=4）、剩余 host 侧 SSM/HC/MoE 编排与服务接线待后续 |
+| qwen4exp / Qwen4-35B-A3B | 41 层（40 trunk + blk.40 MTP 排除）、256 专家 / top-8、RoPE dim=64；两分片下载完成；元数据、IQ1_S 切片、反量化、HC/PLE/SSM/短窗口注意力/MoE 与 selfcheck C1–C5 全 PASS。端到端已 GPU 化（`q4full` 约 0.56–0.63 s/token，相对 host 34 s/token 约 55–60×；Q4_K/Q8_0/Q5_K/IQ/BF16 融合 + MoE/共享专家批处理 + Tier0 1.38 GB 权重常驻 VRAM + PLE BF16 GPU GEMV + SSM delta 设备常驻）；QSA 长上下文 indexer（pos>=4）、剩余 host 侧 SSM/HC/MoE 编排与服务接线待后续 |
 
 能力边界如下：
 
@@ -422,6 +423,7 @@ bash tools/run_batch_tests.sh \
 | Qwen4 L38 全量融合 | `docs/evidence/l38-qwen4-fused-2026-12-17.log` |
 | Qwen4 L39 E盘/GPU 协同 | `docs/evidence/l39-io-profile-2026-12-17.log` |
 | 下一步规划与移动硬盘评估 | `docs/blueprints/L40-next-steps-and-storage.md` |
+| L40 P1/P2 证据 | `docs/evidence/l40-p1-p2-2026-12-17.log` |
 | 验收日志 | `docs/evidence/selfcheck.log`、`docs/evidence/batch-hy-mt3.log` |
 
 ## 第三方许可与致谢

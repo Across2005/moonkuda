@@ -74,7 +74,14 @@ E: 多线程切片吞吐约为 F: 的 **30–37 倍**；F: 单通道上限只有
 - 把 L39 T1 多线程异步 slice reader 泛化到 hy-mt3 权重 plane（当前 2.91 tok/s；本机 warm-disk 硬顶约 4.7 tok/s）；提高 E: 读链深度/合并读、扩大 host cache；目标 3→4+ tok/s（受本机物理上限约束，不承诺 20–40）。
 - 存储扩展决策按 §1：F: 只做冷容量层，继续不参与热路径。
 
-## 3. 风险与回退
+## 3. 执行进展（2026-12-17，本工作树已实现 P1/P2 的 MoE/HC 批处理与 Tier0）
+
+- [x] **P1 MoE/HC 批处理**：`q4_moe_experts_batch`（gate/up 共享一次 x 上传 + 16 核单 sync；down 按 max_y/dim=6 分 6+2 两批）、`q4_gpu_pair_rows`（shared gate/up 双核单 sync，Tier0/pref 两路）、`q4_hc_mix_layer` 合并 down_inject rows 0..lr+hc（row 切片 513→433，少 80 次调用）；`syncs` 计数器与 `MOONKUDA_Q4_BATCH=0` 开关落地。A/B（batch off/on，token1）：828/829 → **750/750 ms**，`moe` 388/389 → **304/306 ms**，syncs 1465 → **585**，top10/RMS 完全一致。
+- [x] **P2 Tier0 VRAM 常驻**：`q4_tier0_attach` 在 build 时把 435 个 fused 2-D 切片（含 PLE key/value）按 256B 对齐上传到 1 个连续 device 缓冲（`tier0_mb=1384`），`q4_gpu_fused_devptr` 让融合 GEMV 直接读 device raw 指针；Tier0 就绪时跳过 row 预取（`pref_hits=0/0`、`t0_hits=435`、`exp_hits=960/0`）；`MOONKUDA_Q4_TIER0=0` 可回退 L39 预取路径。A/B（Tier0 off/on，token1）：1141 → **563 ms**，`ms_fused` 335→162，`ms_sync` 152→59；token1 **563–594 ms**、token2 **625 ms**。
+- 正确性与门禁：147/147 测试、`selfcheck qwen4-exp.gidx` C1–C5、`selfcheck hy-mt3.gidx` C1–C5 全 PASS；`token1 rms=1.8035545 top10=[1,220,13,63,332,487,83,294,2,510]`、`token2 rms=1.8552363 top10=[12,198,6,2,11668,504,19,24,41982,46701]` 与 host 基线一致。证据：`docs/evidence/l40-p1-p2-2026-12-17.log`。
+- [ ] 剩余项：P3 SSM/HC host 循环与 LM top-k 设备化；P2 余量（热点专家 LRU、Tier0 并行加载）；P4 QSA pos>=4/服务接线；P5 hy-mt3 读链优化。
+
+## 4. 风险与回退
 
 - 所有新优化均以环境变量/配置开关保留回退；不改变既有 dense/SSM/qwen35/hy-mt3 数值路径。
 - 每阶段验收：`moon check --target native --deny-warn`、`moon test --target native` 147/147、`selfcheck qwen4-exp.gidx` 与 `hy-mt3.gidx` C1–C5、`q4full` top10 与 RMS 容差。

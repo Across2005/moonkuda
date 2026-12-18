@@ -58,6 +58,12 @@ pub fn dev_alloc(bytes : Int64, out_id : FixedArray[UInt64]) -> Int {
   @ffi.moonku_cu_mem_alloc(out_id, bytes)
 }
 
+///| Free/total device VRAM in bytes (L27-S0(c) dynamic pool budget).
+pub fn mem_get_info(out_free : FixedArray[UInt64],
+                      out_total : FixedArray[UInt64]) -> Int {
+  @ffi.moonku_cu_mem_get_info(out_free, out_total)
+}
+
 ///| Free device memory.
 pub fn dev_free(id : UInt64) -> Int {
   @ffi.moonku_cu_mem_free(id)
@@ -86,6 +92,16 @@ pub fn pinned_write(ptr : UInt64, src : FixedArray[Byte], bytes : Int64) -> Int 
 ///| Enqueue an async H2D copy from the pinned staging buffer.
 pub fn pinned_h2d_async(ptr : UInt64, dst : UInt64, bytes : Int64, stream : UInt64) -> Int {
   @ffi.moonku_cu_host_h2d_async(ptr, dst, bytes, stream)
+}
+
+///| Enqueue an async D2H copy into the pinned staging buffer.
+pub fn pinned_d2h_async(host : UInt64, src : UInt64, bytes : Int64, stream : UInt64) -> Int {
+  @ffi.moonku_cu_host_d2h_async(host, src, bytes, stream)
+}
+
+///| Copy F32 values out of a pinned host buffer into a host FixedArray.
+pub fn pinned_read_f32(host : UInt64, out : FixedArray[Float], n : Int) -> Int {
+  @ffi.moonku_cu_host_read_f32(host, out, n)
 }
 
 ///| Enqueue an async H2D copy from a plain host array (F32 payload).
@@ -139,6 +155,11 @@ pub fn dev_write_bytes(dev : UInt64, src : FixedArray[Byte], bytes : Int64) -> I
 ///| arrived are the bytes that were sent).
 pub fn dev_read_bytes(dev : UInt64, out : FixedArray[Byte], bytes : Int64) -> Int {
   @ffi.moonku_cu_memcpy_d2h_bytes(out, dev, bytes)
+}
+
+///| Device-to-device copy on a stream (L35 snapshot hot-block restore).
+pub fn d2d_async(dst : UInt64, src : UInt64, bytes : Int64, stream : UInt64) -> Int {
+  @ffi.moonku_cu_memcpy_d2d_async(dst, src, bytes, stream)
 }
 
 ///| Block until an event completes.

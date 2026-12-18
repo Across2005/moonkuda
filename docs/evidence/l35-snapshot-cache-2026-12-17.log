@@ -1,0 +1,82 @@
+# L35 — 冷快照的 VRAM 热块缓存（KvTier ↔ 快照 v2 恢复）验收证据
+日期: 2026-12-17
+蓝图: docs/blueprints/L35-vram-snapshot-cache.md
+上游: L34 v2 快照（FK 1MiB 物理块） + L29 KvTier（VRAM 热页/LRU）
+
+## 1. 改动
+- `src/engine/kv_tier.mbt`
+  - KvTier 增加 `path : String` 字段与 `kv_tier_path` getter；
+  - 新增 `kv_tier_acquire_dev(t, page_id) -> Result[UInt64, StorageError]`：
+    命中 touch LRU 返回热页设备指针；miss 走 exact-LRU 选槽（脏页写回）→
+    已有 `kv_load_cold`（冷 block 读 → pinned 槽 → H2D）→ 返回设备指针。
+- `src/engine/transport.mbt`
+  - 新增 `d2d_async(dst, src, bytes, stream)` 包装 `moonku_cu_memcpy_d2d_async`。
+- `src/engine/kv_snapshot_v2.mbt`
+  - 新增 `snapshot_restore_v2_cached(path, fp, segments, out_pos, out_ring,
+    cache : KvTier, stream)`：
+    - 复用 v2 头/指纹/段名/bytes/偏移校验；
+    - 校验 cache.path == path、cache.page_bytes == hdr.phys_bytes、
+      文件块数足够；
+    - 每个 payload 物理块 b：`kv_tier_acquire_dev(cache, 1+b)` 取热块设备指针，
+      块内重叠段用 `d2d_async` 直接从 VRAM 热块拷入目标状态段；
+      每块 D2D 后 stream_sync；成功回填 pos/ring。命中时完全跳过文件 I/O。
+  - v1/v2 普通恢复 API 不变；不新增块层 C ABI、不改 worker 数。
+- `src/engine/kv_snapshot_v2_cache_test.mbt`
+  - 新增 `L35 C1`：4 MiB 设备段（phys=1MiB，4 payload blocks）落盘 →
+    hot_pages=4 首次恢复（全 miss/冷读）→ 第二次恢复到新设备缓冲
+    （全 hit，零新冷读，D2D）→ 错指纹拒绝 → hot_pages=2 顺序扫描触发
+    LRU 干净页驱逐 → 清理。
+
+## 2. 测试输出
+### 过滤运行
+命令: moon test --target native -f "*L35*"
+  L35 CACHE: bytes=4194304 first_ms=15 second_ms=0 hits=4 misses=4 loads=4 evictions=0
+  L35 CACHE SMALL: hits=0 misses=4 loads=4 evictions=2 writebacks=0
+  Total tests: 1, passed: 1, failed: 0.
+
+### 全套件（最终绿）
+命令: moon test --target native
+退出码: 0
+结果: Total tests: 141, passed: 141, failed: 0.
+关键行:
+  L34 V2 F: bytes=8388608 phys_bytes=1048576 blocks=8 save_ms=156 save_MBps=53.77 restore_ms=94 restore_MBps=89.24
+  L35 CACHE: bytes=4194304 first_ms=16 second_ms=0 hits=4 misses=4 loads=4 evictions=0
+  L35 CACHE SMALL: hits=0 misses=4 loads=4 evictions=2 writebacks=0
+  L30 S2: orig=15,1 restored=15,1 segments=43 snap_bytes=20852736 save_ms=282 restore_ms=172
+  L31 H3: orig=120029,120030 restored=120029,120030 segments=97 save_ms=31 restore_ms=16
+  P1-7d GEN: tokens=2:15,1 (host anchor 2:15,1)
+  P1-9b PERF: decode_ms=187 ms_per_token=11.6875 tok_per_s=85.5615
+  P1-9c ORACLE: device=11,353,599,264,3296,883,279,4864 oracle=同
+  P2-5 E FORWARD: rel_l2=0.0000037066607 norms_maxrel=4.2035302e-7
+  P2-7 G: dev=120029,120030, host=120029,120030
+  L22 T: bitwise_equal=true
+  L28 H1 STATS: hot=2/2 pages hits=1 misses=1 evictions=2 writebacks=3 loads=1
+  L33 BLOCK BENCH: 1M write 59.49 MB/s read 67.11 MB/s（本轮机器负载口径）
+
+判据核对:
+- 首次恢复：hits=0 misses=4 loads=4 evictions=0；4 MiB 字节逐字节一致；
+  out_pos=5，out_ring=[2] 恢复；
+- 第二次恢复到另一设备缓冲：hits=4，misses/loads 仍为 4（零新冷读），
+  字节逐字节一致；计时 first_ms=15~16, second_ms=0（ms 计时粒度较粗，
+  计数是主证据）；
+- 小缓存 hot_pages=2：misses=4 loads=4 evictions=2 writebacks=0（干净页），
+  字节逐字节一致；
+- 错指纹 restore_cached 返回 Err 且 out_pos 保持 0；
+- 结束释放设备、关 tier、删快照文件；工作区/F: 无 `_l35*` 残留。
+
+## 3. 门禁与说明
+- moon check --target native --deny-warn：exit 0
+- moon build --target native：exit 0
+- 工作区与 F: 无 `_l35*` / `_l34*` / `_l30*` / `_l31*` 残留
+- **全套件偶发崩溃观察**：L35 开发期间多次 `moon test --target native` 在既有大型
+  GPU 测试附近出现 0xc0000005（位置不固定：P1-9b 后、fused gemv 后、P2-7 G 后等）；
+  单独过滤运行 L35、`*L3*`、`*5 ?*` 均通过；将 L35 临时 #skip 时全套件 140/140；
+  最终再跑全套件 141/141 通过。该现象在 L32/L33 期间也出现过（未加 L35 时），
+  属既存偶发问题，本轮不将其归因于 L35/KvTier；后续需单独排查（建议在 GPU 会话级
+  做分配/释放计数与 abort 定位）。本条如实记录，不把一次绿写成“稳定无 flake”。
+
+## 4. 未验证 / 后续
+- 未做跨会话 prefix 目录/增量快照（下一步）；
+- 未在 F: 上跑 cached restore（缓存在 VRAM 的命中逻辑与盘无关；L34 已验证 F:
+  8MiB 冷恢复；L35 在 workspace 验证命中/驱逐/byte-exact）；
+- 未做异步多块 D2D/prefetch 流水线；未接 paged attention/量化层。

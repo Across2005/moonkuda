@@ -83,11 +83,16 @@ pub fn hy_forward_build(m : GgufMeta, path : String, n_layers : Int,
   // 1.9 GB tier1: MoonBit Int is 32-bit and the plane tier1 byte counter
   // is still Int, so this build stays below 2 GiB (structural Int64
   // widening of tier1/2 accounting is a separate L21 follow-up).
-  // L21 step 5: a 1.9 GB Tier 1 VRAM hot pool (L18-intended: the slot ring
-  // is a transfer window, not the cache). Tier 2 stays 256 MiB — the 1.45 GB
-  // experiment raised hits2 only 0->69 (steady hot set ~4200 entries vs 600
-  // capacity), no throughput change, and this host cannot spare the RAM.
-  let plane = plane_new(1900000000, 268435456)
+  // L27-S0(c): construction budget is the proven 1.9 GB FLOOR only; the
+  // final Tier 1 size is computed at the end of this build from the real
+  // free VRAM once Tier 0 + scratch are resident (see S0-BUDGET below).
+  // This replaces the P6 hardcoded 3.3 GB whose alloc-failure paths were
+  // the E/G crash surface. Target on this host stays ~3.3 GB (~3000
+  // slices > the 1128-entry working set, the L14 ceiling precondition),
+  // but now it degrades instead of faulting when the desktop squeezes.
+  // Tier 2 stays 300 MB (the 1.45 GB RAM experiment proved capacity
+  // there useless, hits2 69).
+  let plane = plane_new64(1900000000L, 300000000L)
   // L25-Y: attach the background reader sized from the auto-derived profile
   // (hub rule: descriptors cross the FFI, bytes never touch the heap). A
   // missing profile or failed init leaves the plane reader-less (legacy
@@ -174,6 +179,44 @@ pub fn hy_forward_build(m : GgufMeta, path : String, n_layers : Int,
   // forward context is then ~3.5 GiB device + ring, which two concurrent
   // test contexts (8) fit on an 8 GB card.
   ignore(pinned_release(staging))
+  // L27-S0(c): dynamic Tier 1 pool budget. Everything the engine holds
+  // outside the pool is resident now (Tier 0 + scratch) and staging is
+  // released, so the driver's free figure is the real headroom.
+  // Rule: pool = min(4.2 GB, max(0, free - 512 MiB reserve)); the 4.2 GB cap
+  // keeps >700 MiB for the desktop window + C-2 probe, and the budget never
+  // exceeds measured headroom (a low-memory machine gets a smaller pool rather
+  // than a budget larger than VRAM). GetInfo unavailable (-996/201): probe a
+  // descending target list and pick the largest allocation that actually
+  // succeeds, so the fallback budget is backed by a real allocation; all
+  // failing leaves budget 0 (fail cleanly in the plane admission path).
+  let gf = FixedArray::make(1, 0UL)
+  let gt = FixedArray::make(1, 0UL)
+  let grc = mem_get_info(gf, gt)
+  let pool =
+    if grc == 0 {
+      let free64 = gf[0].reinterpret_as_int64()
+      let avail = if free64 > 536870912L { free64 - 536870912L } else { 0L }
+      if avail > 4200000000L { 4200000000L } else { avail }
+    } else {
+      let targets : Array[Int64] = [
+        4200000000L, 3300000000L, 2800000000L, 2400000000L,
+        1900000000L, 1200000000L,
+      ]
+      let pf = FixedArray::make(1, 0UL)
+      let mut picked = 0L
+      for target in targets {
+        if dev_alloc(target, pf) == 0 {
+          ignore(dev_free(pf[0]))
+          picked = target
+          break
+        }
+      }
+      picked
+    }
+  plane_set_tier1_budget(plane, pool)
+  eprintln("[S0-BUDGET] getinfo_rc=" + grc.to_string() + " free=" +
+           gf[0].to_string() + " total=" + gt[0].to_string() +
+           " pool=" + pool.to_string())
   Ok({ ka: ka, km: km, plane: plane, asc: asc, msc: msc, dsc: dsc,
        layers: layers, kvks: kvks, kvvs: kvvs, hA: hA, hB: hB, ffn_buf: ffn_buf,
        embed_dev: embed_dev, fout: fout, onorm: onorm,

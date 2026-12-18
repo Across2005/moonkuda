@@ -96,6 +96,11 @@ pub fn gguf_tensor(m : GgufMeta, name : String) -> GgufTensor? {
   None
 }
 
+///| Readable metadata getters for callers outside the engine package.
+pub fn tensor_ggml_type(t : GgufTensor) -> Int { t.ggml_type }
+
+pub fn tensor_dims(t : GgufTensor) -> Array[Int] { t.dims }
+
 ///| Number of elements in a tensor.
 pub fn tensor_elems(t : GgufTensor) -> Int {
   let mut n = 1

@@ -38,6 +38,9 @@ pub extern "C" fn moonku_cu_mem_alloc(out : FixedArray[UInt64], bytes : Int64) -
 
 pub extern "C" fn moonku_cu_mem_free(ptr : UInt64) -> Int = "moonku_cu_mem_free"
 
+#borrow(out_free, out_total)
+pub extern "C" fn moonku_cu_mem_get_info(out_free : FixedArray[UInt64], out_total : FixedArray[UInt64]) -> Int = "moonku_cu_mem_get_info"
+
 #borrow(src)
 pub extern "C" fn moonku_cu_memcpy_h2d(dst : UInt64, src : FixedArray[Float], bytes : Int64) -> Int = "moonku_cu_memcpy_h2d"
 
@@ -72,6 +75,11 @@ pub extern "C" fn moonku_cu_host_free(ptr : UInt64) -> Int = "moonku_cu_host_fre
 pub extern "C" fn moonku_cu_host_write(host_ptr : UInt64, src : FixedArray[Byte], bytes : Int64) -> Int = "moonku_cu_host_write"
 
 pub extern "C" fn moonku_cu_host_h2d_async(host_ptr : UInt64, dst : UInt64, bytes : Int64, stream : UInt64) -> Int = "moonku_cu_host_h2d_async"
+
+pub extern "C" fn moonku_cu_host_d2h_async(host_ptr : UInt64, src : UInt64, bytes : Int64, stream : UInt64) -> Int = "moonku_cu_host_d2h_async"
+
+#borrow(out)
+pub extern "C" fn moonku_cu_host_read_f32(host_ptr : UInt64, out : FixedArray[Float], n : Int) -> Int = "moonku_cu_host_read_f32"
 
 #borrow(path_ptr, ptrs_out)
 pub extern "C" fn moonku_reader_init(path_ptr : FixedArray[Byte], path_len : Int, nslots : Int, slot_bytes : Int, ptrs_out : FixedArray[UInt64]) -> Int64 = "moonku_reader_init"
@@ -206,6 +214,57 @@ pub extern "C" fn moonku_gguf_dequant_expert(path : FixedArray[Byte], path_len :
                                               ne0 : Int, ne1 : Int, expert : Int,
                                               out : FixedArray[Float], n : Int) -> Int = "moonku_gguf_dequant_expert"
 
+///| Host GGUF 2D row-range GEMV (quantized rows read directly; no FP32 tensor).
+#borrow(path, x, y)
+pub extern "C" fn moonku_gguf_gemv_rows(path : FixedArray[Byte], path_len : Int,
+                                        data_off : Int64, ggml_type : Int,
+                                        in_dim : Int, rows_total : Int,
+                                        row_start : Int, row_count : Int,
+                                        x : FixedArray[Float], y : FixedArray[Float]) -> Int = "moonku_gguf_gemv_rows"
+
+///| Packed IQ lookup blob size in bytes (L38 device tables).
+pub extern "C" fn moonku_iq_tables_bytes() -> Int = "moonku_iq_tables_bytes"
+
+///| Fill the packed IQ lookup blob into a pinned host pointer (0 = ok).
+pub extern "C" fn moonku_iq_tables_fill(host_ptr : UInt64) -> Int = "moonku_iq_tables_fill"
+
+///| Read raw quantized bytes of a selected 3D expert slice into a host pointer (0 = ok).
+#borrow(path)
+pub extern "C" fn moonku_gguf_raw_expert_ptr(path : FixedArray[Byte], path_len : Int,
+                                             data_off : Int64, ggml_type : Int,
+                                             ne0 : Int, ne1 : Int, expert : Int,
+                                             out_ptr : UInt64) -> Int = "moonku_gguf_raw_expert_ptr"
+
+///| Read raw quantized bytes of a 2D GGUF row range into a host pointer (0 = ok).
+#borrow(path)
+pub extern "C" fn moonku_gguf_raw_rows_ptr(path : FixedArray[Byte], path_len : Int,
+                                           data_off : Int64, ggml_type : Int,
+                                           in_dim : Int, rows_total : Int,
+                                           row_start : Int, row_count : Int,
+                                           out_ptr : UInt64) -> Int = "moonku_gguf_raw_rows_ptr"
+
+///| Dequantize a 2D GGUF row range into a pinned host pointer (0 = ok).
+#borrow(path)
+pub extern "C" fn moonku_gguf_dequant_rows_ptr(path : FixedArray[Byte], path_len : Int,
+                                               data_off : Int64, ggml_type : Int,
+                                               in_dim : Int, rows_total : Int,
+                                               row_start : Int, row_count : Int,
+                                               out_ptr : UInt64) -> Int = "moonku_gguf_dequant_rows_ptr"
+
+///| Dequantize one 3D expert slice into a pinned host pointer (0 = ok).
+#borrow(path)
+pub extern "C" fn moonku_gguf_dequant_expert_ptr(path : FixedArray[Byte], path_len : Int,
+                                                  data_off : Int64, ggml_type : Int,
+                                                  ne0 : Int, ne1 : Int, expert : Int,
+                                                  out_ptr : UInt64) -> Int = "moonku_gguf_dequant_expert_ptr"
+
+///| Host GGUF 3D expert-slice GEMV (slice of [ne0, ne1, E]).
+#borrow(path, x, y)
+pub extern "C" fn moonku_gguf_gemv_expert(path : FixedArray[Byte], path_len : Int,
+                                          data_off : Int64, ggml_type : Int,
+                                          ne0 : Int, ne1 : Int, expert : Int,
+                                          x : FixedArray[Float], y : FixedArray[Float]) -> Int = "moonku_gguf_gemv_expert"
+
 ///| LM head over a GGUF [dim, vocab] embedding with on-demand dequant.
 #borrow(path, hidden, out)
 pub extern "C" fn moonku_gguf_lm_head(path : FixedArray[Byte], path_len : Int,
@@ -216,3 +275,37 @@ pub extern "C" fn moonku_gguf_lm_head(path : FixedArray[Byte], path_len : Int,
 
 ///| Monotonic wall-clock in milliseconds (for harness timing).
 pub extern "C" fn moonku_time_ms() -> Int64 = "moonku_time_ms"
+
+///| High-resolution monotonic clock in microseconds (stage profiling).
+pub extern "C" fn moonku_time_us() -> Int64 = "moonku_time_us"
+
+///| L28 Windows host async block layer (cold KV pages). Handle encoding is
+///| opaque; slot states: 0 free, 1 pending, 2 ready, -1 error, 4 claimed.
+#borrow(path_ptr, ptrs_out)
+pub extern "C" fn moonku_block_open(path_ptr : FixedArray[Byte], path_len : Int,
+                                    nslots : Int, block_bytes : Int,
+                                    nworkers : Int, pinned : Int,
+                                    truncate : Int,
+                                    ptrs_out : FixedArray[UInt64]) -> Int64 = "moonku_block_open"
+pub extern "C" fn moonku_block_claim(h : Int64) -> Int = "moonku_block_claim"
+pub extern "C" fn moonku_block_submit(h : Int64, slot : Int, op : Int, block_id : Int64) -> Int = "moonku_block_submit"
+pub extern "C" fn moonku_block_state(h : Int64, slot : Int) -> Int = "moonku_block_state"
+pub extern "C" fn moonku_block_wait(h : Int64, slot : Int, timeout_ms : Int) -> Int = "moonku_block_wait"
+pub extern "C" fn moonku_block_ptr(h : Int64, slot : Int) -> UInt64 = "moonku_block_ptr"
+pub extern "C" fn moonku_block_release(h : Int64, slot : Int) -> Int = "moonku_block_release"
+pub extern "C" fn moonku_block_count(h : Int64) -> Int64 = "moonku_block_count"
+
+#borrow(src)
+pub extern "C" fn moonku_block_copy_in(h : Int64, slot : Int, src : FixedArray[Byte], len : Int) -> Int = "moonku_block_copy_in"
+
+#borrow(dst)
+pub extern "C" fn moonku_block_copy_out(h : Int64, slot : Int, dst : FixedArray[Byte], len : Int) -> Int = "moonku_block_copy_out"
+
+pub extern "C" fn moonku_block_zero_slot(h : Int64, slot : Int) -> Int = "moonku_block_zero_slot"
+
+pub extern "C" fn moonku_block_flush(h : Int64) -> Int = "moonku_block_flush"
+pub extern "C" fn moonku_block_close(h : Int64, remove_file : Int) -> Int = "moonku_block_close"
+pub extern "C" fn moonku_cu_memcpy_d2h_ptr(dst : UInt64, src : UInt64, bytes : Int64) -> Int = "moonku_cu_memcpy_d2h_ptr"
+
+#borrow(path)
+pub extern "C" fn moonku_file_delete(path : FixedArray[Byte], path_len : Int) -> Int = "moonku_file_delete"

@@ -91,6 +91,23 @@ pub fn gen_pos(sc : GenScratch) -> Int {
   sc.pos
 }
 
+///| Restore the token position of a session from a snapshot (L30).
+pub fn gen_set_pos(sc : GenScratch, pos : Int) -> Unit {
+  if pos >= 0 { sc.pos = pos }
+}
+
+///| Restore the per-layer convolution ring positions from a snapshot (L30).
+pub fn gen_set_ring_pos(sc : GenScratch, ring : Array[Int]) -> Unit {
+  let n = if ring.length() < sc.ring_pos.length() {
+    ring.length()
+  } else {
+    sc.ring_pos.length()
+  }
+  for i in 0..<n {
+    if ring[i] >= 0 { sc.ring_pos[i] = ring[i] }
+  }
+}
+
 ///| Reset the per-layer control state of a session (ring positions and the
 ///| token counter).
 pub fn gen_reset(sc : GenScratch) -> Unit {

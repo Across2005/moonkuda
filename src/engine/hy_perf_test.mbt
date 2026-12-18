@@ -37,6 +37,7 @@ fn perf_round(f : @engine.HyForward, prompt : Array[Int], max_new : Int,
       Ok(_) => ()
       Err(er) => { println("P2-8 H STEPERR step=" + step.to_string() + ": " + @engine.transport_error_string(er)); return (toks, ms) }
     }
+    ignore(@engine.stream_sync(stream)) // L25-P6: include the trailing GPU work in the step
     let t1 = Float::from_int(@ffi.moonku_time_ms().to_int())
     ms.push(t1 - t0)
     if step < prompt.length() - 1 {

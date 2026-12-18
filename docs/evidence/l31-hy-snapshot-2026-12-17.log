@@ -1,0 +1,53 @@
+# L31 — hy_v3（hy-mt3 30B）运行态快照/续跑 验收证据
+日期: 2026-12-17
+蓝图: docs/blueprints/L31-hy-snapshot-resume.md
+基线: L30 后 136/136（新增 L31 后全套件 137/137）
+
+## 1. 改动
+- `src/engine/kv_snapshot.mbt`：新增 `hy_state_segments_current(f)`（复用
+  `hy_state_segments(f, f.hA)`；hy 48 层偶数，当前 hidden 结果回到 hA）。
+- `src/engine/kv_snapshot_test.mbt`：新增 L31 H3 端到端测试。
+- 未改协议格式、块层、量化层、hy 前向数值路径。
+
+## 2. H3 测试输出
+命令: moon test --target native
+退出码: 0
+结果: Total tests: 137, passed: 137, failed: 0.
+
+关键行:
+  L31 H3 orig: tokens=120029,120030
+  L31 H3: orig=120029,120030 restored=120029,120030 segments=97 snap_bytes=1593344 save_ms=47 restore_ms=31
+
+判据覆盖:
+- hy-mt3 真实权重构建（kv_cap=8，48 层，staging=512MiB，stream）；
+- prompt [9419,2000] 在 pos0/1 逐层执行后 snapshot_save：
+  97 段（48×kvk + 48×kvv + hidden），pos=2，ring_pos=[]；
+- header 校验：pos=2、segment_count=97、names[0]=kvk.0、names[1]=kvv.0、
+  names[96]=hidden、sizes[0]=16384、sizes[96]=8192；
+- 原会话 hy_sample_dev -> 120029，hy_forward_step_dev(120029,pos2) -> hy_sample_dev -> 120030；
+- 释放原上下文，重新 hy_forward_build 全新上下文：
+  - 错指纹 restore 返回 Err，out_pos 保持 0，hA 仍为 0.0（未写设备）；
+  - 正确指纹 restore 后 out_pos=2；
+  - 恢复会话 sample -> 120029，step pos2 -> sample -> 120030，与原会话逐位一致；
+- 结束清理：两次 hy_forward_free、stream_destroy、snapshot_delete，无 `_l31*` 残留。
+
+既有锚（全部保持）:
+  P1-7d GEN: tokens=2:15,1 (host anchor 2:15,1)
+  P1-9b PERF: prefill_ms=31 decode_ms=187 ms_per_token=11.6875 tok_per_s=85.5615
+  P1-9c ORACLE: device=11,353,599,264,3296,883,279,4864 oracle=同
+  L30 S2: orig=15,1 restored=15,1 segments=43 snap_bytes=20852736 save_ms=500 restore_ms=422
+  P2-5 E FORWARD: rel_l2=0.0000037066607 norms_maxrel=4.2035302e-7
+  P2-7 G: dev=120029,120030, host=120029,120030
+  L22 T: bitwise_equal=true
+  L28 H1 STATS: hot=2/2 pages hits=1 misses=1 evictions=2 writebacks=3 loads=1
+  L28 B3 F: blocks=256 bytes=1048576 write_ms=375 read_ms=15
+
+## 3. 门禁与残留
+- moon check --target native --deny-warn：exit 0
+- moon build --target native：exit 0
+- 工作区 `_l31*` 残留：无；F: 无 moonkuda 临时文件。
+
+## 4. 未验证 / 后续
+- 未做 paged KV / 4KiB 页注意力、异步快照流水线、快照压缩/增量。
+- 未把 hy 生成为显式 session 对象；本测试用 hy_forward_step_dev + hy_sample_dev 组合验证续跑。
+- 本机 `moon test -p ... -f ...` 选择器仍 0 tests，全套件为权威口径。

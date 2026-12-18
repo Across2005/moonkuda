@@ -1,0 +1,78 @@
+# L29 — Windows 冷 KV 块层 + VRAM 热池 验收证据
+日期: 2026-12-17
+蓝图: docs/blueprints/L29-windows-block-kv-tier.md
+基线: HEAD e91c1ed + 工作树既有 L27-S0 改动（未改动 L27-S0 文件内容）
+工具链: moon 0.1.20261104
+
+## 1. 首个红（tight loop）
+命令: moon test --target native
+结果: test exit=2, Total tests: 134, passed: 133, failed: 1
+失败行: src/engine/block_store_test.mbt:206
+  L28 B3 F: cold arena block I/O smoke（F: 8 槽 × 4 KiB 异步批写 256 块）
+  failed: `8175 != 0`（抽样 5 块中大量字节不一致）
+伴随现象:
+  - F:\_moonkuda_block_test.tmp 留 1 MiB，110/256 块内容为全 0（Python 复核）
+  - _l28_block_test.bin / _l28_kv_tier_test.bin 未被 block_close(remove) 删除
+根因（代码审查）:
+  ffi/moonkuda_stub.c 新增 mkb_worker 初版照搬旧 reader 的
+  `LeaveCriticalSection(); SleepConditionVariableCS(&cv,&cs,20);` ——
+  Windows 要求调用 SleepConditionVariableCS 时必须持有 CS；
+  错误用法造成 CS/CV 未定义行为、作业丢失与 worker 未退出（句柄未关→文件删不掉）。
+修复:
+  - worker 改为持 CS 调用 SleepConditionVariableCS（其原子释放/重取 CS）
+  - moonku_block_submit 改为持 CS 调用 WakeAllConditionVariable 后 Leave
+  - 测试 B3 不再 ignore block_wait/block_release 返回，改为显式断言成功
+
+## 2. 修复后分层验证
+### 2.1 定向测试尝试（本机 moon 0.1.20261104 的已知限制）
+命令: moon test --target native -p src/engine -f block_store_test.mbt
+输出: Total tests: 0, passed: 0, failed: 0. Warning: no test entry found.
+命令: moon test --target native -p src/engine -f kv_tier_test.mbt
+输出: Total tests: 0, passed: 0, failed: 0. Warning: no test entry found.
+结论: -p/-f 选择器不执行测试；以全套件为唯一可判口径（与 L27-S0 证据一致）。
+
+### 2.2 全套件（权威）
+命令: moon test --target native
+退出码: 0
+结果: Total tests: 134, passed: 134, failed: 0.
+关键既有锚（全部保持）:
+  P1-7d GEN tokens=2:15,1 (host anchor 2:15,1)
+  P1-9b PERF: decode_ms=187 (16 tokens) ms_per_token=11.6875 tok_per_s=85.5615
+  P1-9c ORACLE: device=11,353,599,264,3296,883,279,4864 oracle=11,353,599,264,3296,883,279,4864
+  P2-5 E FORWARD: rel_l2=0.0000037066607 maxrel=0.00018292665 maxabs=0.0005187988 norms_maxrel=4.2035302e-7
+  P2-7 G: dev=120029,120030, host=120029,120030
+  L22 T: bitwise_equal=true
+新增断言输出:
+  L28 H1 STATS: KV_TIER: hot=2/2 pages page_bytes=4096 hot_bytes=8192 hits=1 misses=1 evictions=2 writebacks=3 loads=1
+  L28 H1 REOPEN: hits=0 misses=3 evictions=1 writebacks=0 loads=3
+  L28 B3 F: blocks=256 bytes=1048576 write_ms=515 read_ms=94
+  （F: 256×4KiB 批 8 槽：写 515 ms≈2.0 MB/s，读 94 ms≈11.2 MB/s；
+    该口径每次批结束同步等待，暴露 4K 小批延迟主导；后续流水线/合并大块再优化，
+    不是本切片功能判据。）
+
+### 2.3 类型检查与构建
+命令: moon check --target native --deny-warn
+退出码: 0（仅既有 main package blackbox-only warning 文本）
+命令: moon build --target native
+退出码: 0；产物 _build/native/debug/build/src/src.exe
+
+### 2.4 残留检查
+release/moonkuda 目录 `_l28*`: 无残留
+F:\ 目录包含 moonkuda 的文件: 无残留
+（B1/B2/B3/H1/H2 全部在测试内 close(..., remove_file=true) 清理）
+
+## 3. 覆盖的验收判据
+- B1: 非法参数拒绝；4 槽 4KiB 对齐；4 块异步写/重开/异步读 byte-exact；
+      越界块读失败且 release 回 free；同步便捷读一致。
+- B2: pinned 槽 4K 对齐；block_write_block/read_block 往返一致（GPU 可用时）。
+- B3: F: 256 块异步批写→flush→抽样读回一致；测试结束删除 F: 临时 arena（无残留）。
+- H1: 2 页 VRAM 热池：put 0/1 后 cold_blocks=0（dirty 仅 VRAM）；
+      get 0 命中 hits=1；put 2 驱逐 LRU 1 并写回；get 1 从冷恢复 byte-exact
+      (misses=1 loads=1 evictions=2 writebacks=2)；flush 后 cold_blocks=3；
+      重开 tier 三页 byte-exact 恢复；缺失页返回 Err 且不污染池。
+- H2: 8 KiB 页大小同样通过，证明 page_bytes 非 4K 写死。
+
+## 4. 未验证 / 后续
+- 未接模型前向（本切片只交付通用冷块层 + VRAM 热池；KV 页布局适配 paged attention 留 L29 后续片）。
+- 未做异步预取流水线、未做 4K→大块合并写优化（B3 数字仅作基线，正式吞吐门槛另立片）。
+- 未实现前缀指纹/元数据索引（L28 K-3 留到模型 KV 落盘片）。

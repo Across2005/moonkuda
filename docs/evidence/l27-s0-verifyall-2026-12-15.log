@@ -1,0 +1,21 @@
+
+=== stage 1/4: warning gate (check --deny-warn + tests) ===
+
+=== check --deny-warn (zero warnings, zero errors) ===
+Warning: Main package `across2005/moonkuda/src` uses blackbox-only test inputs (`_test.mbt` files) in package directory "\\?\E:\A3.8\release\moonkuda\src". Main packages will stop generating blackbox tests in a future release. Move public behavior into a non-main package and keep the main package as an entrypoint.
+Finished. moon: no work to do
+
+GATE-OK: check --deny-warn exit=0
+
+=== test (all suites) ===
+Total tests: 129, passed: 129, failed: 0.
+GATE-OK: test exit=0
+
+=== self-test: a deliberate warning must fail the gate ===
+GATE-OK: self-test exit=1 (expected non-zero)
+
+=== result ===
+WARN-GATE: PASS
+STAGE-OK: warning gate
+
+=== stage 2/4: build (native) ===

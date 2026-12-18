@@ -45,6 +45,7 @@
 #include <windows.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* ---- function pointer typedefs (CUDA Driver API v2) ---- */
@@ -62,6 +63,7 @@ typedef int (*fn_cuModuleUnload)(void *);
 typedef int (*fn_cuModuleGetFunction)(void **, void *, const char *);
 typedef int (*fn_cuMemAlloc_v2)(void **, size_t);
 typedef int (*fn_cuMemFree_v2)(void *);
+typedef int (*fn_cuMemGetInfo_v2)(size_t *, size_t *);
 typedef int (*fn_cuMemcpyHtoD_v2)(void *, const void *, size_t);
 typedef int (*fn_cuMemcpyDtoH_v2)(void *, const void *, size_t);
 typedef int (*fn_cuMemcpyHtoDAsync_v2)(void *, const void *, size_t, void *);
@@ -99,6 +101,7 @@ static fn_cuModuleUnload p_cuModuleUnload;
 static fn_cuModuleGetFunction p_cuModuleGetFunction;
 static fn_cuMemAlloc_v2 p_cuMemAlloc_v2;
 static fn_cuMemFree_v2 p_cuMemFree_v2;
+static fn_cuMemGetInfo_v2 p_cuMemGetInfo_v2;
 static fn_cuMemcpyHtoD_v2 p_cuMemcpyHtoD_v2;
 static fn_cuMemcpyHtoDAsync_v2 p_cuMemcpyHtoDAsync_v2;
 static fn_cuMemcpyDtoHAsync_v2 p_cuMemcpyDtoHAsync_v2;
@@ -146,6 +149,7 @@ int moonku_init_driver(void) {
     LOAD(cuModuleGetFunction);
     LOAD(cuMemAlloc_v2);
     LOAD(cuMemFree_v2);
+    LOAD(cuMemGetInfo_v2);
     LOAD(cuMemcpyHtoD_v2);
     LOAD(cuMemcpyDtoH_v2);
     LOAD(cuMemcpyHtoDAsync_v2);
@@ -262,27 +266,50 @@ int moonku_cu_module_get_function(uint64_t *out_fn, uint64_t mod,
 }
 
 int moonku_cu_mem_alloc(uint64_t *out_ptr, size_t bytes) {
+    /* L27-S0(b): NULL fn pointer here is a direct 0xc0000005; the async
+     * siblings already guard -996, these sync paths did not. */
+    if (!p_cuMemAlloc_v2) return -996;
+    *out_ptr = 0;
     void *p = NULL;
     int rc = p_cuMemAlloc_v2(&p, bytes);
     *out_ptr = (uint64_t)(uintptr_t)p;
     return rc;
 }
 
+/* Free/total device VRAM in bytes (L27-S0(c): the hot-pool budget is now
+ * sized from the real free amount instead of a hardcoded constant). */
+int moonku_cu_mem_get_info(uint64_t *out_free, uint64_t *out_total) {
+    if (!p_cuMemGetInfo_v2) return -996;
+    size_t fr = 0, tot = 0;
+    int rc = p_cuMemGetInfo_v2(&fr, &tot);
+    *out_free = (uint64_t)fr;
+    *out_total = (uint64_t)tot;
+    return rc;
+}
+
 int moonku_cu_mem_free(uint64_t ptr) {
+    if (!p_cuMemFree_v2) return -996;
+    if (!ptr) return 0; /* handle 0 was never allocated: no-op, not a call */
     return p_cuMemFree_v2((void *)(uintptr_t)ptr);
 }
 
 int moonku_cu_memcpy_h2d(uint64_t dst, const void *src, size_t bytes) {
+    if (!p_cuMemcpyHtoD_v2) return -996;
+    if (!dst || !src) return -1;
     return p_cuMemcpyHtoD_v2((void *)(uintptr_t)dst, src, bytes);
 }
 
 int moonku_cu_memcpy_d2h(void *dst, uint64_t src, size_t bytes) {
+    if (!p_cuMemcpyDtoH_v2) return -996;
+    if (!dst || !src) return -1;
     return p_cuMemcpyDtoH_v2(dst, (void *)(uintptr_t)src, bytes);
 }
 
 /* Byte-level D2H: the staging payload is raw quantized weight bytes, so the
  * read-back must not reinterpret them as F32. */
 int moonku_cu_memcpy_d2h_bytes(uint8_t *dst, uint64_t src, size_t bytes) {
+    if (!p_cuMemcpyDtoH_v2) return -996;
+    if (!dst || !src) return -1;
     return p_cuMemcpyDtoH_v2(dst, (void *)(uintptr_t)src, bytes);
 }
 
@@ -342,13 +369,33 @@ int moonku_cu_host_write(uint64_t host_ptr, const uint8_t *src, size_t bytes) {
 int moonku_cu_host_h2d_async(uint64_t host_ptr, uint64_t dst, size_t bytes,
                              uint64_t stream) {
     if (!p_cuMemcpyHtoDAsync_v2) return -996;
+    if (!host_ptr || !dst) return -1;
     return p_cuMemcpyHtoDAsync_v2((void *)(uintptr_t)dst,
                                   (const void *)(uintptr_t)host_ptr, bytes,
                                   (void *)(uintptr_t)stream);
 }
 
+/* Async D2H into the pinned staging buffer (pageable host arrays make the
+ * driver synchronize on every small readback). */
+int moonku_cu_host_d2h_async(uint64_t host_ptr, uint64_t src, size_t bytes,
+                             uint64_t stream) {
+    if (!p_cuMemcpyDtoHAsync_v2) return -996;
+    if (!host_ptr || !src) return -1;
+    return p_cuMemcpyDtoHAsync_v2((void *)(uintptr_t)host_ptr,
+                                  (const void *)(uintptr_t)src, bytes,
+                                  (void *)(uintptr_t)stream);
+}
+
+int moonku_cu_host_read_f32(uint64_t host_ptr, float *out, int n) {
+    if (!host_ptr || !out || n < 0) return -1;
+    memcpy(out, (const void *)(uintptr_t)host_ptr, (size_t)n * sizeof(float));
+    return 0;
+}
+
 int moonku_cu_memset(uint64_t ptr, size_t offset, unsigned char value,
                       size_t bytes) {
+    if (!p_cuMemsetD8_v2) return -996;
+    if (!ptr) return -1;
     void *p = (void *)((uintptr_t)ptr + offset);
     /* cuMemsetD8 signature is (dst, value, count). The previous call passed
      * (p, bytes, value): value landed in the COUNT slot, so with the usual
@@ -635,6 +682,31 @@ int moonku_cu_error_name(int rc, char *out, int cap) {
     return n;
 }
 
+static wchar_t *mkb_utf8_dup(const uint8_t *path, int path_len) {
+    if (!path || path_len <= 0 || path_len >= 32768) return NULL;
+    int need = MultiByteToWideChar(CP_UTF8, 0, (const char *)path, path_len,
+                                   NULL, 0);
+    if (need <= 0) return NULL;
+    wchar_t *w = (wchar_t *)malloc((size_t)(need + 1) * sizeof(wchar_t));
+    if (!w) return NULL;
+    if (MultiByteToWideChar(CP_UTF8, 0, (const char *)path, path_len,
+                            w, need) <= 0) {
+        free(w);
+        return NULL;
+    }
+    w[need] = 0;
+    return w;
+}
+
+static FILE *mkb_fopen_utf8(const uint8_t *path, int path_len,
+                            const wchar_t *mode) {
+    wchar_t *w = mkb_utf8_dup(path, path_len);
+    if (!w) return NULL;
+    FILE *f = _wfopen(w, mode);
+    free(w);
+    return f;
+}
+
 /* ---- atomic file I/O for weight snapshots ----
  * This is a single read syscall adapter: open(path,'rb') -> fread(out).
  * No parsing, no validation, no policy — all snapshot decoding lives in
@@ -644,12 +716,7 @@ int moonku_cu_error_name(int rc, char *out, int cap) {
 int moonku_read_file(const uint8_t *path, int path_len,
                      uint8_t *out, int cap) {
     if (!path || path_len <= 0 || path_len >= 32768 || !out || cap <= 0) return -1;
-    char *p = (char *)malloc((size_t)path_len + 1);
-    if (!p) return -1;
-    memcpy(p, path, (size_t)path_len);
-    p[path_len] = '\0';
-    FILE *f = fopen(p, "rb");
-    free(p);
+    FILE *f = mkb_fopen_utf8(path, path_len, L"rb");
     if (!f) return -2;
     size_t got = fread(out, 1, (size_t)cap, f);
     int err = ferror(f);
@@ -662,12 +729,7 @@ int moonku_read_file(const uint8_t *path, int path_len,
  *   -1 = bad args, -2 = open/seek failed. */
 int64_t moonku_file_size(const uint8_t *path, int path_len) {
     if (!path || path_len <= 0 || path_len >= 32768) return -1;
-    char *p = (char *)malloc((size_t)path_len + 1);
-    if (!p) return -1;
-    memcpy(p, path, (size_t)path_len);
-    p[path_len] = '\0';
-    FILE *f = fopen(p, "rb");
-    free(p);
+    FILE *f = mkb_fopen_utf8(path, path_len, L"rb");
     if (!f) return -2;
     if (_fseeki64(f, 0, SEEK_END) != 0) { fclose(f); return -2; }
     int64_t n = _ftelli64(f);
@@ -901,12 +963,7 @@ int moonku_sock_close(uint64_t sock) {
 int moonku_write_file(const uint8_t *path, int path_len,
                       const uint8_t *data, int len) {
     if (!path || path_len <= 0 || path_len >= 32768 || !data || len < 0) return -1;
-    char *p = (char *)malloc((size_t)path_len + 1);
-    if (!p) return -1;
-    memcpy(p, path, (size_t)path_len);
-    p[path_len] = '\0';
-    FILE *f = fopen(p, "wb");
-    free(p);
+    FILE *f = mkb_fopen_utf8(path, path_len, L"wb");
     if (!f) return -2;
     size_t wrote = fwrite(data, 1, (size_t)len, f);
     int err = ferror(f);
@@ -921,12 +978,7 @@ int moonku_write_file(const uint8_t *path, int path_len,
 int moonku_read_file_at(const uint8_t *path, int path_len, int64_t offset,
                         uint8_t *out, int len) {
     if (!path || path_len <= 0 || path_len >= 32768 || !out || len <= 0) return -1;
-    char *p = (char *)malloc((size_t)path_len + 1);
-    if (!p) return -1;
-    memcpy(p, path, (size_t)path_len);
-    p[path_len] = '\0';
-    FILE *f = fopen(p, "rb");
-    free(p);
+    FILE *f = mkb_fopen_utf8(path, path_len, L"rb");
     if (!f) return -2;
     if (_fseeki64(f, offset, SEEK_SET) != 0) { fclose(f); return -3; }
     size_t got = fread(out, 1, (size_t)len, f);
@@ -942,12 +994,7 @@ int moonku_read_file_at(const uint8_t *path, int path_len, int64_t offset,
 int moonku_read_f32_at(const uint8_t *path, int path_len, int64_t offset,
                        float *out, int n) {
     if (!path || path_len <= 0 || path_len >= 32768 || !out || n <= 0) return -1;
-    char *p = (char *)malloc((size_t)path_len + 1);
-    if (!p) return -1;
-    memcpy(p, path, (size_t)path_len);
-    p[path_len] = '\0';
-    FILE *f = fopen(p, "rb");
-    free(p);
+    FILE *f = mkb_fopen_utf8(path, path_len, L"rb");
     if (!f) return -2;
     if (_fseeki64(f, offset, SEEK_SET) != 0) { fclose(f); return -3; }
     /* Read in 1M-float chunks: CRT fread with huge nmemb can misbehave. */
@@ -2576,41 +2623,60 @@ static int ku_dequant_block(int ggml_type, const uint8_t *raw, float *out) {
     }
 }
 
+static int mk_dequant_run_contig(int t, const uint8_t *raw, float *out, int n);
+
+/* Small cache of open GGUF readers. Each slice used to fopen/fclose the 9.7GB
+ * shard on every GEMV (~1500 opens/token cost >1s); keep up to 4 handles open.
+ * Callers seek before each fread; the inference path reads from one thread. */
+typedef struct { FILE *f; int len; char path[1024]; } mkb_fcache_entry;
+static __declspec(thread) mkb_fcache_entry mk_fcache[4];
+static __declspec(thread) int mk_fcache_next = 0;
+static FILE *mk_fopen_cached(const uint8_t *path, int path_len) {
+    if (!path || path_len <= 0 || path_len >= 1024) return NULL;
+    for (int i = 0; i < 4; ++i) {
+        if (mk_fcache[i].f && mk_fcache[i].len == path_len &&
+            memcmp(mk_fcache[i].path, path, (size_t)path_len) == 0) {
+            return mk_fcache[i].f;
+        }
+    }
+    char tmp[1024];
+    memcpy(tmp, path, (size_t)path_len);
+    tmp[path_len] = '\0';
+    FILE *f = fopen(tmp, "rb");
+    if (!f) return NULL;
+    int slot = mk_fcache_next;
+    mk_fcache_next = (mk_fcache_next + 1) & 3;
+    if (mk_fcache[slot].f) fclose(mk_fcache[slot].f);
+    mk_fcache[slot].f = f;
+    mk_fcache[slot].len = path_len;
+    memcpy(mk_fcache[slot].path, tmp, (size_t)path_len + 1);
+    return f;
+}
+
 /* Read n values of a GGUF tensor at absolute byte offset data_off, decoding
- * the ggml type (0=F32, 2=Q4_0, 8=Q8_0, 12=Q4_K, 14=Q6_K). Chunked for bounded memory. */
+ * the ggml type. Reads the raw payload in one fread and dequantizes in
+ * parallel chunks (BF16/F16 convert all n values directly). */
 int moonku_gguf_dequant(const uint8_t *path, int path_len, int64_t data_off,
                         int ggml_type, float *out, int n) {
     if (!path || path_len <= 0 || !out || n <= 0) return -1;
-    char *p = (char *)malloc((size_t)path_len + 1);
-    if (!p) return -1;
-    memcpy(p, path, (size_t)path_len);
-    p[path_len] = '\0';
-    FILE *f = fopen(p, "rb");
-    free(p);
+    FILE *f = mk_fopen_cached(path, path_len);
     if (!f) return -2;
-    if (_fseeki64(f, data_off, SEEK_SET) != 0) { fclose(f); return -3; }
+    if (_fseeki64(f, data_off, SEEK_SET) != 0) return -3;
 
     if (ggml_type == 0) {
-        if (fread(out, sizeof(float), (size_t)n, f) != (size_t)n) { fclose(f); return -4; }
-        fclose(f);
+        if (fread(out, sizeof(float), (size_t)n, f) != (size_t)n) return -4;
         return n;
     }
-    { int be, bs;
-      if (ku_block_geom(ggml_type, &be, &bs) == 0 && ggml_type != 0) {
-        uint8_t raw[210];
-        int done = 0;
-        while (done < n) {
-            if (fread(raw, 1, (size_t)bs, f) != (size_t)bs) { fclose(f); return -5; }
-            int got = ku_dequant_block(ggml_type, raw, out + done);
-            if (got < 0) { fclose(f); return -6; }
-            done += got;
-        }
-        fclose(f);
-        return n;
-      }
-    }
-    fclose(f);
-    return -7;  /* unsupported type */
+    int be = 0, bs = 0;
+    if (ku_block_geom(ggml_type, &be, &bs) != 0) return -7;
+    if (n % be != 0) return -8;
+    size_t raw_bytes = (size_t)(n / be) * (size_t)bs;
+    uint8_t *raw = (uint8_t *)malloc(raw_bytes);
+    if (!raw) return -1;
+    if (fread(raw, 1, raw_bytes, f) != raw_bytes) { free(raw); return -5; }
+    int rc = mk_dequant_run_contig(ggml_type, raw, out, n);
+    free(raw);
+    return rc == 0 ? n : rc;
 }
 
 /* Dequantize one expert slice of a 3D GGUF tensor with dims [ne0, ne1, E].
@@ -2712,10 +2778,923 @@ int moonku_gguf_lm_head(const uint8_t *path, int path_len, int64_t data_off,
     return -7;
 }
 
+/* Generalized GGUF 2D row-range GEMV and 3D expert-slice GEMV on host.
+ * Reads quantized rows directly from the GGUF file, dequantizes blocks into
+ * a tiny stack buffer and accumulates in double; no FP32 tensor is
+ * materialized. Layout: 2D weight dims [in_dim, rows_total] with row o at
+ * flat element o*in_dim (ggml ne0 fastest). */
+int moonku_gguf_gemv_rows(const uint8_t *path, int path_len, int64_t data_off,
+                          int ggml_type, int in_dim, int rows_total,
+                          int row_start, int row_count,
+                          const float *x, float *y) {
+    if (!path || path_len <= 0 || !x || !y || in_dim <= 0 || row_count <= 0) return -1;
+    if (row_start < 0 || (rows_total > 0 && row_start + row_count > rows_total)) return -1;
+    FILE *f = fopen((const char *)path, "rb");
+    if (!f) return -2;
+    int be = 0, bs = 0;
+    if (ggml_type == 0) { be = 1; bs = 4; }
+    else if (ku_block_geom(ggml_type, &be, &bs) != 0) { fclose(f); return -7; }
+    if (in_dim % be != 0) { fclose(f); return -8; }
+    int64_t row_bytes = (int64_t)(in_dim / be) * bs;
+    uint8_t *raw = (uint8_t *)malloc((size_t)row_bytes);
+    float *tmp = (float *)malloc((size_t)be * sizeof(float));
+    if (!raw || !tmp) { free(raw); free(tmp); fclose(f); return -1; }
+    int rc = 0;
+    for (int o = 0; o < row_count; ++o) {
+        int64_t off = data_off + (int64_t)(row_start + o) * row_bytes;
+        if (_fseeki64(f, off, SEEK_SET) != 0) { rc = -3; break; }
+        if (fread(raw, 1, (size_t)row_bytes, f) != (size_t)row_bytes) { rc = -5; break; }
+        double acc = 0.0;
+        if (ggml_type == 0) {
+            const float *rw = (const float *)raw;
+            for (int i = 0; i < in_dim; ++i) acc += (double)rw[i] * (double)x[i];
+        } else {
+            int blocks = in_dim / be;
+            for (int b = 0; b < blocks; ++b) {
+                int got = ku_dequant_block(ggml_type, raw + (size_t)b * bs, tmp);
+                if (got != be) { rc = -6; break; }
+                int base = b * be;
+                for (int j = 0; j < got; ++j) acc += (double)tmp[j] * (double)x[base + j];
+            }
+            if (rc != 0) break;
+        }
+        y[o] = (float)acc;
+    }
+    free(raw); free(tmp); fclose(f);
+    return rc == 0 ? row_count : rc;
+}
+
+int moonku_gguf_gemv_expert(const uint8_t *path, int path_len, int64_t data_off,
+                            int ggml_type, int ne0, int ne1, int expert,
+                            const float *x, float *y) {
+    if (!path || path_len <= 0 || !x || !y || ne0 <= 0 || ne1 <= 0 || expert < 0) return -1;
+    FILE *f = fopen((const char *)path, "rb");
+    if (!f) return -2;
+    int be = 0, bs = 0;
+    if (ggml_type == 0) { be = 1; bs = 4; }
+    else if (ku_block_geom(ggml_type, &be, &bs) != 0) { fclose(f); return -7; }
+    if (ne0 % be != 0) { fclose(f); return -8; }
+    int64_t blocks_per_row = ne0 / be;
+    int64_t blocks_per_slice = blocks_per_row * (int64_t)ne1;
+    int64_t base = data_off + (int64_t)expert * blocks_per_slice * bs;
+    int64_t row_bytes = blocks_per_row * bs;
+    uint8_t *raw = (uint8_t *)malloc((size_t)row_bytes);
+    float *tmp = (float *)malloc((size_t)be * sizeof(float));
+    if (!raw || !tmp) { free(raw); free(tmp); fclose(f); return -1; }
+    int rc = 0;
+    for (int o = 0; o < ne1; ++o) {
+        int64_t off = base + (int64_t)o * row_bytes;
+        if (_fseeki64(f, off, SEEK_SET) != 0) { rc = -3; break; }
+        if (fread(raw, 1, (size_t)row_bytes, f) != (size_t)row_bytes) { rc = -5; break; }
+        double acc = 0.0;
+        if (ggml_type == 0) {
+            const float *rw = (const float *)raw;
+            for (int i = 0; i < ne0; ++i) acc += (double)rw[i] * (double)x[i];
+        } else {
+            for (int b = 0; b < (int)blocks_per_row; ++b) {
+                int got = ku_dequant_block(ggml_type, raw + (size_t)b * bs, tmp);
+                if (got != be) { rc = -6; break; }
+                int basei = b * be;
+                for (int j = 0; j < got; ++j) acc += (double)tmp[j] * (double)x[basei + j];
+            }
+            if (rc != 0) break;
+        }
+        y[o] = (float)acc;
+    }
+    free(raw); free(tmp); fclose(f);
+    return rc == 0 ? ne1 : rc;
+}
+
+/* ---- L37 P1: parallel GPU-staging dequant (row-batched fread + worker pool) ----
+ * The F32 GEMV path dequantizes a row slice into pinned host memory before
+ * uploading it. Single-threaded scalar dequant dominated the qwen4 token time
+ * (~28s/token); rows are independent so a small persistent worker pool splits
+ * them. The raw slice is read in one fseek/fread instead of per-row reads.
+ * The pool is process-global and initialized lazily (MOONKUDA_Q4_THREADS
+ * overrides the thread count, 1 = serial). */
+
+typedef struct {
+    int ggml_type;
+    int rows;
+    int blocks;
+    int be;
+    int bs;
+    int out_dim;
+    int64_t row_bytes;
+    const uint8_t *raw;
+    float *out;
+    int rc;
+} mk_dequant_job;
+
+static int mk_dequant_row(int t, const uint8_t *src, float *dst,
+                          int elems, int blocks, int be, int bs) {
+    if (t == 0) { memcpy(dst, src, (size_t)elems * sizeof(float)); return 0; }
+    if (t == 30) return ku_dequant_bf16(src, dst, elems) == elems ? 0 : -6;
+    if (t == 1) {
+        for (int i = 0; i < elems; ++i)
+            dst[i] = ku_fp16_to_fp32(((const uint16_t *)src)[i]);
+        return 0;
+    }
+#define MK_BLOCK_LOOP(fn) \
+    for (int b = 0; b < blocks; ++b) { \
+        if (fn(src + (size_t)b * bs, dst + (size_t)b * be, be) != be) return -6; \
+    }
+    switch (t) {
+        case 2:  MK_BLOCK_LOOP(ku_dequant_q4_0); break;
+        case 8:  MK_BLOCK_LOOP(ku_dequant_q8_0); break;
+        case 12: MK_BLOCK_LOOP(ku_dequant_q4_k); break;
+        case 14: MK_BLOCK_LOOP(ku_dequant_q6_k); break;
+        case 19: MK_BLOCK_LOOP(ku_dequant_iq1_s); break;
+        case 13: MK_BLOCK_LOOP(ku_dequant_q5_k); break;
+        case 16: MK_BLOCK_LOOP(ku_dequant_iq2_xxs); break;
+        case 17: MK_BLOCK_LOOP(ku_dequant_iq2_xs); break;
+        case 20: MK_BLOCK_LOOP(ku_dequant_iq4_nl); break;
+        case 29: MK_BLOCK_LOOP(ku_dequant_iq1_m); break;
+        default: return -7;
+    }
+#undef MK_BLOCK_LOOP
+    return 0;
+}
+
+static CRITICAL_SECTION mk_pool_cs;
+static CONDITION_VARIABLE mk_pool_cv_work;
+static CONDITION_VARIABLE mk_pool_cv_done;
+static int mk_pool_init = 0;
+static int mk_pool_shutdown = 0;
+static int mk_pool_workers = 0;
+static unsigned long long mk_pool_seq = 0;
+static int mk_pool_pending = 0;
+static mk_dequant_job mk_pool_job;
+
+static DWORD WINAPI mk_pool_worker(LPVOID arg) {
+    int tid = (int)(intptr_t)arg;
+    unsigned long long seen = 0;
+    for (;;) {
+        EnterCriticalSection(&mk_pool_cs);
+        while (!mk_pool_shutdown && mk_pool_seq == seen) {
+            SleepConditionVariableCS(&mk_pool_cv_work, &mk_pool_cs, INFINITE);
+        }
+        if (mk_pool_shutdown) { LeaveCriticalSection(&mk_pool_cs); break; }
+        seen = mk_pool_seq;
+        mk_dequant_job j = mk_pool_job;
+        LeaveCriticalSection(&mk_pool_cs);
+        int stride = mk_pool_workers + 1;
+        int rc = 0;
+        for (int o = tid; o < j.rows; o += stride) {
+            rc = mk_dequant_row(j.ggml_type, j.raw + (int64_t)o * j.row_bytes,
+                                j.out + (int64_t)o * j.out_dim,
+                                j.out_dim, j.blocks, j.be, j.bs);
+            if (rc != 0) break;
+        }
+        EnterCriticalSection(&mk_pool_cs);
+        if (rc != 0 && mk_pool_job.rc == 0) mk_pool_job.rc = rc;
+        mk_pool_pending -= 1;
+        if (mk_pool_pending == 0) WakeConditionVariable(&mk_pool_cv_done);
+        LeaveCriticalSection(&mk_pool_cs);
+    }
+    return 0;
+}
+
+static int mk_pool_ensure(void) {
+    if (mk_pool_init) return mk_pool_workers;
+    InitializeCriticalSection(&mk_pool_cs);
+    InitializeConditionVariable(&mk_pool_cv_work);
+    InitializeConditionVariable(&mk_pool_cv_done);
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    int total = (int)si.dwNumberOfProcessors;
+    const char *env = getenv("MOONKUDA_Q4_THREADS");
+    if (env && env[0]) {
+        int v = atoi(env);
+        if (v >= 1) total = v;
+    }
+    if (total < 1) total = 1;
+    if (total > 32) total = 32;
+    int workers = total - 1;
+    for (int t = 1; t <= workers; ++t) {
+        HANDLE h = CreateThread(NULL, 0, mk_pool_worker, (LPVOID)(intptr_t)t, 0, NULL);
+        if (!h) { workers = t - 1; break; }
+        CloseHandle(h);
+    }
+    mk_pool_workers = workers;
+    mk_pool_init = 1;
+    return mk_pool_workers;
+}
+
+static int mk_dequant_run(const mk_dequant_job *j) {
+    if (j->rows <= 0) return 0;
+    int64_t elems = (int64_t)j->rows * (int64_t)j->out_dim;
+    int workers = (elems >= 262144) ? mk_pool_ensure() : 0;
+    if (workers <= 0) {
+        for (int o = 0; o < j->rows; ++o) {
+            int rc = mk_dequant_row(j->ggml_type, j->raw + (int64_t)o * j->row_bytes,
+                                    j->out + (int64_t)o * j->out_dim,
+                                    j->out_dim, j->blocks, j->be, j->bs);
+            if (rc != 0) return rc;
+        }
+        return 0;
+    }
+    EnterCriticalSection(&mk_pool_cs);
+    mk_pool_job = *j;
+    mk_pool_job.rc = 0;
+    mk_pool_seq += 1;
+    mk_pool_pending = workers;
+    WakeAllConditionVariable(&mk_pool_cv_work);
+    LeaveCriticalSection(&mk_pool_cs);
+    int stride = workers + 1;
+    int main_rc = 0;
+    for (int o = 0; o < j->rows; o += stride) {
+        main_rc = mk_dequant_row(j->ggml_type, j->raw + (int64_t)o * j->row_bytes,
+                                 j->out + (int64_t)o * j->out_dim,
+                                 j->out_dim, j->blocks, j->be, j->bs);
+        if (main_rc != 0) break;
+    }
+    EnterCriticalSection(&mk_pool_cs);
+    if (main_rc != 0 && mk_pool_job.rc == 0) mk_pool_job.rc = main_rc;
+    while (mk_pool_pending > 0) {
+        SleepConditionVariableCS(&mk_pool_cv_done, &mk_pool_cs, INFINITE);
+    }
+    int rc = mk_pool_job.rc;
+    LeaveCriticalSection(&mk_pool_cs);
+    return rc;
+}
+
+static int mk_dequant_run_contig(int t, const uint8_t *raw, float *out, int n) {
+    if (t == 0) { memcpy(out, raw, (size_t)n * sizeof(float)); return 0; }
+    if (t == 30 || t == 1) {
+        int chunk = 32768;
+        int rows = n / chunk;
+        int rem = n % chunk;
+        if (rows > 0) {
+            mk_dequant_job j;
+            j.ggml_type = t; j.rows = rows; j.blocks = chunk;
+            j.be = 1; j.bs = 2; j.out_dim = chunk;
+            j.row_bytes = (int64_t)chunk * 2;
+            j.raw = raw; j.out = out;
+            int rc = mk_dequant_run(&j);
+            if (rc != 0) return rc;
+            raw += (size_t)rows * (size_t)chunk * 2;
+            out += (size_t)rows * (size_t)chunk;
+        }
+        if (rem > 0) {
+            mk_dequant_job j;
+            j.ggml_type = t; j.rows = 1; j.blocks = rem;
+            j.be = 1; j.bs = 2; j.out_dim = rem;
+            j.row_bytes = (int64_t)rem * 2;
+            j.raw = raw; j.out = out;
+            return mk_dequant_run(&j);
+        }
+        return 0;
+    }
+    int be = 0, bs = 0;
+    if (ku_block_geom(t, &be, &bs) != 0) return -7;
+    if (n % be != 0) return -8;
+    int total_blocks = n / be;
+    int bpc = 32768 / be;
+    if (bpc < 1) bpc = 1;
+    int full_rows = total_blocks / bpc;
+    int rem_blocks = total_blocks % bpc;
+    int row_elems = bpc * be;
+    int64_t row_bytes = (int64_t)bpc * bs;
+    if (full_rows > 0) {
+        mk_dequant_job j;
+        j.ggml_type = t; j.rows = full_rows; j.blocks = bpc;
+        j.be = be; j.bs = bs; j.out_dim = row_elems;
+        j.row_bytes = row_bytes;
+        j.raw = raw; j.out = out;
+        int rc = mk_dequant_run(&j);
+        if (rc != 0) return rc;
+    }
+    if (rem_blocks > 0) {
+        mk_dequant_job j;
+        j.ggml_type = t; j.rows = 1; j.blocks = rem_blocks;
+        j.be = be; j.bs = bs; j.out_dim = rem_blocks * be;
+        j.row_bytes = (int64_t)rem_blocks * bs;
+        j.raw = raw + (size_t)full_rows * (size_t)row_bytes;
+        j.out = out + (size_t)full_rows * (size_t)row_elems;
+        return mk_dequant_run(&j);
+    }
+    return 0;
+}
+
+/* IQ lookup tables packed for device upload (L38). Layout:
+ *   +0     iq1s_grid[2048*8]  16384 bytes
+ *   +16384 ksigns_iq2xs[128]  128 bytes
+ *   +16512 iq2xxs_grid[256]   2048 bytes (u64 little-endian per entry)
+ *   +18560 iq2xs_grid[512]    4096 bytes
+ * Total 22656 bytes. */
+int moonku_iq_tables_bytes(void) { return 22656; }
+
+int moonku_iq_tables_fill(uint64_t host_ptr) {
+    if (!host_ptr) return -1;
+    uint8_t *p = (uint8_t *)(uintptr_t)host_ptr;
+    memcpy(p + 0, ku_iq1s_grid, 2048 * 8);
+    memcpy(p + 16384, ku_ksigns_iq2xs, 128);
+    memcpy(p + 16512, ku_iq2xxs_grid, 256 * 8);
+    memcpy(p + 18560, ku_iq2xs_grid, 512 * 8);
+    return 0;
+}
+
+/* Read raw quantized bytes of a selected 3D expert slice into a host
+ * pointer (pinned staging) for the fused device GEMV kernels. Returns 0. */
+int moonku_gguf_raw_expert_ptr(const uint8_t *path, int path_len,
+                               int64_t data_off, int ggml_type, int ne0,
+                               int ne1, int expert, uint64_t out_ptr) {
+    if (!path || path_len <= 0 || !out_ptr || ne0 <= 0 || ne1 <= 0 || expert < 0) return -1;
+    int be = 0, bs = 0;
+    if (ggml_type == 0) { be = 1; bs = 4; }
+    else if (ku_block_geom(ggml_type, &be, &bs) != 0) return -7;
+    if (ne0 % be != 0) return -8;
+    int64_t blocks_per_row = ne0 / be;
+    int64_t blocks_per_slice = blocks_per_row * (int64_t)ne1;
+    int64_t base = data_off + (int64_t)expert * blocks_per_slice * bs;
+    int64_t row_bytes = blocks_per_row * bs;
+    size_t total = (size_t)ne1 * (size_t)row_bytes;
+    FILE *f = mk_fopen_cached(path, path_len);
+    if (!f) return -2;
+    if (_fseeki64(f, base, SEEK_SET) != 0) return -3;
+    if (fread((void *)(uintptr_t)out_ptr, 1, total, f) != total) return -5;
+    return 0;
+}
+
+/* Read raw quantized bytes of a 2D GGUF row range into a host pointer
+ * (pinned staging) for the fused device GEMV kernels. Returns 0. */
+int moonku_gguf_raw_rows_ptr(const uint8_t *path, int path_len,
+                             int64_t data_off, int ggml_type, int in_dim,
+                             int rows_total, int row_start, int row_count,
+                             uint64_t out_ptr) {
+    if (!path || path_len <= 0 || !out_ptr || in_dim <= 0 || row_count <= 0) return -1;
+    if (row_start < 0 || (rows_total > 0 && row_start + row_count > rows_total)) return -1;
+    int be = 0, bs = 0;
+    if (ggml_type == 0) { be = 1; bs = 4; }
+    else if (ku_block_geom(ggml_type, &be, &bs) != 0) return -7;
+    if (in_dim % be != 0) return -8;
+    int64_t row_bytes = (int64_t)(in_dim / be) * bs;
+    int64_t off = data_off + (int64_t)row_start * row_bytes;
+    size_t total = (size_t)row_count * (size_t)row_bytes;
+    FILE *f = mk_fopen_cached(path, path_len);
+    if (!f) return -2;
+    if (_fseeki64(f, off, SEEK_SET) != 0) return -3;
+    if (fread((void *)(uintptr_t)out_ptr, 1, total, f) != total) return -5;
+    return 0;
+}
+
+/* Dequantize a row range of a GGUF 2D tensor into an arbitrary host pointer
+ * (usually a pinned staging buffer) for GPU upload. Returns 0 on success. */
+int moonku_gguf_dequant_rows_ptr(const uint8_t *path, int path_len,
+                                 int64_t data_off, int ggml_type, int in_dim,
+                                 int rows_total, int row_start, int row_count,
+                                 uint64_t out_ptr) {
+    if (!path || path_len <= 0 || !out_ptr || in_dim <= 0 || row_count <= 0) return -1;
+    if (row_start < 0 || (rows_total > 0 && row_start + row_count > rows_total)) return -1;
+    FILE *f = mk_fopen_cached(path, path_len);
+    if (!f) return -2;
+    int be = 0, bs = 0;
+    if (ggml_type == 0) { be = 1; bs = 4; }
+    else if (ku_block_geom(ggml_type, &be, &bs) != 0) return -7;
+    if (in_dim % be != 0) return -8;
+    int64_t row_bytes = (int64_t)(in_dim / be) * bs;
+    int64_t base_off = data_off + (int64_t)row_start * row_bytes;
+    size_t total_raw = (size_t)row_count * (size_t)row_bytes;
+    float *out = (float *)(uintptr_t)out_ptr;
+    if (ggml_type == 0) {
+        if (_fseeki64(f, base_off, SEEK_SET) != 0) return -3;
+        if (fread(out, 1, total_raw, f) != total_raw) return -5;
+        return 0;
+    }
+    uint8_t *raw = (uint8_t *)malloc(total_raw);
+    if (!raw) return -1;
+    if (_fseeki64(f, base_off, SEEK_SET) != 0) { free(raw); return -3; }
+    if (fread(raw, 1, total_raw, f) != total_raw) { free(raw); return -5; }
+    mk_dequant_job j;
+    j.ggml_type = ggml_type;
+    j.rows = row_count;
+    j.blocks = in_dim / be;
+    j.be = be;
+    j.bs = bs;
+    j.out_dim = in_dim;
+    j.row_bytes = row_bytes;
+    j.raw = raw;
+    j.out = out;
+    int rc = mk_dequant_run(&j);
+    free(raw);
+    return rc;
+}
+
+/* Dequantize one 3D expert slice into an arbitrary host pointer. Returns 0. */
+int moonku_gguf_dequant_expert_ptr(const uint8_t *path, int path_len,
+                                   int64_t data_off, int ggml_type, int ne0,
+                                   int ne1, int expert, uint64_t out_ptr) {
+    if (!path || path_len <= 0 || !out_ptr || ne0 <= 0 || ne1 <= 0 || expert < 0) return -1;
+    FILE *f = fopen((const char *)path, "rb");
+    if (!f) return -2;
+    int be = 0, bs = 0;
+    if (ggml_type == 0) { be = 1; bs = 4; }
+    else if (ku_block_geom(ggml_type, &be, &bs) != 0) { fclose(f); return -7; }
+    if (ne0 % be != 0) { fclose(f); return -8; }
+    int64_t blocks_per_row = ne0 / be;
+    int64_t blocks_per_slice = blocks_per_row * (int64_t)ne1;
+    int64_t base = data_off + (int64_t)expert * blocks_per_slice * bs;
+    int64_t row_bytes = blocks_per_row * bs;
+    size_t total_raw = (size_t)ne1 * (size_t)row_bytes;
+    float *out = (float *)(uintptr_t)out_ptr;
+    if (ggml_type == 0) {
+        if (_fseeki64(f, base, SEEK_SET) != 0) { fclose(f); return -3; }
+        if (fread(out, 1, total_raw, f) != total_raw) { fclose(f); return -5; }
+        fclose(f);
+        return 0;
+    }
+    uint8_t *raw = (uint8_t *)malloc(total_raw);
+    if (!raw) { fclose(f); return -1; }
+    if (_fseeki64(f, base, SEEK_SET) != 0) { free(raw); fclose(f); return -3; }
+    if (fread(raw, 1, total_raw, f) != total_raw) { free(raw); fclose(f); return -5; }
+    fclose(f);
+    mk_dequant_job j;
+    j.ggml_type = ggml_type;
+    j.rows = ne1;
+    j.blocks = (int)blocks_per_row;
+    j.be = be;
+    j.bs = bs;
+    j.out_dim = ne0;
+    j.row_bytes = row_bytes;
+    j.raw = raw;
+    j.out = out;
+    int rc = mk_dequant_run(&j);
+    free(raw);
+    return rc;
+}
+
 int64_t moonku_time_ms(void) {
 #if defined(_WIN32)
     return (int64_t)GetTickCount64();
 #else
     return 0;
 #endif
+}
+
+int64_t moonku_time_us(void) {
+#if defined(_WIN32)
+    static LARGE_INTEGER freq;
+    static int freq_init = 0;
+    if (!freq_init) { QueryPerformanceFrequency(&freq); freq_init = 1; }
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    return (int64_t)((now.QuadPart * 1000000LL) / freq.QuadPart);
+#else
+    return 0;
+#endif
+}
+
+/* ---- L28: Windows host async block layer for cold KV pages ----
+ * A block store owns a flat file of fixed-size aligned blocks (default 4 KiB,
+ * the MFlashKV page unit) and a small pool of pre-allocated buffers. Worker
+ * threads do boundary-aligned FILE_FLAG_NO_BUFFERING ReadFile/WriteFile, so
+ * the MoonBit side can post descriptors and keep working. Buffers can be
+ * CUDA pinned (pinned=1: the caller may issue H2D straight from the slot) or
+ * plain VirtualAlloc (pinned=0: block-layer tests need no GPU/driver).
+ *
+ * Slot state machine: 0 free -> 4 claimed -> 1 pending -> 2 ready / -1 error
+ * -> 0 free (release). Claim/release/submit are the only mutations from the
+ * MoonBit side; I/O threads only touch the queue and final state. */
+#define MKB_BLOCK_BYTES 4096
+#define MKB_MAX_BLOCK 4194304
+#define MKB_MAX_SLOTS 256
+#define MKB_MAX_JOBS 4096
+#define MKB_MAX_STORES 8
+#define MKB_MAX_WORKERS 4
+
+typedef struct {
+    volatile LONG valid;
+    LONG op; /* 0 read, 1 write */
+    int slot;
+    int64_t block_id;
+} mkb_job_t;
+
+static int mkb_path_to_wide(const uint8_t *s, int len, wchar_t *out, int cap) {
+    if (!s || len <= 0 || !out || cap <= 1) return -1;
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                                (const char *)s, len, out, cap - 1);
+    if (n <= 0)
+        n = MultiByteToWideChar(CP_UTF8, 0, (const char *)s, len, out, cap - 1);
+    if (n <= 0) return -1;
+    out[n] = 0;
+    return n;
+}
+
+typedef struct {
+    volatile LONG quit;
+    int nworkers;
+    HANDLE th[MKB_MAX_WORKERS];
+    CRITICAL_SECTION cs;
+    CONDITION_VARIABLE cv;
+    CONDITION_VARIABLE done_cv;
+    int64_t head, tail;
+    mkb_job_t jobs[MKB_MAX_JOBS];
+    int nslots;
+    int block_bytes;
+    int pinned;
+    wchar_t wpath[32768];
+    void *buf[MKB_MAX_SLOTS];
+    volatile LONG state[MKB_MAX_SLOTS];
+    volatile LONG free_pending[MKB_MAX_SLOTS];
+    int64_t blocks;
+} mkb_store_t;
+
+static mkb_store_t *g_mkb[MKB_MAX_STORES];
+
+static mkb_store_t *mkb_get(int64_t h) {
+    int idx = (int)(h / 1000) - 1;
+    if (idx < 0 || idx >= MKB_MAX_STORES) return NULL;
+    mkb_store_t *r = g_mkb[idx];
+    if (!r || r == (mkb_store_t *)1) return NULL;
+    return r;
+}
+
+static void mkb_free_buf(mkb_store_t *r, void *p) {
+    if (!p) return;
+    if (r->pinned) {
+        if (p_cuMemFreeHost) p_cuMemFreeHost(p);
+    } else {
+        VirtualFree(p, 0, MEM_RELEASE);
+    }
+}
+
+static DWORD WINAPI mkb_worker(LPVOID arg) {
+    mkb_store_t *r = (mkb_store_t *)arg;
+    HANDLE f = CreateFileW(r->wpath, GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_ALWAYS, FILE_FLAG_NO_BUFFERING, NULL);
+    for (;;) {
+        mkb_job_t job;
+        int found = 0;
+        EnterCriticalSection(&r->cs);
+        for (;;) {
+            if (r->quit) { LeaveCriticalSection(&r->cs); goto done; }
+            while (r->head < r->tail) {
+                mkb_job_t *j = &r->jobs[r->head % MKB_MAX_JOBS];
+                if (j->valid) {
+                    job = *j;
+                    j->valid = 0;
+                    r->head++;
+                    found = 1;
+                    break;
+                }
+                r->head++;
+            }
+            if (found) break;
+            /* SleepConditionVariableCS releases/reacquires r->cs atomically;
+             * the lock must be held on entry. */
+            SleepConditionVariableCS(&r->cv, &r->cs, 20);
+        }
+        LeaveCriticalSection(&r->cs);
+        int ok = 0;
+        if (f != INVALID_HANDLE_VALUE) {
+            LARGE_INTEGER li;
+            li.QuadPart = job.block_id * (int64_t)r->block_bytes;
+            DWORD got = 0;
+            if (SetFilePointerEx(f, li, NULL, FILE_BEGIN)) {
+                if (job.op == 0) {
+                    ok = ReadFile(f, r->buf[job.slot], (DWORD)r->block_bytes,
+                                  &got, NULL)
+                         && got == (DWORD)r->block_bytes;
+                } else {
+                    ok = WriteFile(f, r->buf[job.slot], (DWORD)r->block_bytes,
+                                   &got, NULL)
+                         && got == (DWORD)r->block_bytes;
+                    if (ok) {
+                        EnterCriticalSection(&r->cs);
+                        if (job.block_id + 1 > r->blocks)
+                            r->blocks = job.block_id + 1;
+                        LeaveCriticalSection(&r->cs);
+                    }
+                }
+            }
+        }
+        EnterCriticalSection(&r->cs);
+        MemoryBarrier();
+        if (r->free_pending[job.slot]) {
+            r->free_pending[job.slot] = 0;
+            r->state[job.slot] = 0;
+        } else {
+            r->state[job.slot] = ok ? 2 : -1;
+        }
+        WakeAllConditionVariable(&r->done_cv);
+        LeaveCriticalSection(&r->cs);
+    }
+done:
+    if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+    return 0;
+}
+
+/* Open/create a flat block file. ptrs_out receives nslots aligned buffer
+ * addresses (the caller may issue H2D from them when pinned=1). */
+int64_t moonku_block_open(const uint8_t *path, int path_len, int nslots,
+                          int block_bytes, int nworkers, int pinned,
+                          int truncate, uint64_t *ptrs_out) {
+    if (!path || path_len <= 0 || path_len >= 32768 || !ptrs_out) return -1;
+    if (nslots <= 0 || nslots > MKB_MAX_SLOTS) return -1;
+    if (block_bytes < MKB_BLOCK_BYTES || block_bytes > MKB_MAX_BLOCK
+        || (block_bytes % MKB_BLOCK_BYTES) != 0) return -1;
+    if (nworkers < 1 || nworkers > MKB_MAX_WORKERS) return -1;
+    if (pinned && !p_cuMemHostAlloc) return -996;
+    int rid = -1;
+    for (int i = 0; i < MKB_MAX_STORES; i++) {
+        if (!g_mkb[i]) { g_mkb[i] = (mkb_store_t *)1; rid = i; break; }
+    }
+    if (rid < 0) return -2;
+    mkb_store_t *r = (mkb_store_t *)calloc(1, sizeof(*r));
+    if (!r) { g_mkb[rid] = NULL; return -2; }
+    if (mkb_path_to_wide(path, path_len, r->wpath, 32768) < 0) {
+        free(r);
+        g_mkb[rid] = NULL;
+        return -7;
+    }
+    r->nslots = nslots;
+    r->block_bytes = block_bytes;
+    r->pinned = pinned ? 1 : 0;
+    r->nworkers = nworkers;
+    InitializeCriticalSection(&r->cs);
+    InitializeConditionVariable(&r->cv);
+    InitializeConditionVariable(&r->done_cv);
+    HANDLE f = CreateFileW(r->wpath, GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           truncate == 1 ? CREATE_ALWAYS
+                                         : (truncate == 2 ? OPEN_EXISTING
+                                                          : OPEN_ALWAYS),
+                           FILE_FLAG_NO_BUFFERING, NULL);
+    if (f == INVALID_HANDLE_VALUE) {
+        DeleteCriticalSection(&r->cs);
+        free(r);
+        g_mkb[rid] = NULL;
+        return -4;
+    }
+    LARGE_INTEGER sz;
+    if (!GetFileSizeEx(f, &sz)) {
+        CloseHandle(f);
+        DeleteCriticalSection(&r->cs);
+        free(r);
+        g_mkb[rid] = NULL;
+        return -5;
+    }
+    CloseHandle(f);
+    if (truncate == 1) {
+        r->blocks = 0;
+    } else {
+        if (sz.QuadPart < 0 || (sz.QuadPart % block_bytes) != 0) {
+            DeleteCriticalSection(&r->cs);
+            free(r);
+            g_mkb[rid] = NULL;
+            return -6;
+        }
+        r->blocks = sz.QuadPart / block_bytes;
+    }
+    for (int i = 0; i < nslots; i++) {
+        void *bp = NULL;
+        if (pinned) {
+            if (p_cuMemHostAlloc(&bp, (size_t)block_bytes, 0x01) != 0 || !bp) {
+                for (int j = 0; j < i; j++) mkb_free_buf(r, r->buf[j]);
+                DeleteCriticalSection(&r->cs);
+                free(r);
+                g_mkb[rid] = NULL;
+                return -3;
+            }
+        } else {
+            bp = VirtualAlloc(NULL, (SIZE_T)block_bytes,
+                              MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (!bp) {
+                for (int j = 0; j < i; j++) mkb_free_buf(r, r->buf[j]);
+                DeleteCriticalSection(&r->cs);
+                free(r);
+                g_mkb[rid] = NULL;
+                return -3;
+            }
+        }
+        r->buf[i] = bp;
+        r->state[i] = 0;
+        ptrs_out[i] = (uint64_t)(uintptr_t)bp;
+    }
+    for (int t = 0; t < nworkers; t++) {
+        r->th[t] = CreateThread(NULL, 0, mkb_worker, r, 0, NULL);
+        if (!r->th[t]) {
+            r->quit = 1;
+            WakeAllConditionVariable(&r->cv);
+            for (int k = 0; k < t; k++) {
+                if (r->th[k]) {
+                    WaitForSingleObject(r->th[k], INFINITE);
+                    CloseHandle(r->th[k]);
+                }
+            }
+            for (int i = 0; i < nslots; i++) mkb_free_buf(r, r->buf[i]);
+            DeleteCriticalSection(&r->cs);
+            free(r);
+            g_mkb[rid] = NULL;
+            return -4;
+        }
+    }
+    g_mkb[rid] = r;
+    return (int64_t)(rid + 1) * 1000;
+}
+
+int moonku_block_claim(int64_t h) {
+    mkb_store_t *r = mkb_get(h);
+    if (!r) return -2;
+    EnterCriticalSection(&r->cs);
+    for (int i = 0; i < r->nslots; i++) {
+        if (r->state[i] == 0) {
+            r->free_pending[i] = 0;
+            r->state[i] = 4;
+            LeaveCriticalSection(&r->cs);
+            MemoryBarrier();
+            return i;
+        }
+    }
+    LeaveCriticalSection(&r->cs);
+    return -1;
+}
+
+/* op: 0 read, 1 write. The slot must have been claimed first. */
+int moonku_block_submit(int64_t h, int slot, int op, int64_t block_id) {
+    mkb_store_t *r = mkb_get(h);
+    if (!r || slot < 0 || slot >= r->nslots) return -1;
+    if (op != 0 && op != 1) return -1;
+    if (block_id < 0) return -1;
+    if (block_id > (int64_t)0x7fffffffffffffffLL / r->block_bytes) return -1;
+    EnterCriticalSection(&r->cs);
+    if (r->state[slot] != 4) { LeaveCriticalSection(&r->cs); return -2; }
+    if (r->tail - r->head >= MKB_MAX_JOBS) {
+        LeaveCriticalSection(&r->cs);
+        return -3;
+    }
+    mkb_job_t *j = &r->jobs[r->tail % MKB_MAX_JOBS];
+    j->op = op;
+    j->slot = slot;
+    j->block_id = block_id;
+    MemoryBarrier();
+    j->valid = 1;
+    r->state[slot] = 1;
+    r->tail++;
+    WakeAllConditionVariable(&r->cv);
+    LeaveCriticalSection(&r->cs);
+    return 0;
+}
+
+/* 0 free, 1 pending, 2 ready, -1 error, 4 claimed; -2 invalid handle/slot */
+int moonku_block_state(int64_t h, int slot) {
+    mkb_store_t *r = mkb_get(h);
+    if (!r || slot < 0 || slot >= r->nslots) return -2;
+    MemoryBarrier();
+    return (int)r->state[slot];
+}
+
+/* Wait until a submitted slot reaches 2 (ready) or -1 (error).
+ * Returns 2, -1, -2 (not submitted/invalid), -3 (timeout). */
+int moonku_block_wait(int64_t h, int slot, int timeout_ms) {
+    mkb_store_t *r = mkb_get(h);
+    if (!r || slot < 0 || slot >= r->nslots) return -2;
+    ULONGLONG start = GetTickCount64();
+    EnterCriticalSection(&r->cs);
+    for (;;) {
+        MemoryBarrier();
+        LONG st = r->state[slot];
+        if (st == 2 || st == -1) {
+            LeaveCriticalSection(&r->cs);
+            return (int)st;
+        }
+        if (st == 0 || st == 4) {
+            LeaveCriticalSection(&r->cs);
+            return -2;
+        }
+        if (timeout_ms >= 0) {
+            ULONGLONG elapsed = GetTickCount64() - start;
+            if (elapsed >= (ULONGLONG)timeout_ms) {
+                LeaveCriticalSection(&r->cs);
+                return -3;
+            }
+            DWORD remain = (DWORD)((ULONGLONG)timeout_ms - elapsed);
+            /* Holds r->cs: no missed wake vs worker's state update. */
+            SleepConditionVariableCS(&r->done_cv, &r->cs, remain);
+        } else {
+            SleepConditionVariableCS(&r->done_cv, &r->cs, INFINITE);
+        }
+    }
+}
+
+/* Atomic file delete (snapshot cleanup). Missing file is not an error. */
+int moonku_file_delete(const uint8_t *path, int path_len) {
+    if (!path || path_len <= 0 || path_len >= 32768) return -1;
+    wchar_t *w = mkb_utf8_dup(path, path_len);
+    if (!w) return -1;
+    BOOL ok = DeleteFileW(w);
+    DWORD e = GetLastError();
+    free(w);
+    if (ok) return 0;
+    if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) return 0;
+    return -2;
+}
+
+uint64_t moonku_block_ptr(int64_t h, int slot) {
+    mkb_store_t *r = mkb_get(h);
+    if (!r || slot < 0 || slot >= r->nslots) return 0;
+    return (uint64_t)(uintptr_t)r->buf[slot];
+}
+
+/* Release a slot back to free. A pending slot is released automatically
+ * when its in-flight I/O completes, so a wait timeout never leaks a slot. */
+int moonku_block_release(int64_t h, int slot) {
+    mkb_store_t *r = mkb_get(h);
+    if (!r || slot < 0 || slot >= r->nslots) return -2;
+    EnterCriticalSection(&r->cs);
+    if (r->state[slot] == 1) {
+        r->free_pending[slot] = 1;
+        LeaveCriticalSection(&r->cs);
+        return 0;
+    }
+    r->free_pending[slot] = 0;
+    r->state[slot] = 0;
+    MemoryBarrier();
+    LeaveCriticalSection(&r->cs);
+    return 0;
+}
+
+int64_t moonku_block_count(int64_t h) {
+    mkb_store_t *r = mkb_get(h);
+    if (!r) return -2;
+    EnterCriticalSection(&r->cs);
+    int64_t n = r->blocks;
+    LeaveCriticalSection(&r->cs);
+    return n;
+}
+
+int moonku_block_copy_in(int64_t h, int slot, const uint8_t *src, int len) {
+    mkb_store_t *r = mkb_get(h);
+    if (!r || slot < 0 || slot >= r->nslots || !src) return -1;
+    if (len <= 0 || len > r->block_bytes) return -1;
+    memcpy(r->buf[slot], src, (size_t)len);
+    return len;
+}
+
+int moonku_block_copy_out(int64_t h, int slot, uint8_t *dst, int len) {
+    mkb_store_t *r = mkb_get(h);
+    if (!r || slot < 0 || slot >= r->nslots || !dst) return -1;
+    if (len <= 0 || len > r->block_bytes) return -1;
+    memcpy(dst, r->buf[slot], (size_t)len);
+    return len;
+}
+
+int moonku_block_zero_slot(int64_t h, int slot) {
+    mkb_store_t *r = mkb_get(h);
+    if (!r || slot < 0 || slot >= r->nslots) return -1;
+    memset(r->buf[slot], 0, (size_t)r->block_bytes);
+    return 0;
+}
+
+int moonku_block_flush(int64_t h) {
+    mkb_store_t *r = mkb_get(h);
+    if (!r) return -2;
+    HANDLE f = CreateFileW(r->wpath, GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, NULL);
+    if (f == INVALID_HANDLE_VALUE) return -4;
+    BOOL ok = FlushFileBuffers(f);
+    CloseHandle(f);
+    return ok ? 0 : -5;
+}
+
+int moonku_block_close(int64_t h, int remove_file) {
+    int idx = (int)(h / 1000) - 1;
+    if (idx < 0 || idx >= MKB_MAX_STORES) return -1;
+    mkb_store_t *r = g_mkb[idx];
+    if (!r || r == (mkb_store_t *)1) return -1;
+    HANDLE f = CreateFileW(r->wpath, GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, NULL);
+    if (f != INVALID_HANDLE_VALUE) {
+        FlushFileBuffers(f);
+        CloseHandle(f);
+    }
+    EnterCriticalSection(&r->cs);
+    r->quit = 1;
+    WakeAllConditionVariable(&r->cv);
+    LeaveCriticalSection(&r->cs);
+    for (int t = 0; t < r->nworkers; t++) {
+        if (r->th[t]) {
+            WaitForSingleObject(r->th[t], INFINITE);
+            CloseHandle(r->th[t]);
+        }
+    }
+    for (int i = 0; i < r->nslots; i++) mkb_free_buf(r, r->buf[i]);
+    DeleteCriticalSection(&r->cs);
+    g_mkb[idx] = NULL;
+    if (remove_file) DeleteFileW(r->wpath);
+    free(r);
+    return 0;
+}
+
+/* Atomic D2H into an arbitrary host pointer (usually a block slot at a
+ * pinned address) for hot-page writeback without an intermediate array. */
+int moonku_cu_memcpy_d2h_ptr(uint64_t dst, uint64_t src, size_t bytes) {
+    if (!p_cuMemcpyDtoH_v2) return -996;
+    if (!dst || !src) return -1;
+    return p_cuMemcpyDtoH_v2((void *)(uintptr_t)dst,
+                             (const void *)(uintptr_t)src, bytes);
 }

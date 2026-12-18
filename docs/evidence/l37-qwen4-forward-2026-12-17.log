@@ -1,0 +1,61 @@
+# L37 — qwen4exp（Qwen4-35B-A3B）端到端前向验收证据
+日期: 2026-12-17
+蓝图: docs/blueprints/L37-qwen4exp-forward.md
+模型: qwen4-35b-a3b-iq1s 两分片（shard1 GIDX qwen4-exp.gidx + shard2 PLE 表）
+
+## 1. 实现
+- 新增 `src/qwen4_forward.mbt`：host FP32 40 层 trunk 前向
+  - HC 4 流宽残差 hc_attn/hc_ffn + final output_hc 混合器；
+  - layer 1 PLE（shard2 大表按行反量化 16×128，conv history 9×8192）；
+  - 30 个 SSM 层（qwen4 sigmoid 输出门；无 qwen35 内部 residual/FFN）；
+  - 10 个全注意力层（pos<kpool=4 的 QSA tail dense 窗口，KV cache）；
+  - MoE softmax 256 → top-8（norm_w 归一化）+ shared expert + sigmoid shared gate；
+  - output.weight 分块 LM head、逐层 RMS/有限性诊断；CLI `q4full <gidx> <tok>`。
+- `ffi/moonkuda_stub.c` 新增 `moonku_gguf_gemv_rows` / `moonku_gguf_gemv_expert`：
+  直接按 GGUF 量化行/专家切片反量化并做点积，不物化 FP32 权重张量。
+- `src/selfcheck.mbt`：qwen4 C3-REPLAY（专家切片逐位重放）、
+  C4-ROUTE（softmax top-8 两 probe 区分/权重归一）、C5-FORWARD（token 1/2
+  真实前向 finite/RMS/区分）分支落地。
+- blk.40 MTP/nextn 块经 `nextn.eh_proj` 识别并排除出主前向（trunk=40）。
+
+## 2. q4full 实测（host FP32，release/debug=native debug 构建）
+命令: `./_build/native/debug/build/src/src.exe q4full docs/evidence/moonkuda/weights/qwen4-exp.gidx 1`
+MODEL: arch=qwen4exp trunk=40 dim=2048 experts=256/8 vocab=248320 ple=1 kpool=4
+Q4 LAYER-RMS: l0=0.052430432 l4=0.07531183 l8=0.12286061 l12=0.27394357 l16=0.30349156 l20=0.30676836 l24=0.35452905 l28=0.4559422 l32=0.5758169 l36=1.0736771 l39=1.225422
+Q4 HIDDEN: finite=true rms=1.8035547 top10=[1, 220, 13, 63, 332, 487, 83, 294, 2, 510]
+Q4 FULL: PASS ms=34172
+
+命令: `src.exe q4full ...qwen4-exp.gidx 2`
+Q4 LAYER-RMS: l0=0.08118501 l4=0.2737782 l8=0.31758615 l12=0.4808788 l16=0.5036265 l20=0.51234835 l24=0.5431954 l28=0.59583944 l32=3.0519316 l36=2.911241 l39=3.029757
+Q4 HIDDEN: finite=true rms=1.8552368 top10=[12, 198, 6, 2, 11668, 504, 19, 24, 41982, 46701]
+Q4 FULL: PASS ms=34360
+
+- 两个 token 的 hidden/logits 全有限、RMS 有界（1.80/1.86），top10 有区分度。
+- 耗时约 34.2–34.4 s/token（host FP32 基线，仅记录，不设门槛）。
+
+## 3. selfcheck qwen4exp（C1–C5）
+命令: `src.exe selfcheck docs/evidence/moonkuda/weights/qwen4-exp.gidx`
+SC C1-META: PASS | arch=qwen4exp layers=41 dim=2048 heads=16/2 vocab=248320 experts=256/8
+SC C1-HCPLE: PASS | hc=4/256 ple_layer=1 ngram=3 k=4 heads=16 offs=16 mult=3
+SC C2-DIMS: PASS | emb=true attn3=true exps=true rope=true(32*2=64/256) idx=true ssm=true ple=true
+SC C3-REPLAY: PASS | elems=1048576 bit_identical=true finite=true nonzero=1048576
+SC C4-ROUTE: PASS | top-8 finite=true distinct=true sumA=1 sumB=1 expertsA=[32, 210, 54, 99, 241, 102, 141, 246]
+SC C5-FORWARD: PASS | tokenA finite=true rms=1.8035547 tokenB finite=true rms=1.8552368 split=true
+SELF-CONTRACT: PASS
+SELFCHECK: PASS
+
+## 4. 轻量单测
+命令: `moon test --target native -f "*L37*"`
+- L37 Q4 config：trunk=40、10 attention + 30 SSM、PLE shard2 表可用、kpool=4 PASS
+- L37 Q4 router：top-8 数量/范围/两 probe 不同/权重和=1 PASS
+（2/2）
+
+## 5. 门禁
+- `moon check --target native --deny-warn`：exit 0
+- `moon build --target native`：exit 0
+- `moon test --target native`：**Total tests: 146, passed: 146, failed: 0**
+- 确定性重复：再次运行 `q4full ...qwen4-exp.gidx 1`：
+  Q4 HIDDEN: finite=true rms=1.8035547 top10=[1, 220, 13, 63, 332, 487, 83, 294, 2, 510]
+  Q4 FULL: PASS ms=34328（与首次逐项一致）
+- 已知边界：QSA 长上下文 indexer/pooled-key 选择尚未实现，`pos >= kpool=4`
+  的前向显式返回错误；MTP blk.40 不参与；速度为 host FP32 基线。

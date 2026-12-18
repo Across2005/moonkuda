@@ -43,16 +43,17 @@ pub struct WeightPlane {
   mut tier0_bytes : Int64
   ///| Tier 1: device LRU of expert slices.
   mut tier1 : Map[String, PlaneEntry]
-  ///| Tier 1 byte budget.
-  tier1_budget : Int
+  ///| Tier 1 byte budget (mutable: re-sized after Tier 0 residency,
+  ///| L27-S0(c) dynamic pool budget).
+  mut tier1_budget : Int64
   ///| Tier 1 byte counter.
-  mut tier1_bytes : Int
+  mut tier1_bytes : Int64
   ///| Tier 2: host RAM LRU of expert slices.
   mut tier2 : Map[String, PlaneEntry]
   ///| Tier 2 byte budget.
-  tier2_budget : Int
+  tier2_budget : Int64
   ///| Tier 2 byte counter.
-  mut tier2_bytes : Int
+  mut tier2_bytes : Int64
   ///| Optional slot ring backing Tier 1 (P2-3b): when attached, the device
   ///| side of every Tier 1 entry is a preallocated slot, so the transfer
   ///| window contains no device allocation at all.
@@ -80,15 +81,28 @@ pub struct WeightPlane {
 
 ///| Create a plane with the given Tier 1 / Tier 2 byte budgets.
 pub fn plane_new(tier1_budget : Int, tier2_budget : Int) -> WeightPlane {
+  plane_new64(tier1_budget.to_int64(), tier2_budget.to_int64())
+}
+
+///| Resize the Tier 1 byte budget after construction (L27-S0(c): the
+///| forward build measures real free VRAM once Tier 0 is resident, then
+///| hands the pool its final size). Admission only grows lazily, so a
+///| smaller budget never invalidates already-resident slices.
+pub fn plane_set_tier1_budget(p : WeightPlane, bytes : Int64) -> Unit {
+  p.tier1_budget = if bytes > 0L { bytes } else { 0L }
+}
+
+///| Int64-budget variant (L25-P6): pools above 2 GiB need it.
+pub fn plane_new64(tier1_budget : Int64, tier2_budget : Int64) -> WeightPlane {
   {
     tier0: Map([], capacity=64),
     tier0_bytes: 0L,
     tier1: Map([], capacity=256),
     tier1_budget: tier1_budget,
-    tier1_bytes: 0,
+    tier1_bytes: 0L,
     tier2: Map([], capacity=256),
     tier2_budget: tier2_budget,
-    tier2_bytes: 0,
+    tier2_bytes: 0L,
     ring: None,
     tick: 0,
     hits1: 0,
@@ -119,12 +133,12 @@ pub fn plane_preload_tier2(p : WeightPlane, key : String,
                            bytes : FixedArray[Byte]) -> Unit {
   p.tick = p.tick + 1
   let n = bytes.length()
-  while p.tier2_bytes + n > p.tier2_budget {
+  while p.tier2_bytes + n.to_int64() > p.tier2_budget {
     let (victim, vbytes) = plane_evict_tier2(p)
     if victim == "" { break }
     ignore(vbytes)
   }
-  if p.tier2_bytes + n <= p.tier2_budget {
+  if p.tier2_bytes + n.to_int64() <= p.tier2_budget {
     let pres = pinned_alloc(n.to_int64(), 0U, FixedArray::make(1, 0UL))
   guard pres is Ok(ph) else { return }
   if pinned_write(ph, bytes, n.to_int64()) != 0 {
@@ -132,7 +146,7 @@ pub fn plane_preload_tier2(p : WeightPlane, key : String,
     return
   }
   p.tier2.set(key, { dev: 0UL, pinned: ph, bytes: n, tick: p.tick })
-    p.tier2_bytes = p.tier2_bytes + n
+    p.tier2_bytes = p.tier2_bytes + n.to_int64()
   }
 }
 
@@ -213,13 +227,13 @@ fn plane_lru_take_warm(p : WeightPlane, m : Map[String, PlaneEntry],
 pub fn plane_evict_tier1(p : WeightPlane) -> (String, Int) {
   let (victim, eo) =
     if p.warm {
-      plane_lru_take_warm(p, p.tier1, p.tier1_budget.to_int64() * 75L / 100L)
+      plane_lru_take_warm(p, p.tier1, p.tier1_budget * 75L / 100L)
     } else {
       plane_lru_take(p.tier1)
     }
   match eo {
     Some(e) => {
-      p.tier1_bytes = p.tier1_bytes - e.bytes
+      p.tier1_bytes = p.tier1_bytes - e.bytes.to_int64()
       p.evictions = p.evictions + 1
       (victim, e.bytes)
     }
@@ -233,14 +247,14 @@ pub fn plane_evict_tier1(p : WeightPlane) -> (String, Int) {
 fn plane_evict_tier1_free(p : WeightPlane) -> (String, Int) {
   let (victim, eo) =
     if p.warm {
-      plane_lru_take_warm(p, p.tier1, p.tier1_budget.to_int64() * 75L / 100L)
+      plane_lru_take_warm(p, p.tier1, p.tier1_budget * 75L / 100L)
     } else {
       plane_lru_take(p.tier1)
     }
   match eo {
     Some(e) => {
       if e.dev != 0UL { ignore(dev_free(e.dev)) }
-      p.tier1_bytes = p.tier1_bytes - e.bytes
+      p.tier1_bytes = p.tier1_bytes - e.bytes.to_int64()
       p.evictions = p.evictions + 1
       (victim, e.bytes)
     }
@@ -258,7 +272,7 @@ pub fn plane_evict_tier2(p : WeightPlane) -> (String, Int) {
   match eo {
     Some(e) => {
       if e.pinned != 0UL { ignore(pinned_release(e.pinned)) }
-      p.tier2_bytes = p.tier2_bytes - e.bytes
+      p.tier2_bytes = p.tier2_bytes - e.bytes.to_int64()
       p.evictions = p.evictions + 1
       (victim, e.bytes)
     }
@@ -279,7 +293,7 @@ pub fn plane_fetch_expert(p : WeightPlane, path : String, key : String,
   // L22 guard: a slice larger than the device cache budget could not be
   // tracked after admission (returned untracked, never evicted/freed — an
   // orphaned device buffer). Reject early instead.
-  if slice_bytes > p.tier1_budget {
+  if slice_bytes.to_int64() > p.tier1_budget {
     return Err(Unsupported("expert slice exceeds tier1 budget: " + key))
   }
   p.tick = p.tick + 1
@@ -359,12 +373,12 @@ pub fn plane_fetch_expert(p : WeightPlane, path : String, key : String,
       }
       src_bytes = buf
       // tier 2 admission with eviction
-      while p.tier2_bytes + slice_bytes > p.tier2_budget {
+      while p.tier2_bytes + slice_bytes.to_int64() > p.tier2_budget {
         let (victim, vbytes) = plane_evict_tier2(p)
         if victim == "" { break }
         ignore(vbytes)
       }
-      if p.tier2_bytes + slice_bytes <= p.tier2_budget {
+      if p.tier2_bytes + slice_bytes.to_int64() <= p.tier2_budget {
         let pres = pinned_alloc(slice_bytes.to_int64(), 0U, FixedArray::make(1, 0UL))
         guard pres is Ok(ph) else { return Err(Unsupported("tier2 pinned alloc failed")) }
         if pinned_write(ph, buf, slice_bytes.to_int64()) != 0 {
@@ -373,7 +387,7 @@ pub fn plane_fetch_expert(p : WeightPlane, path : String, key : String,
         }
         src_pin = ph
         p.tier2.set(key, { dev: 0UL, pinned: ph, bytes: slice_bytes, tick: p.tick })
-        p.tier2_bytes = p.tier2_bytes + slice_bytes
+        p.tier2_bytes = p.tier2_bytes + slice_bytes.to_int64()
       }
       }
     }
@@ -399,7 +413,7 @@ pub fn plane_fetch_expert(p : WeightPlane, path : String, key : String,
           }
           match eo {
             Some(e) => {
-              p.tier1_bytes = p.tier1_bytes - e.bytes
+              p.tier1_bytes = p.tier1_bytes - e.bytes.to_int64()
               p.evictions = p.evictions + 1
             }
             None => ()
@@ -426,10 +440,21 @@ pub fn plane_fetch_expert(p : WeightPlane, path : String, key : String,
       if src_slot >= 0 { ignore(@ffi.moonku_reader_sent(p.reader, src_slot)) }
       ring.owner.set(slot_idx, key)
       p.tier1.set(key, { dev: dst, pinned: 0UL, bytes: slice_bytes, tick: p.tick })
-      p.tier1_bytes = p.tier1_bytes + slice_bytes
+      p.tier1_bytes = p.tier1_bytes + slice_bytes.to_int64()
       Ok(dst)
     }
     None => {
+      // Reserve budget BEFORE allocating or enqueueing H2D: evicting first
+      // means a failed admission never allocates an untracked device buffer
+      // and never frees a buffer with an async copy still pointing at it.
+      while p.tier1_bytes + slice_bytes.to_int64() > p.tier1_budget {
+        let (victim, vbytes) = plane_evict_tier1_free(p)
+        if victim == "" { break }
+        ignore(vbytes)
+      }
+      if p.tier1_bytes + slice_bytes.to_int64() > p.tier1_budget {
+        return Err(Unsupported("tier1 budget exhausted, no eviction room: " + key))
+      }
       let out = FixedArray::make(1, 0UL)
       if dev_alloc(slice_bytes.to_int64(), out) != 0 {
         return Err(Unsupported("expert slice device alloc failed: " + key))
@@ -439,15 +464,8 @@ pub fn plane_fetch_expert(p : WeightPlane, path : String, key : String,
         return Err(Unsupported("expert slice H2D failed"))
       }
       if src_slot >= 0 { ignore(@ffi.moonku_reader_sent(p.reader, src_slot)) }
-      while p.tier1_bytes + slice_bytes > p.tier1_budget {
-        let (victim, vbytes) = plane_evict_tier1_free(p)
-        if victim == "" { break }
-        ignore(vbytes)
-      }
-      if p.tier1_bytes + slice_bytes <= p.tier1_budget {
-        p.tier1.set(key, { dev: out[0], pinned: 0UL, bytes: slice_bytes, tick: p.tick })
-        p.tier1_bytes = p.tier1_bytes + slice_bytes
-      }
+      p.tier1.set(key, { dev: out[0], pinned: 0UL, bytes: slice_bytes, tick: p.tick })
+      p.tier1_bytes = p.tier1_bytes + slice_bytes.to_int64()
       Ok(out[0])
     }
   }
@@ -474,9 +492,9 @@ pub fn plane_free(p : WeightPlane) -> Unit {
     if e.pinned != 0UL { ignore(pinned_release(e.pinned)) }
   }
   p.tier1 = Map([], capacity=16)
-  p.tier1_bytes = 0
+  p.tier1_bytes = 0L
   p.tier2 = Map([], capacity=16)
-  p.tier2_bytes = 0
+  p.tier2_bytes = 0L
 }
 
 ///| Free every Tier 0 device buffer (token independent weights).

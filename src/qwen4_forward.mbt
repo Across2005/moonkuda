@@ -1,0 +1,1426 @@
+///| L37: qwen4exp (Qwen4-35B-A3B) host FP32 forward baseline.
+///|
+///| Reads quantized weights directly from GGUF (shard1 via GIDX, shard2 PLE
+///| table via row slices); no FP32 tensor materialization. Covers trunk layers
+///| 0..39 (blk.40 nextn MTP is excluded), HC wide residual, layer-1 PLE,
+///| 30 SSM layers, 10 full-attention layers (dense QSA tail window pos<kpool),
+///| softmax top-8 + shared MoE, final output_hc mixer and output.weight head.
+
+struct Q4PleTable {
+  path : String
+  data_off : Int64
+  gg_type : Int
+  row_elems : Int
+}
+
+pub struct Q4Forward {
+  snap : LazySnapshot
+  ple : Q4PleTable?
+  trunk_layers : Int
+  attn_layers : Array[Bool]
+  kpool : Int
+  gpu : Q4Gpu?
+}
+
+pub struct Q4State {
+  k_cache : Array[Array[Float]]
+  v_cache : Array[Array[Float]]
+  ssm : Array[SsmState?]
+  mut ple_hist : Array[Float]
+  prev_tokens : Array[Int]
+  mut pos : Int
+  ctx_cap : Int
+}
+
+pub struct Q4Result {
+  top : Array[Int]
+  hidden_rms : Float
+  layer_rms : Array[Float]
+  finite : Bool
+}
+
+// ---- GPU F32 GEMV context (L37 P1) ----
+
+struct Q4Gpu {
+  stream : UInt64
+  gemv : @engine.KernelHandle
+  gemv_q4k : @engine.KernelHandle
+  gemv_q8_0 : @engine.KernelHandle
+  gemv_q5k : @engine.KernelHandle
+  gemv_iq1s : @engine.KernelHandle
+  gemv_iq2xxs : @engine.KernelHandle
+  gemv_iq2xs : @engine.KernelHandle
+  gemv_iq1m : @engine.KernelHandle
+  a_dev : UInt64
+  x_dev : UInt64
+  y_dev : UInt64
+  stage : UInt64
+  y_stage : UInt64
+  tab_dev : UInt64
+  max_elems : Int
+  max_x : Int
+  max_y : Int
+  mut t_dequant : Int64
+  mut t_copy : Int64
+  mut t_launch : Int64
+  mut t_read : Int64
+  mut t_sync : Int64
+  mut calls : Int
+  mut bytes : Int64
+  mut t_unpack : Int64
+  mut t_fused : Int64
+  mut t_raw : Int64
+  mut fused_calls : Int
+}
+
+fn q4_gpu_init() -> Q4Gpu? {
+  match @engine.transport_init() {
+    Err(_) => return None
+    Ok(_) => ()
+  }
+  let max_elems = 26214400
+  let max_x = 8192
+  let max_y = 12288
+  let out = FixedArray::make(1, 0UL)
+  if @engine.dev_alloc((max_elems * 4).to_int64(), out) != 0 { return None }
+  let a_dev = out[0]
+  if @engine.dev_alloc((max_x * 4).to_int64(), out) != 0 {
+    ignore(@engine.dev_free(a_dev))
+    return None
+  }
+  let x_dev = out[0]
+  if @engine.dev_alloc((max_y * 4).to_int64(), out) != 0 {
+    ignore(@engine.dev_free(a_dev)); ignore(@engine.dev_free(x_dev))
+    return None
+  }
+  let y_dev = out[0]
+  let ph = match @engine.pinned_alloc((max_elems * 4).to_int64(), 0U,
+                                      FixedArray::make(1, 0UL)) {
+    Ok(p) => p
+    Err(_) => {
+      ignore(@engine.dev_free(a_dev)); ignore(@engine.dev_free(x_dev))
+      ignore(@engine.dev_free(y_dev))
+      return None
+    }
+  }
+  let yph = match @engine.pinned_alloc((max_y * 4).to_int64(), 0U,
+                                       FixedArray::make(1, 0UL)) {
+    Ok(p) => p
+    Err(_) => {
+      ignore(@engine.pinned_release(ph))
+      ignore(@engine.dev_free(a_dev)); ignore(@engine.dev_free(x_dev))
+      ignore(@engine.dev_free(y_dev))
+      return None
+    }
+  }
+  let st_out = FixedArray::make(1, 0UL)
+  let stream = match @engine.stream_create(st_out) {
+    Ok(s) => s
+    Err(_) => {
+      ignore(@engine.pinned_release(ph)); ignore(@engine.pinned_release(yph))
+      ignore(@engine.dev_free(a_dev)); ignore(@engine.dev_free(x_dev))
+      ignore(@engine.dev_free(y_dev))
+      return None
+    }
+  }
+  let gemv = match @engine.load_kernel(@engine.PTX_GEMV_F32, "gemv_f32") {
+    Ok(k) => k
+    Err(_) => {
+      ignore(@engine.stream_destroy(stream))
+      ignore(@engine.pinned_release(ph)); ignore(@engine.pinned_release(yph))
+      ignore(@engine.dev_free(a_dev)); ignore(@engine.dev_free(x_dev))
+      ignore(@engine.dev_free(y_dev))
+      return None
+    }
+  }
+  let gemv_q4k = match @engine.load_kernel(@engine.PTX_GEMV_Q4K, "gemv_q4k") {
+    Ok(k) => k
+    Err(_) => {
+      ignore(@engine.stream_destroy(stream))
+      ignore(@engine.pinned_release(ph)); ignore(@engine.pinned_release(yph))
+      ignore(@engine.dev_free(a_dev)); ignore(@engine.dev_free(x_dev))
+      ignore(@engine.dev_free(y_dev))
+      return None
+    }
+  }
+  let gemv_q8_0 = match @engine.load_kernel(@engine.PTX_GEMV_Q8_0, "gemv_q8_0") {
+    Ok(k) => k
+    Err(_) => {
+      ignore(@engine.stream_destroy(stream))
+      ignore(@engine.pinned_release(ph)); ignore(@engine.pinned_release(yph))
+      ignore(@engine.dev_free(a_dev)); ignore(@engine.dev_free(x_dev))
+      ignore(@engine.dev_free(y_dev))
+      return None
+    }
+  }
+  let gemv_q5k = match @engine.load_kernel(@engine.PTX_GEMV_Q5K, "gemv_q5k") {
+    Ok(k) => k
+    Err(_) => {
+      ignore(@engine.stream_destroy(stream))
+      ignore(@engine.pinned_release(ph)); ignore(@engine.pinned_release(yph))
+      ignore(@engine.dev_free(a_dev)); ignore(@engine.dev_free(x_dev))
+      ignore(@engine.dev_free(y_dev))
+      return None
+    }
+  }
+  let gemv_iq1s = match @engine.load_kernel(@engine.PTX_GEMV_IQ1S, "gemv_iq1s") {
+    Ok(k) => k
+    Err(_) => {
+      ignore(@engine.stream_destroy(stream))
+      ignore(@engine.pinned_release(ph)); ignore(@engine.pinned_release(yph))
+      ignore(@engine.dev_free(a_dev)); ignore(@engine.dev_free(x_dev))
+      ignore(@engine.dev_free(y_dev))
+      return None
+    }
+  }
+  let gemv_iq2xxs = match @engine.load_kernel(@engine.PTX_GEMV_IQ2XXS, "gemv_iq2xxs") {
+    Ok(k) => k
+    Err(_) => {
+      ignore(@engine.stream_destroy(stream))
+      ignore(@engine.pinned_release(ph)); ignore(@engine.pinned_release(yph))
+      ignore(@engine.dev_free(a_dev)); ignore(@engine.dev_free(x_dev))
+      ignore(@engine.dev_free(y_dev))
+      return None
+    }
+  }
+  let gemv_iq2xs = match @engine.load_kernel(@engine.PTX_GEMV_IQ2XS, "gemv_iq2xs") {
+    Ok(k) => k
+    Err(_) => {
+      ignore(@engine.stream_destroy(stream))
+      ignore(@engine.pinned_release(ph)); ignore(@engine.pinned_release(yph))
+      ignore(@engine.dev_free(a_dev)); ignore(@engine.dev_free(x_dev))
+      ignore(@engine.dev_free(y_dev))
+      return None
+    }
+  }
+  let gemv_iq1m = match @engine.load_kernel(@engine.PTX_GEMV_IQ1M, "gemv_iq1m") {
+    Ok(k) => k
+    Err(_) => {
+      ignore(@engine.stream_destroy(stream))
+      ignore(@engine.pinned_release(ph)); ignore(@engine.pinned_release(yph))
+      ignore(@engine.dev_free(a_dev)); ignore(@engine.dev_free(x_dev))
+      ignore(@engine.dev_free(y_dev))
+      return None
+    }
+  }
+  if @engine.dev_alloc(32768L, out) != 0 {
+    ignore(@engine.stream_destroy(stream))
+    ignore(@engine.pinned_release(ph)); ignore(@engine.pinned_release(yph))
+    ignore(@engine.dev_free(a_dev)); ignore(@engine.dev_free(x_dev))
+    ignore(@engine.dev_free(y_dev))
+    return None
+  }
+  let tab_dev = out[0]
+  if @ffi.moonku_iq_tables_fill(ph) != 0 || @engine.pinned_h2d_async(
+      ph, tab_dev, @ffi.moonku_iq_tables_bytes().to_int64(), stream) != 0 ||
+      @engine.stream_sync(stream) != 0 {
+    ignore(@engine.stream_destroy(stream))
+    ignore(@engine.pinned_release(ph)); ignore(@engine.pinned_release(yph))
+    ignore(@engine.dev_free(a_dev)); ignore(@engine.dev_free(x_dev))
+    ignore(@engine.dev_free(y_dev)); ignore(@engine.dev_free(tab_dev))
+    return None
+  }
+  Some({ stream, gemv, gemv_q4k, gemv_q8_0, gemv_q5k, gemv_iq1s,
+         gemv_iq2xxs, gemv_iq2xs, gemv_iq1m,
+         a_dev, x_dev, y_dev,
+         stage: ph, y_stage: yph, tab_dev,
+         max_elems, max_x, max_y,
+         t_dequant: 0L, t_copy: 0L, t_launch: 0L, t_read: 0L, t_sync: 0L,
+         t_unpack: 0L, t_fused: 0L, t_raw: 0L,
+         calls: 0, fused_calls: 0, bytes: 0L })
+}
+
+fn q4_gpu_free(g : Q4Gpu) -> Unit {
+  ignore(@engine.stream_destroy(g.stream))
+  ignore(@engine.pinned_release(g.stage))
+  ignore(@engine.pinned_release(g.y_stage))
+  ignore(@engine.dev_free(g.a_dev))
+  ignore(@engine.dev_free(g.x_dev))
+  ignore(@engine.dev_free(g.y_dev))
+  ignore(@engine.dev_free(g.tab_dev))
+}
+
+pub fn q4_forward_free(f : Q4Forward) -> Unit {
+  match f.gpu {
+    Some(g) => q4_gpu_free(g)
+    None => ()
+  }
+}
+
+fn q4_select_fused_kernel(g : Q4Gpu, gg_type : Int) -> @engine.KernelHandle? {
+  if gg_type == 12 {
+    Some(g.gemv_q4k)
+  } else if gg_type == 8 {
+    Some(g.gemv_q8_0)
+  } else if gg_type == 13 {
+    Some(g.gemv_q5k)
+  } else if gg_type == 19 {
+    Some(g.gemv_iq1s)
+  } else if gg_type == 16 {
+    Some(g.gemv_iq2xxs)
+  } else if gg_type == 17 {
+    Some(g.gemv_iq2xs)
+  } else if gg_type == 29 {
+    Some(g.gemv_iq1m)
+  } else {
+    None
+  }
+}
+
+fn q4_gpu_fused_run(g : Q4Gpu, kh : @engine.KernelHandle, gg_type : Int,
+                    x : Array[Float], m : Int, k : Int, raw_bytes : Int64,
+                    t_start : Int64) -> Array[Float]? {
+  let t1 = @ffi.moonku_time_us()
+  let xf = q4_to_fa(x)
+  if @engine.h2d_async(g.x_dev, xf, (k * 4).to_int64(), g.stream) != 0 {
+    return None
+  }
+  if @engine.pinned_h2d_async(g.stage, g.a_dev, raw_bytes, g.stream) != 0 {
+    return None
+  }
+  let t2 = @ffi.moonku_time_us()
+  let tab = gg_type == 16 || gg_type == 17 || gg_type == 19 || gg_type == 29
+  let params = if tab {
+    let p = FixedArray::make(5, 0UL)
+    p[0] = g.a_dev
+    p[1] = g.x_dev
+    p[2] = g.y_dev
+    p[3] = k.to_uint64()
+    p[4] = g.tab_dev
+    p
+  } else {
+    let p = FixedArray::make(4, 0UL)
+    p[0] = g.a_dev
+    p[1] = g.x_dev
+    p[2] = g.y_dev
+    p[3] = k.to_uint64()
+    p
+  }
+  match @engine.launch(kh, params, m.reinterpret_as_uint(), 32U, g.stream) {
+    Err(_) => return None
+    Ok(_) => ()
+  }
+  let t3 = @ffi.moonku_time_us()
+  if @engine.pinned_d2h_async(g.y_stage, g.y_dev, (m * 4).to_int64(), g.stream) != 0 {
+    return None
+  }
+  let t4 = @ffi.moonku_time_us()
+  if @engine.stream_sync(g.stream) != 0 { return None }
+  let t5 = @ffi.moonku_time_us()
+  let yf = FixedArray::make(m, (0.0 : Float))
+  if @engine.pinned_read_f32(g.y_stage, yf, m) != 0 { return None }
+  let out = q4_to_arr(yf)
+  let t6 = @ffi.moonku_time_us()
+  g.t_copy += t2 - t1
+  g.t_launch += t3 - t2
+  g.t_read += t4 - t3
+  g.t_sync += t5 - t4
+  g.t_unpack += t6 - t5
+  g.t_fused += t6 - t_start
+  g.fused_calls += 1
+  g.calls += 1
+  g.bytes += (m * k * 4).to_int64()
+  Some(out)
+}
+
+fn q4_gpu_gemv_rows(g : Q4Gpu, snap : LazySnapshot, t : LazyTensor,
+                    row_start : Int, row_count : Int, x : Array[Float])
+                    -> Array[Float]? {
+  if t.dims.length() < 2 || row_count <= 0 { return None }
+  let in_dim = t.dims[0]
+  let rows_total = t.dims[1]
+  if x.length() != in_dim { return None }
+  let total = row_count * in_dim
+  if total > g.max_elems || in_dim > g.max_x || row_count > g.max_y {
+    return None
+  }
+  // Fused quantized GEMV: upload raw compressed rows, dequant on device.
+  match q4_select_fused_kernel(g, t.gg_type) {
+    Some(kh) => {
+      let rb = match q4_row_bytes(t.gg_type, in_dim) {
+        Some(v) => v
+        None => return None
+      }
+      let raw_bytes = rb * row_count.to_int64()
+      if raw_bytes > (g.max_elems * 4).to_int64() { return None }
+      let t0 = @ffi.moonku_time_us()
+      let p = lw_path_bytes(snap.path)
+      let rc = @ffi.moonku_gguf_raw_rows_ptr(p, snap.path.length(), t.data_off,
+                                             t.gg_type, in_dim, rows_total,
+                                             row_start, row_count, g.stage)
+      if rc != 0 { return None }
+      let t1 = @ffi.moonku_time_us()
+      g.t_raw += t1 - t0
+      return q4_gpu_fused_run(g, kh, t.gg_type, x, row_count, in_dim,
+                              raw_bytes, t0)
+    }
+    None => ()
+  }
+  let t0 = @ffi.moonku_time_us()
+  let p = lw_path_bytes(snap.path)
+  let rc = @ffi.moonku_gguf_dequant_rows_ptr(p, snap.path.length(), t.data_off,
+                                             t.gg_type, in_dim, rows_total,
+                                             row_start, row_count, g.stage)
+  if rc != 0 { return None }
+  let t1 = @ffi.moonku_time_us()
+  let xf = q4_to_fa(x)
+  if @engine.h2d_async(g.x_dev, xf, (in_dim * 4).to_int64(), g.stream) != 0 {
+    return None
+  }
+  if @engine.pinned_h2d_async(g.stage, g.a_dev, (total * 4).to_int64(), g.stream) != 0 {
+    return None
+  }
+  let t2 = @ffi.moonku_time_us()
+  let params = FixedArray::make(4, 0UL)
+  params[0] = g.a_dev
+  params[1] = g.x_dev
+  params[2] = g.y_dev
+  params[3] = in_dim.to_uint64()
+  match @engine.launch(g.gemv, params, row_count.reinterpret_as_uint(), 32U, g.stream) {
+    Err(_) => return None
+    Ok(_) => ()
+  }
+  let t3 = @ffi.moonku_time_us()
+  if @engine.pinned_d2h_async(g.y_stage, g.y_dev, (row_count * 4).to_int64(), g.stream) != 0 {
+    return None
+  }
+  let t4 = @ffi.moonku_time_us()
+  if @engine.stream_sync(g.stream) != 0 { return None }
+  let t5 = @ffi.moonku_time_us()
+  let yf = FixedArray::make(row_count, (0.0 : Float))
+  if @engine.pinned_read_f32(g.y_stage, yf, row_count) != 0 { return None }
+  let out = q4_to_arr(yf)
+  let t6 = @ffi.moonku_time_us()
+  g.t_dequant += t1 - t0
+  g.t_copy += t2 - t1
+  g.t_launch += t3 - t2
+  g.t_read += t4 - t3
+  g.t_sync += t5 - t4
+  g.t_unpack += t6 - t5
+  g.calls += 1
+  g.bytes += (total * 4).to_int64()
+  Some(out)
+}
+
+fn q4_gpu_gemv_expert(g : Q4Gpu, snap : LazySnapshot, t : LazyTensor,
+                      expert : Int, x : Array[Float]) -> Array[Float]? {
+  if t.dims.length() < 3 || expert < 0 { return None }
+  let ne0 = t.dims[0]
+  let ne1 = t.dims[1]
+  if x.length() != ne0 { return None }
+  let total = ne0 * ne1
+  if total > g.max_elems || ne0 > g.max_x || ne1 > g.max_y { return None }
+  match q4_select_fused_kernel(g, t.gg_type) {
+    Some(kh) => {
+      let rb = match q4_row_bytes(t.gg_type, ne0) {
+        Some(v) => v
+        None => return None
+      }
+      let raw_bytes = rb * ne1.to_int64()
+      if raw_bytes > (g.max_elems * 4).to_int64() { return None }
+      let t0 = @ffi.moonku_time_us()
+      let p = lw_path_bytes(snap.path)
+      let rc = @ffi.moonku_gguf_raw_expert_ptr(p, snap.path.length(), t.data_off,
+                                               t.gg_type, ne0, ne1, expert, g.stage)
+      if rc != 0 { return None }
+      let t1 = @ffi.moonku_time_us()
+      g.t_raw += t1 - t0
+      return q4_gpu_fused_run(g, kh, t.gg_type, x, ne1, ne0, raw_bytes, t0)
+    }
+    None => ()
+  }
+  let t0 = @ffi.moonku_time_us()
+  let p = lw_path_bytes(snap.path)
+  let rc = @ffi.moonku_gguf_dequant_expert_ptr(p, snap.path.length(), t.data_off,
+                                               t.gg_type, ne0, ne1, expert, g.stage)
+  if rc != 0 { return None }
+  let t1 = @ffi.moonku_time_us()
+  let xf = q4_to_fa(x)
+  if @engine.h2d_async(g.x_dev, xf, (ne0 * 4).to_int64(), g.stream) != 0 {
+    return None
+  }
+  if @engine.pinned_h2d_async(g.stage, g.a_dev, (total * 4).to_int64(), g.stream) != 0 {
+    return None
+  }
+  let t2 = @ffi.moonku_time_us()
+  let params = FixedArray::make(4, 0UL)
+  params[0] = g.a_dev
+  params[1] = g.x_dev
+  params[2] = g.y_dev
+  params[3] = ne0.to_uint64()
+  match @engine.launch(g.gemv, params, ne1.reinterpret_as_uint(), 32U, g.stream) {
+    Err(_) => return None
+    Ok(_) => ()
+  }
+  let t3 = @ffi.moonku_time_us()
+  if @engine.pinned_d2h_async(g.y_stage, g.y_dev, (ne1 * 4).to_int64(), g.stream) != 0 {
+    return None
+  }
+  let t4 = @ffi.moonku_time_us()
+  if @engine.stream_sync(g.stream) != 0 { return None }
+  let t5 = @ffi.moonku_time_us()
+  let yf = FixedArray::make(ne1, (0.0 : Float))
+  if @engine.pinned_read_f32(g.y_stage, yf, ne1) != 0 { return None }
+  let out = q4_to_arr(yf)
+  let t6 = @ffi.moonku_time_us()
+  g.t_dequant += t1 - t0
+  g.t_copy += t2 - t1
+  g.t_launch += t3 - t2
+  g.t_read += t4 - t3
+  g.t_sync += t5 - t4
+  g.t_unpack += t6 - t5
+  g.calls += 1
+  g.bytes += (total * 4).to_int64()
+  Some(out)
+}
+
+// ---- basic helpers ----
+
+fn q4_to_fa(a : Array[Float]) -> FixedArray[Float] {
+  let fa = FixedArray::make(a.length(), (0.0 : Float))
+  for i in 0..<a.length() { fa[i] = a[i] }
+  fa
+}
+
+fn q4_to_arr(f : FixedArray[Float]) -> Array[Float] {
+  let a = Array::make(f.length(), (0.0 : Float))
+  for i in 0..<f.length() { a[i] = f[i] }
+  a
+}
+
+fn q4_rms(v : Array[Float]) -> Float {
+  let mut ss : Float = 0.0
+  for x in v { ss = ss + x * x }
+  if v.length() == 0 { 0.0 } else { @math.powf(ss / Float::from_int(v.length()), (0.5 : Float)) }
+}
+
+fn q4_all_finite(v : Array[Float]) -> Bool {
+  for x in v {
+    if !x.is_finite() { return false }
+  }
+  true
+}
+
+fn q4_softmax(logits : Array[Float]) -> Array[Float] {
+  let n = logits.length()
+  let out = Array::make(n, (0.0 : Float))
+  if n == 0 { return out }
+  let mut mx = logits[0]
+  for i in 1..<n { if logits[i] > mx { mx = logits[i] } }
+  let mut sum : Float = 0.0
+  for i in 0..<n {
+    let e = @math.expf(logits[i] - mx)
+    out[i] = e
+    sum = sum + e
+  }
+  if sum <= (0.0 : Float) { return out }
+  for i in 0..<n { out[i] = out[i] / sum }
+  out
+}
+
+fn q4_grouped_norm_fa(x : Array[Float], w : FixedArray[Float],
+                      hc : Int, dim : Int, eps : Float) -> Array[Float]? {
+  let hc_dim = hc * dim
+  if x.length() != hc_dim || w.length() != hc_dim { return None }
+  let out = Array::make(hc_dim, (0.0 : Float))
+  for c in 0..<hc {
+    let base = c * dim
+    let mut ss : Float = 0.0
+    for d in 0..<dim { let v = x[base + d]; ss = ss + v * v }
+    let inv = Float::from_int(1) / @math.powf(ss / Float::from_int(dim) + eps, (0.5 : Float))
+    for d in 0..<dim { out[base + d] = x[base + d] * inv * w[base + d] }
+  }
+  Some(out)
+}
+
+fn q4_vec_rmsnorm(x : Array[Float], w : FixedArray[Float], eps : Float) -> Array[Float]? {
+  let n = x.length()
+  if w.length() != n { return None }
+  let out = Array::make(n, (0.0 : Float))
+  let mut ss : Float = 0.0
+  for v in x { ss = ss + v * v }
+  let inv = Float::from_int(1) / @math.powf(ss / Float::from_int(n) + eps, (0.5 : Float))
+  for i in 0..<n { out[i] = x[i] * inv * w[i] }
+  Some(out)
+}
+
+///| Row byte count for a GGUF tensor row of `row_elems` elements.
+fn q4_row_bytes(gg_type : Int, row_elems : Int) -> Int64? {
+  let (be, bs) : (Int, Int) = match gg_type {
+    0 => (1, 4)
+    1 => (1, 2)
+    2 => (32, 18)
+    8 => (32, 34)
+    12 => (256, 144)
+    13 => (256, 176)
+    14 => (256, 210)
+    16 => (256, 66)
+    17 => (256, 74)
+    19 => (256, 50)
+    20 => (32, 18)
+    29 => (256, 56)
+    30 => (1, 2)
+    _ => (0, 0)
+  }
+  if be <= 0 || row_elems <= 0 || row_elems % be != 0 { return None }
+  Some((row_elems / be).to_int64() * bs.to_int64())
+}
+
+fn q4_dequant_row(path : String, data_off : Int64, gg_type : Int,
+                  row_elems : Int, row_idx : Int) -> Array[Float]? {
+  if row_idx < 0 { return None }
+  let rb = match q4_row_bytes(gg_type, row_elems) {
+    Some(x) => x
+    None => return None
+  }
+  let buf = FixedArray::make(row_elems, (0.0 : Float))
+  let p = lw_path_bytes(path)
+  let off = data_off + row_idx.to_int64() * rb
+  let got = @ffi.moonku_gguf_dequant(p, path.length(), off, gg_type, buf, row_elems)
+  if got != row_elems { return None }
+  Some(q4_to_arr(buf))
+}
+
+///| GGUF 2D row-range GEMV: GPU F32 GEMV when a device context exists and
+///| the slice fits its buffers, otherwise host C (no-driver fallback).
+fn q4_gemv(g : Q4Gpu?, snap : LazySnapshot, name : String, row_start : Int,
+           row_count : Int, x : Array[Float]) -> Array[Float]? {
+  let t = match lazy_tensor_meta(snap, name) {
+    Some(t) => t
+    None => return None
+  }
+  if t.dims.length() < 2 { return None }
+  let in_dim = t.dims[0]
+  let rows_total = t.dims[1]
+  if x.length() != in_dim || row_count <= 0 { return None }
+  match g {
+    Some(gv) =>
+      if row_count * in_dim <= gv.max_elems && in_dim <= gv.max_x &&
+         row_count <= gv.max_y {
+        return q4_gpu_gemv_rows(gv, snap, t, row_start, row_count, x)
+      }
+    None => ()
+  }
+  let xf = q4_to_fa(x)
+  let yf = FixedArray::make(row_count, (0.0 : Float))
+  let p = lw_path_bytes(snap.path)
+  let got = @ffi.moonku_gguf_gemv_rows(p, snap.path.length(), t.data_off,
+                                       t.gg_type, in_dim, rows_total,
+                                       row_start, row_count, xf, yf)
+  if got != row_count { return None }
+  Some(q4_to_arr(yf))
+}
+
+///| GGUF 3D expert-slice GEMV: GPU path when available, else host C.
+fn q4_gemv_expert(g : Q4Gpu?, snap : LazySnapshot, name : String, expert : Int,
+                  x : Array[Float]) -> Array[Float]? {
+  let t = match lazy_tensor_meta(snap, name) {
+    Some(t) => t
+    None => return None
+  }
+  if t.dims.length() < 3 { return None }
+  let ne0 = t.dims[0]
+  let ne1 = t.dims[1]
+  if x.length() != ne0 { return None }
+  match g {
+    Some(gv) =>
+      if ne0 * ne1 <= gv.max_elems && ne0 <= gv.max_x && ne1 <= gv.max_y {
+        return q4_gpu_gemv_expert(gv, snap, t, expert, x)
+      }
+    None => ()
+  }
+  let xf = q4_to_fa(x)
+  let yf = FixedArray::make(ne1, (0.0 : Float))
+  let p = lw_path_bytes(snap.path)
+  let got = @ffi.moonku_gguf_gemv_expert(p, snap.path.length(), t.data_off,
+                                         t.gg_type, ne0, ne1, expert, xf, yf)
+  if got != ne1 { return None }
+  Some(q4_to_arr(yf))
+}
+
+// ---- PLE shard2 table ----
+
+fn q4_ple_table_for(snap : LazySnapshot) -> Q4PleTable? {
+  let marker = "-00001-of-00002.gguf"
+  let parts = snap.path.split(marker).collect()
+  if parts.length() != 2 { return None }
+  let ple_path = parts[0].to_owned() + "-00002-of-00002.gguf"
+  let pb = lw_path_bytes(ple_path)
+  let fsz = @ffi.moonku_file_size(pb, ple_path.length())
+  if fsz <= 0L { return None }
+  let cap = if fsz < 67108864L { fsz.to_int() } else { 67108864 }
+  let meta = match @engine.read_gguf_meta(ple_path, cap) {
+    Some(m) => m
+    None => return None
+  }
+  let t = match @engine.gguf_tensor(meta, "per_layer_token_embd.weight") {
+    Some(t) => t
+    None => return None
+  }
+  let dims = @engine.tensor_dims(t)
+  if dims.length() < 2 || dims[0] != snap.ple_dim { return None }
+  let off = @engine.tensor_file_offset(meta, t)
+  Some({
+    path: ple_path,
+    data_off: off,
+    gg_type: @engine.tensor_ggml_type(t),
+    row_elems: dims[0],
+  })
+}
+
+// ---- config / state ----
+
+pub fn q4_forward_build(gidx_path : String, ctx_cap : Int)
+                        -> Result[Q4Forward, String] {
+  if ctx_cap < 1 { return Err("Q4: ctx_cap must be >= 1") }
+  let snap = match load_gguf_direct(gidx_path) {
+    Some(s) => s
+    None => return Err("Q4: cannot load GIDX: " + gidx_path)
+  }
+  if snap.arch != "qwen4exp" {
+    return Err("Q4: unsupported arch=" + snap.arch)
+  }
+  // Trunk layers: exclude a trailing MTP/nextn block (blk.40 nextn.*).
+  let mut trunk = snap.layers
+  let last_pre = "blk." + (snap.layers - 1).to_string() + "."
+  if lazy_tensor_meta(snap, last_pre + "nextn.eh_proj.weight") is Some(_) {
+    trunk = snap.layers - 1
+  }
+  let mut seen_hc = 0
+  for i in 0..<trunk {
+    let pre = "blk." + i.to_string() + "."
+    if lazy_tensor_meta(snap, pre + "hc_attn_norm.weight") is Some(_) {
+      seen_hc = seen_hc + 1
+    }
+  }
+  if trunk <= 0 || seen_hc != trunk {
+    return Err("Q4: no contiguous hc_attn_norm trunk layers found")
+  }
+  let attn_layers : Array[Bool] = []
+  for i in 0..<trunk {
+    let pre = "blk." + i.to_string() + "."
+    let has_attn = lazy_tensor_meta(snap, pre + "attn_q.weight") is Some(_)
+    let has_rec = lazy_tensor_meta(snap, pre + "attn_qkv_gate.weight") is Some(_)
+    if has_attn == has_rec {
+      return Err("Q4: ambiguous layer kind at layer " + i.to_string())
+    }
+    attn_layers.push(has_attn)
+  }
+  let ple = if snap.ple_layer >= 0 {
+    match q4_ple_table_for(snap) {
+      Some(t) => Some(t)
+      None => return Err("Q4: PLE shard2 table unavailable (need -00002-of-00002.gguf)")
+    }
+  } else {
+    None
+  }
+  let gpu = q4_gpu_init()
+  Ok({
+    snap,
+    ple,
+    trunk_layers: trunk,
+    attn_layers,
+    kpool: 4,
+    gpu,
+  })
+}
+
+pub fn q4_state_new(f : Q4Forward, ctx_cap : Int) -> Q4State {
+  let snap = f.snap
+  let dim = snap.dim
+  let hd = snap.head_dim
+  let nkv = snap.n_kv
+  let k_cache : Array[Array[Float]] = []
+  let v_cache : Array[Array[Float]] = []
+  let ssm : Array[SsmState?] = []
+  let conv_dim = 2 * snap.ssm_group * snap.ssm_state + snap.ssm_dt_rank * snap.ssm_state
+  for i in 0..<f.trunk_layers {
+    if f.attn_layers[i] {
+      k_cache.push(Array::make(ctx_cap * nkv * hd, (0.0 : Float)))
+      v_cache.push(Array::make(ctx_cap * nkv * hd, (0.0 : Float)))
+      ssm.push(None)
+    } else {
+      k_cache.push([])
+      v_cache.push([])
+      ssm.push(Some(SsmState::new(i, conv_dim, snap.ssm_conv, snap.ssm_dt_rank, snap.ssm_state)))
+    }
+  }
+  let ple_hist = if snap.ple_layer >= 0 {
+    let hist = (snap.ple_conv_kernel - 1) * snap.ple_ngram
+    Array::make(hist * snap.hc_count * dim, (0.0 : Float))
+  } else {
+    []
+  }
+  let n_prev = if snap.ple_layer >= 0 && snap.ple_ngram > 1 { snap.ple_ngram - 1 } else { 0 }
+  let prev = Array::make(n_prev, -1)
+  { k_cache, v_cache, ssm, ple_hist, prev_tokens: prev, pos: 0, ctx_cap }
+}
+
+// ---- HC mix/combine ----
+
+fn q4_hc_mix_layer(f : Q4Forward, stem : String, res_hc : Array[Float])
+                   -> (Array[Float], Array[Float])? {
+  let snap = f.snap
+  let hc = snap.hc_count
+  let dim = snap.dim
+  let lr = snap.hc_low_rank
+  let hc_dim = hc * dim
+  let norm_w = match lazy_tensor(snap, stem + "_norm.weight") {
+    Some(w) => w
+    None => return None
+  }
+  let xn = match q4_grouped_norm_fa(res_hc, norm_w, hc, dim, snap.eps) {
+    Some(v) => v
+    None => return None
+  }
+  let down = match q4_gemv(f.gpu, snap, stem + "_down_inject.weight", 0, lr, xn) {
+    Some(v) => v
+    None => return None
+  }
+  let inv_hc = Float::from_int(1) / Float::from_int(hc)
+  let lo = Array::make(lr, (0.0 : Float))
+  for i in 0..<lr { lo[i] = hv_silu(down[i] * inv_hc) }
+  let gate = match q4_gemv(f.gpu, snap, stem + "_up.weight", 0, hc_dim, lo) {
+    Some(v) => v
+    None => return None
+  }
+  let mixed = Array::make(dim, (0.0 : Float))
+  for c in 0..<hc {
+    let base = c * dim
+    for d in 0..<dim {
+      mixed[d] = mixed[d] + xn[base + d] * sigmoid(gate[base + d]) * inv_hc
+    }
+  }
+  // Inject rows are the tail low_rank..low_rank+hc of down_inject.
+  let inject = match q4_gemv(f.gpu, snap, stem + "_down_inject.weight", lr, hc, xn) {
+    Some(v) => v
+    None => return None
+  }
+  Some((mixed, inject))
+}
+
+fn q4_hc_final(f : Q4Forward, res_hc : Array[Float]) -> Array[Float]? {
+  let snap = f.snap
+  let hc = snap.hc_count
+  let dim = snap.dim
+  let lr = snap.hc_low_rank
+  let hc_dim = hc * dim
+  let norm_w = match lazy_tensor(snap, "output_hc_norm.weight") {
+    Some(w) => w
+    None => return None
+  }
+  let xn = match q4_grouped_norm_fa(res_hc, norm_w, hc, dim, snap.eps) {
+    Some(v) => v
+    None => return None
+  }
+  let down = match q4_gemv(f.gpu, snap, "output_hc_down.weight", 0, lr, xn) {
+    Some(v) => v
+    None => return None
+  }
+  let inv_hc = Float::from_int(1) / Float::from_int(hc)
+  let lo = Array::make(lr, (0.0 : Float))
+  for i in 0..<lr { lo[i] = hv_silu(down[i] * inv_hc) }
+  let gate = match q4_gemv(f.gpu, snap, "output_hc_up.weight", 0, hc_dim, lo) {
+    Some(v) => v
+    None => return None
+  }
+  let mixed = Array::make(dim, (0.0 : Float))
+  for c in 0..<hc {
+    let base = c * dim
+    for d in 0..<dim {
+      mixed[d] = mixed[d] + xn[base + d] * sigmoid(gate[base + d]) * inv_hc
+    }
+  }
+  Some(mixed)
+}
+
+// ---- PLE ----
+
+fn q4_ple_apply(f : Q4Forward, st : Q4State, tok : Int,
+                res_hc : Array[Float]) -> Array[Float]? {
+  let snap = f.snap
+  let table = match f.ple {
+    Some(t) => t
+    None => return None
+  }
+  let rows = match q4_ple_rows(tok, st.prev_tokens, snap.ple_eos, snap.ple_ngram,
+                               snap.ple_heads_per_ngram, snap.ple_offsets,
+                               snap.ple_vocab, snap.ple_mult) {
+    Some(r) => r
+    None => return None
+  }
+  let emb : Array[Float] = []
+  for h in 0..<rows.length() {
+    let row = match q4_dequant_row(table.path, table.data_off, table.gg_type,
+                                   table.row_elems, rows[h]) {
+      Some(r) => r
+      None => return None
+    }
+    for v in row { emb.push(v) }
+  }
+  let pre = "blk." + snap.ple_layer.to_string() + "."
+  let key_w = match lazy_tensor(snap, pre + "ple_key.weight") {
+    Some(w) => q4_to_arr(w)
+    None => return None
+  }
+  let value_w = match lazy_tensor(snap, pre + "ple_value.weight") {
+    Some(w) => q4_to_arr(w)
+    None => return None
+  }
+  let norm_key = match lazy_tensor(snap, pre + "ple_norm_key.weight") {
+    Some(w) => q4_to_arr(w)
+    None => return None
+  }
+  let norm_query = match lazy_tensor(snap, pre + "ple_norm_query.weight") {
+    Some(w) => q4_to_arr(w)
+    None => return None
+  }
+  let norm_conv = match lazy_tensor(snap, pre + "ple_norm_conv.weight") {
+    Some(w) => q4_to_arr(w)
+    None => return None
+  }
+  let conv_w = match lazy_tensor(snap, pre + "ple_conv1d.weight") {
+    Some(w) => q4_to_arr(w)
+    None => return None
+  }
+  let res = q4_ple_step_core(emb, res_hc, key_w, value_w, norm_key, norm_query,
+                             norm_conv, conv_w, st.ple_hist, snap.hc_count,
+                             snap.dim, snap.eps, snap.ple_conv_kernel,
+                             snap.ple_ngram)
+  match res {
+    Some((out, ns)) => {
+      st.ple_hist = ns
+      Some(out)
+    }
+    None => None
+  }
+}
+
+// ---- SSM (qwen4 variant: sigmoid output gate, no internal residual/FFN) ----
+
+fn q4_ssm_step(f : Q4Forward, st : Q4State, layer : Int,
+               x : Array[Float]) -> Array[Float]? {
+  let snap = f.snap
+  let dim = snap.dim
+  let ss_dim = snap.ssm_state
+  let hk = snap.ssm_group
+  let hv = snap.ssm_dt_rank
+  let inner = snap.ssm_inner
+  let conv_dim = 2 * hk * ss_dim + hv * ss_dim
+  let pre = "blk." + layer.to_string() + "."
+
+  let qkvz = match q4_gemv(f.gpu, snap, pre + "attn_qkv_gate.weight", 0,
+                           conv_dim + inner, x) {
+    Some(v) => v
+    None => return None
+  }
+  let qkv = Array::make(conv_dim, (0.0 : Float))
+  let z = Array::make(inner, (0.0 : Float))
+  for i in 0..<conv_dim { qkv[i] = qkvz[i] }
+  for i in 0..<inner { z[i] = qkvz[conv_dim + i] }
+
+  let state = match st.ssm[layer] {
+    Some(s) => s
+    None => return None
+  }
+  let kernel = state.conv.kernel
+  state.conv.write(qkv)
+  let conv_w = match lazy_tensor(snap, pre + "ssm_conv1d.weight") {
+    Some(w) => w
+    None => return None
+  }
+  let conv_out = Array::make(conv_dim, (0.0 : Float))
+  for c in 0..<conv_dim {
+    let mut acc : Float = 0.0
+    for t in 0..<kernel {
+      acc = acc + state.conv.tap(t, c) * conv_w[t + c * kernel]
+    }
+    conv_out[c] = acc
+  }
+  state.conv.advance()
+  for c in 0..<conv_dim { conv_out[c] = conv_out[c] * sigmoid(conv_out[c]) }
+
+  let head_v = inner / hv
+  let q = Array::make(hk * ss_dim, (0.0 : Float))
+  let k = Array::make(hk * ss_dim, (0.0 : Float))
+  let v = Array::make(hv * head_v, (0.0 : Float))
+  for h in 0..<hk {
+    for d in 0..<ss_dim {
+      q[h * ss_dim + d] = conv_out[h * ss_dim + d]
+      k[h * ss_dim + d] = conv_out[hk * ss_dim + h * ss_dim + d]
+    }
+  }
+  for h in 0..<hv {
+    for d in 0..<head_v {
+      v[h * head_v + d] = conv_out[2 * hk * ss_dim + h * head_v + d]
+    }
+  }
+  for h in 0..<hk {
+    let seg_q = Array::make(ss_dim, (0.0 : Float))
+    let seg_k = Array::make(ss_dim, (0.0 : Float))
+    for d in 0..<ss_dim {
+      seg_q[d] = q[h * ss_dim + d]
+      seg_k[d] = k[h * ss_dim + d]
+    }
+    let nq = Array::make(ss_dim, (0.0 : Float))
+    let nk = Array::make(ss_dim, (0.0 : Float))
+    l2norm(seg_q, nq, snap.eps)
+    l2norm(seg_k, nk, snap.eps)
+    for d in 0..<ss_dim {
+      q[h * ss_dim + d] = nq[d]
+      k[h * ss_dim + d] = nk[d]
+    }
+  }
+
+  let ba = match q4_gemv(f.gpu, snap, pre + "ssm_beta_alpha.weight", 0, 2 * hv, x) {
+    Some(w) => w
+    None => return None
+  }
+  let beta_vec = Array::make(hv, (0.0 : Float))
+  let alpha_vec = Array::make(hv, (0.0 : Float))
+  for i in 0..<hv {
+    beta_vec[i] = ba[i]
+    alpha_vec[i] = ba[hv + i]
+  }
+  let dt = match lazy_tensor(snap, pre + "ssm_dt.bias") {
+    Some(w) => w
+    None => return None
+  }
+  let a_log = match lazy_tensor(snap, pre + "ssm_a") {
+    Some(w) => w
+    None => return None
+  }
+  let gate = Array::make(hv, (0.0 : Float))
+  let beta = Array::make(hv, (0.0 : Float))
+  for h in 0..<hv {
+    beta[h] = sigmoid(beta_vec[h])
+    gate[h] = softplus(alpha_vec[h] + dt[h]) * a_log[h]
+  }
+  let scale = Float::from_int(1) / @math.powf(Float::from_int(ss_dim), (0.5 : Float))
+  let out = Array::make(inner, (0.0 : Float))
+  for h in 0..<hv {
+    state.delta.step(h, h % hk, q, k, v, beta[h], gate[h], scale, out)
+  }
+
+  let norm_w = match lazy_tensor(snap, pre + "ssm_norm.weight") {
+    Some(w) => w
+    None => return None
+  }
+  let gated = Array::make(inner, (0.0 : Float))
+  for h in 0..<hv {
+    let mut ss : Float = 0.0
+    for d in 0..<head_v { ss = ss + out[h * head_v + d] * out[h * head_v + d] }
+    let inv = Float::from_int(1) / @math.powf(ss / Float::from_int(head_v) + snap.eps, (0.5 : Float))
+    for d in 0..<head_v {
+      let zv = z[h * head_v + d]
+      // qwen4exp difference vs qwen35 GDN: sigmoid output gate, not silu.
+      gated[h * head_v + d] = out[h * head_v + d] * inv * norm_w[d] * sigmoid(zv)
+    }
+  }
+  q4_gemv(f.gpu, snap, pre + "ssm_out.weight", 0, dim, gated)
+}
+
+// ---- full attention (dense QSA-tail window for pos < kpool) ----
+
+fn q4_rope_heads(v : Array[Float], n_heads : Int, head_dim : Int, pos : Int,
+                 sections : Array[Int], freq_base : Float) -> Unit {
+  for h in 0..<n_heads {
+    let seg = Array::make(head_dim, (0.0 : Float))
+    for d in 0..<head_dim { seg[d] = v[h * head_dim + d] }
+    rope_sectioned_apply(seg, [pos, pos, pos, 0], sections, freq_base)
+    for d in 0..<head_dim { v[h * head_dim + d] = seg[d] }
+  }
+}
+
+fn q4_attention_step(f : Q4Forward, st : Q4State, layer : Int,
+                     x : Array[Float]) -> Array[Float]? {
+  let snap = f.snap
+  let dim = snap.dim
+  let hd = snap.head_dim
+  let nh = snap.n_heads
+  let nkv = snap.n_kv
+  let pre = "blk." + layer.to_string() + "."
+  let qdim = nh * hd
+  let kvdim = nkv * hd
+  let pos = st.pos
+  if pos >= st.ctx_cap { return None }
+  if pos >= f.kpool { return None }
+  let qfull = match q4_gemv(f.gpu, snap, pre + "attn_q.weight", 0, 2 * qdim, x) {
+    Some(v) => v
+    None => return None
+  }
+  let k = match q4_gemv(f.gpu, snap, pre + "attn_k.weight", 0, kvdim, x) {
+    Some(v) => v
+    None => return None
+  }
+  let v = match q4_gemv(f.gpu, snap, pre + "attn_v.weight", 0, kvdim, x) {
+    Some(v) => v
+    None => return None
+  }
+  let q = Array::make(qdim, (0.0 : Float))
+  let gate = Array::make(qdim, (0.0 : Float))
+  for h in 0..<nh {
+    for d in 0..<hd {
+      q[h * hd + d] = qfull[h * 2 * hd + d]
+      gate[h * hd + d] = qfull[h * 2 * hd + hd + d]
+    }
+  }
+  let qnw = match lazy_tensor(snap, pre + "attn_q_norm.weight") {
+    Some(w) => w
+    None => return None
+  }
+  let knw = match lazy_tensor(snap, pre + "attn_k_norm.weight") {
+    Some(w) => w
+    None => return None
+  }
+  for h in 0..<nh {
+    let seg = Array::make(hd, (0.0 : Float))
+    for d in 0..<hd { seg[d] = q[h * hd + d] }
+    let ns = match q4_vec_rmsnorm(seg, qnw, snap.eps) { Some(v) => v; None => return None }
+    for d in 0..<hd { q[h * hd + d] = ns[d] }
+  }
+  for h in 0..<nkv {
+    let seg = Array::make(hd, (0.0 : Float))
+    for d in 0..<hd { seg[d] = k[h * hd + d] }
+    let ns = match q4_vec_rmsnorm(seg, knw, snap.eps) { Some(v) => v; None => return None }
+    for d in 0..<hd { k[h * hd + d] = ns[d] }
+  }
+  q4_rope_heads(q, nh, hd, pos, snap.rope_sections, snap.rope_freq_base)
+  q4_rope_heads(k, nkv, hd, pos, snap.rope_sections, snap.rope_freq_base)
+
+  let kc = st.k_cache[layer]
+  let vc = st.v_cache[layer]
+  for h in 0..<nkv {
+    for d in 0..<hd {
+      kc[pos * kvdim + h * hd + d] = k[h * hd + d]
+      vc[pos * kvdim + h * hd + d] = v[h * hd + d]
+    }
+  }
+  let scale = Float::from_int(1) / @math.powf(Float::from_int(hd), (0.5 : Float))
+  let attn = Array::make(qdim, (0.0 : Float))
+  let heads_per_kv = nh / nkv
+  for h in 0..<nh {
+    let kh = h / heads_per_kv
+    let scores = Array::make(pos + 1, (0.0 : Float))
+    for t in 0..=pos {
+      let mut acc : Float = 0.0
+      for d in 0..<hd {
+        acc = acc + q[h * hd + d] * kc[t * kvdim + kh * hd + d]
+      }
+      scores[t] = acc * scale
+    }
+    let probs = q4_softmax(scores)
+    for d in 0..<hd {
+      let mut acc : Float = 0.0
+      for t in 0..=pos {
+        acc = acc + probs[t] * vc[t * kvdim + kh * hd + d]
+      }
+      attn[h * hd + d] = acc * sigmoid(gate[h * hd + d])
+    }
+  }
+  q4_gemv(f.gpu, snap, pre + "attn_output.weight", 0, dim, attn)
+}
+
+// ---- MoE routing / FFN ----
+
+fn q4_route_impl(g : Q4Gpu?, snap : LazySnapshot, layer : Int, x : Array[Float])
+                 -> (Array[Int], Array[Float])? {
+  let pre = "blk." + layer.to_string() + "."
+  let logits = match q4_gemv(g, snap, pre + "ffn_gate_inp.weight", 0,
+                             snap.expert_count, x) {
+    Some(v) => v
+    None => return None
+  }
+  let probs = q4_softmax(logits)
+  let k = snap.expert_used
+  if k <= 0 || k > snap.expert_count { return None }
+  let experts = hv_topk(probs, k)
+  let mut sum : Float = 0.0
+  for e in experts { sum = sum + probs[e] }
+  // fork build_moe_ffn passes norm_w=true; clamp matches ggml softmax norm.
+  let floor = (0.00006103515625 : Float)
+  if sum < floor { sum = floor }
+  let scale = if snap.moe_ext.length() >= 4 {
+    Float::reinterpret_from_uint(snap.moe_ext[3].reinterpret_as_uint())
+  } else {
+    Float::from_int(1)
+  }
+  let weights = Array::make(k, (0.0 : Float))
+  for j in 0..<k {
+    weights[j] = probs[experts[j]] / sum * scale
+  }
+  Some((experts, weights))
+}
+
+pub fn q4_route_layer(snap : LazySnapshot, layer : Int, x : Array[Float])
+                      -> (Array[Int], Array[Float])? {
+  q4_route_impl(None, snap, layer, x)
+}
+
+fn q4_moe_ffn(f : Q4Forward, layer : Int, x : Array[Float])
+              -> Array[Float]? {
+  let snap = f.snap
+  let dim = snap.dim
+  let fe = snap.ffn_exp
+  let pre = "blk." + layer.to_string() + "."
+  let (experts, weights) = match q4_route_impl(f.gpu, snap, layer, x) {
+    Some(r) => r
+    None => return None
+  }
+  let acc = Array::make(dim, (0.0 : Float))
+  for j in 0..<experts.length() {
+    let e = experts[j]
+    let gate = match q4_gemv_expert(f.gpu, snap, pre + "ffn_gate_exps.weight", e, x) {
+      Some(v) => v
+      None => return None
+    }
+    let up = match q4_gemv_expert(f.gpu, snap, pre + "ffn_up_exps.weight", e, x) {
+      Some(v) => v
+      None => return None
+    }
+    let act = Array::make(fe, (0.0 : Float))
+    for i in 0..<fe { act[i] = hv_silu(gate[i]) * up[i] }
+    let down = match q4_gemv_expert(f.gpu, snap, pre + "ffn_down_exps.weight", e, act) {
+      Some(v) => v
+      None => return None
+    }
+    let w = weights[j]
+    for i in 0..<dim { acc[i] = acc[i] + w * down[i] }
+  }
+  // shared expert + sigmoided 1-D gate
+  let sg = match q4_gemv(f.gpu, snap, pre + "ffn_gate_shexp.weight", 0, fe, x) {
+    Some(v) => v
+    None => return None
+  }
+  let su = match q4_gemv(f.gpu, snap, pre + "ffn_up_shexp.weight", 0, fe, x) {
+    Some(v) => v
+    None => return None
+  }
+  let sact = Array::make(fe, (0.0 : Float))
+  for i in 0..<fe { sact[i] = hv_silu(sg[i]) * su[i] }
+  let sdown = match q4_gemv(f.gpu, snap, pre + "ffn_down_shexp.weight", 0, dim, sact) {
+    Some(v) => v
+    None => return None
+  }
+  let gate_vec = match lazy_tensor(snap, pre + "ffn_gate_inp_shexp.weight") {
+    Some(w) => w
+    None => return None
+  }
+  let mut gdot : Float = 0.0
+  for i in 0..<dim { gdot = gdot + x[i] * gate_vec[i] }
+  let sw = sigmoid(gdot)
+  for i in 0..<dim { acc[i] = acc[i] + sw * sdown[i] }
+  Some(acc)
+}
+
+// ---- output head ----
+
+fn q4_lm_head(f : Q4Forward, hidden : Array[Float], top_n : Int)
+              -> (Array[Int], Bool)? {
+  let snap = f.snap
+  let t = match lazy_tensor_meta(snap, "output.weight") {
+    Some(t) => t
+    None => return None
+  }
+  let dim = snap.dim
+  let vocab = snap.vocab
+  let n = if top_n < 10 { 10 } else { top_n }
+  let best_ids = Array::make(n, 0)
+  let best_vals = Array::make(n, (-1000000000.0 : Float))
+  let mut finite = true
+  let push_val = fn(v : Int, val : Float) {
+    if !val.is_finite() { finite = false }
+    if val > best_vals[0] {
+      best_vals[0] = val
+      best_ids[0] = v
+      let mut k = 0
+      while k < n - 1 && best_vals[k] > best_vals[k + 1] {
+        let tv = best_vals[k]; best_vals[k] = best_vals[k + 1]; best_vals[k + 1] = tv
+        let ti = best_ids[k]; best_ids[k] = best_ids[k + 1]; best_ids[k + 1] = ti
+        k = k + 1
+      }
+    }
+  }
+  match f.gpu {
+    Some(gv) => {
+      let row_cap_y = gv.max_y
+      let row_cap_e = gv.max_elems / dim
+      let chunk = if row_cap_y < row_cap_e { row_cap_y } else { row_cap_e }
+      if chunk <= 0 { return None }
+      let mut start = 0
+      while start < vocab {
+        let cnt = if vocab - start < chunk { vocab - start } else { chunk }
+        let vals = match q4_gpu_gemv_rows(gv, snap, t, start, cnt, hidden) {
+          Some(v) => v
+          None => return None
+        }
+        for i in 0..<cnt { push_val(start + i, vals[i]) }
+        start = start + cnt
+      }
+    }
+    None => {
+      let hbuf = q4_to_fa(hidden)
+      let p = lw_path_bytes(snap.path)
+      let half = vocab / 2
+      let bufA = FixedArray::make(half, (0.0 : Float))
+      let gotA = @ffi.moonku_gguf_lm_head(p, snap.path.length(), t.data_off,
+                                          t.gg_type, vocab, hbuf, dim, 0, half, bufA)
+      if gotA != half { return None }
+      let rest = vocab - half
+      let bufB = FixedArray::make(rest, (0.0 : Float))
+      let gotB = @ffi.moonku_gguf_lm_head(p, snap.path.length(), t.data_off,
+                                          t.gg_type, vocab, hbuf, dim, half, vocab, bufB)
+      if gotB != rest { return None }
+      for v in 0..<vocab {
+        let val = if v < half { bufA[v] } else { bufB[v - half] }
+        push_val(v, val)
+      }
+    }
+  }
+  let out : Array[Int] = []
+  for i in 0..<n { out.push(best_ids[n - 1 - i]) }
+  Some((out, finite))
+}
+
+// ---- one token step ----
+
+pub fn q4_forward_token(f : Q4Forward, st : Q4State, tok : Int)
+                        -> Result[Q4Result, String] {
+  let snap = f.snap
+  let dim = snap.dim
+  let hc = snap.hc_count
+  if st.pos >= st.ctx_cap { return Err("Q4: context cap exceeded") }
+  // Initial dense QSA-tail slice supports pos < kpool only.
+  if st.pos >= f.kpool {
+    return Err("Q4: QSA indexer long-context forward not implemented (pos>=4)")
+  }
+  if tok < 0 || tok >= snap.vocab { return Err("Q4: token out of range") }
+  let te = match lazy_tensor_meta(snap, "token_embd.weight") {
+    Some(t) => t
+    None => return Err("Q4: token_embd missing")
+  }
+  let e0 = match q4_dequant_row(snap.path, te.data_off, te.gg_type, dim, tok) {
+    Some(v) => v
+    None => return Err("Q4: embedding row dequant failed")
+  }
+  let mut res_hc = Array::make(hc * dim, (0.0 : Float))
+  for c in 0..<hc {
+    for d in 0..<dim { res_hc[c * dim + d] = e0[d] }
+  }
+  let layer_rms : Array[Float] = []
+  let mut finite = q4_all_finite(res_hc)
+  for il in 0..<f.trunk_layers {
+    if snap.ple_layer == il {
+      res_hc = match q4_ple_apply(f, st, tok, res_hc) {
+        Some(v) => v
+        None => return Err("Q4: PLE step failed at layer " + il.to_string())
+      }
+    }
+    let (mixed, inj_attn) = match q4_hc_mix_layer(f, "blk." + il.to_string() + ".hc_attn", res_hc) {
+      Some(v) => v
+      None => return Err("Q4: HC attn mix failed at layer " + il.to_string())
+    }
+    let block_out = if f.attn_layers[il] {
+      match q4_attention_step(f, st, il, mixed) {
+        Some(v) => v
+        None => return Err("Q4: attention failed at layer " + il.to_string())
+      }
+    } else {
+      match q4_ssm_step(f, st, il, mixed) {
+        Some(v) => v
+        None => return Err("Q4: SSM failed at layer " + il.to_string())
+      }
+    }
+    res_hc = match q4_hc_combine_core(res_hc, block_out, inj_attn, hc, dim) {
+      Some(v) => v
+      None => return Err("Q4: HC attn combine failed at layer " + il.to_string())
+    }
+    let (mixed2, inj_ffn) = match q4_hc_mix_layer(f, "blk." + il.to_string() + ".hc_ffn", res_hc) {
+      Some(v) => v
+      None => return Err("Q4: HC ffn mix failed at layer " + il.to_string())
+    }
+    let ffn_out = match q4_moe_ffn(f, il, mixed2) {
+      Some(v) => v
+      None => return Err("Q4: MoE failed at layer " + il.to_string())
+    }
+    res_hc = match q4_hc_combine_core(res_hc, ffn_out, inj_ffn, hc, dim) {
+      Some(v) => v
+      None => return Err("Q4: HC ffn combine failed at layer " + il.to_string())
+    }
+    if !q4_all_finite(res_hc) { finite = false }
+    layer_rms.push(q4_rms(res_hc))
+  }
+  // advance PLE token history after using it for this token
+  let np = st.prev_tokens.length()
+  if np > 0 {
+    for i in 0..<(np - 1) { st.prev_tokens[i] = st.prev_tokens[i + 1] }
+    st.prev_tokens[np - 1] = tok
+  }
+  st.pos = st.pos + 1
+  let compact = match q4_hc_final(f, res_hc) {
+    Some(v) => v
+    None => return Err("Q4: final HC mixer failed")
+  }
+  if !q4_all_finite(compact) { finite = false }
+  let hidden_rms = q4_rms(compact)
+  let (top, logits_ok) = match q4_lm_head(f, compact, 10) {
+    Some(r) => r
+    None => return Err("Q4: LM head failed")
+  }
+  if !logits_ok { finite = false }
+  Ok({ top, hidden_rms, layer_rms, finite })
+}
+
+///| CLI harness: one real token through the 40-layer trunk.
+pub fn run_q4_full_forward(gidx_path : String, tok : Int) -> Bool {
+  println("=== MoonKUDA qwen4 full forward (FP32, 40 trunk layers) ===")
+  let f = match q4_forward_build(gidx_path, 8) {
+    Ok(f) => f
+    Err(e) => {
+      println("Q4 FULL: FAIL " + e)
+      return false
+    }
+  }
+  println("MODEL: arch=\{f.snap.arch} trunk=\{f.trunk_layers} dim=\{f.snap.dim} " +
+          "experts=\{f.snap.expert_count}/\{f.snap.expert_used} vocab=\{f.snap.vocab} " +
+          "ple=\{f.snap.ple_layer} kpool=\{f.kpool} gpu=\{f.gpu is Some(_)}")
+  let st = q4_state_new(f, 8)
+  let t0 = @ffi.moonku_time_ms()
+  let res = match q4_forward_token(f, st, tok) {
+    Ok(r) => r
+    Err(e) => {
+      println("Q4 FULL: FAIL " + e)
+      q4_forward_free(f)
+      return false
+    }
+  }
+  let t1 = @ffi.moonku_time_ms()
+  match f.gpu {
+    Some(g) => {
+      println("Q4 PROFILE: calls=\{g.calls} fused=\{g.fused_calls} bytes=\{g.bytes} " +
+              "ms_fused=\{(g.t_fused / 1000L).to_string()} " +
+              "ms_raw=\{(g.t_raw / 1000L).to_string()} " +
+              "ms_dequant=\{(g.t_dequant / 1000L).to_string()} " +
+              "ms_copy=\{(g.t_copy / 1000L).to_string()} " +
+              "ms_launch=\{(g.t_launch / 1000L).to_string()} " +
+              "ms_read=\{(g.t_read / 1000L).to_string()} " +
+              "ms_sync=\{(g.t_sync / 1000L).to_string()} " +
+              "ms_unpack=\{(g.t_unpack / 1000L).to_string()}")
+    }
+    None => ()
+  }
+  let mut lr = "Q4 LAYER-RMS:"
+  for i in 0..<res.layer_rms.length() {
+    if i % 4 == 0 || i == res.layer_rms.length() - 1 {
+      lr = lr + " l" + i.to_string() + "=" + res.layer_rms[i].to_string()
+    }
+  }
+  println(lr)
+  println("Q4 HIDDEN: finite=\{res.finite} rms=\{res.hidden_rms} " +
+          "top10=\{@debug.to_string(res.top)}")
+  let ok = res.finite && res.top.length() >= 10 &&
+           res.hidden_rms > (0.0 : Float) && res.hidden_rms < (10000.0 : Float)
+  q4_forward_free(f)
+  println("Q4 FULL: \{if ok { "PASS" } else { "FAIL" }} ms=\{(t1 - t0).to_string()}")
+  ok
+}

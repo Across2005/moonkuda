@@ -1,0 +1,66 @@
+# F:\ 读取参数实测（2026-12-17）
+# 环境：Windows，PowerShell 5.1，.NET FileStream 不可用 → C# P/Invoke CreateFileW/ReadFile/WriteFile
+# 方法：FILE_FLAG_NO_BUFFERING（绕过 OS 读缓存），512 MiB 临时文件 F:\_moonkuda_bench.tmp，测试后已删除。
+# 说明：本机 PowerShell 输出含中文，采集前置 [Console]::OutputEncoding = UTF8。
+
+=== 设备识别 ===
+Get-Volume F:
+  DriveLetter        : F
+  FileSystem         : NTFS
+  FileSystemLabel    : EAGET
+  AllocationUnitSize : 4096
+  Size               : 320069271552   (约 298.1 GiB / 320.07 GB)
+  SizeRemaining      : 319961362432
+  DriveType          : Fixed         (USB 大容量存储被 Windows 标为 Fixed，不代表内置盘)
+  HealthStatus       : Healthy
+
+Get-Disk 2:
+  FriendlyName       : EAGET PHDD
+  SerialNumber       : 1905310179241
+  PartitionStyle     : MBR
+  LogicalSectorSize  : 512
+  PhysicalSectorSize : 4096
+  BusType            : USB
+
+Get-PhysicalDisk:
+  DeviceId 1 : SKHynix_HFS001TFP9X205N  1,024,209,543,168 B  SSD  NVMe
+  DeviceId 2 : EAGET PHDD                 320,072,933,376 B  Unspecified  USB
+  DeviceId 0 : UMIS RPJYJ512MML1QWY        512,110,190,592 B  SSD  NVMe
+
+IOCTL_STORAGE_QUERY_PROPERTY(\\.\F:):
+  StorageDeviceProperty: BusType=7 (USB) Removable=0 CommandQueueing=0
+    Vendor='PHDD' Product='0215' Revision='1905310179241'
+  SeekPenaltyProperty: failed errno=1（USB 桥不提供该属性；随机 4K 实测与 HDD 一致）
+  TrimProperty: TrimEnabled=0
+  WriteCache: 存在（详见原始字节 1C-1C-02-02-02-01）
+
+=== 实测结果（512 MiB 测试文件，文件已清理 exists=False）===
+[第一轮：4 MiB 顺序块]
+SEQ_WRITE: 512.0 MiB in 6.316 s = 81.1 MiB/s (85.0 MB/s)
+SEQ_READ: 512.0 MiB in 6.111 s = 83.8 MiB/s (87.9 MB/s)
+SEQ_READ_4K_QD1: 8192 blocks in 1522.4 ms = 5381 IOPS (21.0 MiB/s)
+RAND_READ_4K_QD1: 800 ops in 6809.5 ms = 117.5 IOPS, avg 8.51 ms/op
+RAND_READ_4K_QD4: 6400 ops in 33520.9 ms = 190.9 IOPS, 0.7 MiB/s, approx avg latency 20.95 ms
+RAND_READ_4K_QD16: 6400 ops in 24576.8 ms = 260.4 IOPS, 1.0 MiB/s, approx avg latency 61.44 ms
+RAND_READ_4K_QD32: 6400 ops in 24499.4 ms = 261.2 IOPS, 1.0 MiB/s, approx avg latency 122.50 ms
+RAND_WRITE_4K_QD1: 400 ops in 1492.5 ms = 268.0 IOPS, avg 3.73 ms/op
+
+[第二轮：64 KiB 顺序块]
+SEQ_WRITE: 512.0 MiB in 6.198 s = 82.6 MiB/s (86.6 MB/s)
+SEQ_READ: 512.0 MiB in 6.070 s = 84.4 MiB/s (88.5 MB/s)
+SEQ_READ_4K_QD1: 8192 blocks in 1568.9 ms = 5221 IOPS (20.4 MiB/s)
+RAND_READ_4K_QD1: 800 ops in 6705.7 ms = 119.3 IOPS, avg 8.38 ms/op
+RAND_READ_4K_QD4: 6400 ops in 33607.8 ms = 190.4 IOPS, 0.7 MiB/s, approx avg latency 21.00 ms
+RAND_READ_4K_QD16: 6400 ops in 24715.6 ms = 258.9 IOPS, 1.0 MiB/s, approx avg latency 61.79 ms
+RAND_READ_4K_QD32: 6400 ops in 24473.6 ms = 261.5 IOPS, 1.0 MiB/s, approx avg latency 122.37 ms
+RAND_WRITE_4K_QD1: 400 ops in 1462.3 ms = 273.5 IOPS, avg 3.66 ms/op
+
+Cleanup: exists=False
+
+=== 结论（读取参数口径）===
+- 顺序读写上限约 84–88 MB/s（4 MiB/64 KiB 块几乎一致）；不是 NVMe SSD 量级。
+- 4 KiB 随机读：QD1 约 118 IOPS / 8.4–8.5 ms；QD4 约 191 IOPS；QD16/32 最高约 261 IOPS，
+  但延迟从 21 ms 涨到 61–122 ms，说明该 USB 桥 CommandQueueing=0、加深队列不再提吞吐。
+- 单线程 4 KiB 顺序读只有 21 MiB/s，而大块顺序读 84–88 MiB/s：I/O 必须合并成大块（≥64 KiB，
+  优选 1 MiB），不能按 4 KiB 单发逐页读。
+- 4 KiB 随机写 268–274 IOPS（3.7 ms/op，有写缓存且未逐次 FUA；掉电一致性需 FlushFileBuffers）。

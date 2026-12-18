@@ -1,0 +1,95 @@
+Warning: Main package `across2005/moonkuda/src` uses blackbox-only test inputs (`_test.mbt` files) in package directory "\\?\E:\A3.8\release\moonkuda\src". Main packages will stop generating blackbox tests in a future release. Move public behavior into a non-main package and keep the main package as an entrypoint.
+moonkuda_stub.c
+  正在创建库 E:\A3.8\release\moonkuda\_build\native\debug\test\src\engine\engine.internal_test.lib 和对象 E:\A3.8\release\moonkuda\_build\native\debug\test\src\engine\engine.internal_test.exp
+  正在创建库 E:\A3.8\release\moonkuda\_build\native\debug\test\ffi\ffi.internal_test.lib 和对象 E:\A3.8\release\moonkuda\_build\native\debug\test\ffi\ffi.internal_test.exp
+  正在创建库 E:\A3.8\release\moonkuda\_build\native\debug\test\ffi\ffi.blackbox_test.lib 和对象 E:\A3.8\release\moonkuda\_build\native\debug\test\ffi\ffi.blackbox_test.exp
+  正在创建库 E:\A3.8\release\moonkuda\_build\native\debug\test\src\src.internal_test.lib 和对象 E:\A3.8\release\moonkuda\_build\native\debug\test\src\src.internal_test.exp
+  正在创建库 E:\A3.8\release\moonkuda\_build\native\debug\test\src\src.blackbox_test.lib 和对象 E:\A3.8\release\moonkuda\_build\native\debug\test\src\src.blackbox_test.exp
+  正在创建库 E:\A3.8\release\moonkuda\_build\native\debug\test\src\engine\engine.blackbox_test.lib 和对象 E:\A3.8\release\moonkuda\_build\native\debug\test\src\engine\engine.blackbox_test.exp
+P1-2 UPLOAD: tensors=284
+P1-2 UPLOAD: largest tensor bytes=270172160
+P1-2 RESIDENT: tensors=284 device_bytes=800881920
+P1-2 VERIFY: token_embd.weight bytes=270172160 mismatches=0
+P1-2 VERIFY: blk.23.attn_k_norm.weight bytes=1024 mismatches=0
+P1-2 VERIFY: blk.0.ffn_gate.weight bytes=3899392 mismatches=0
+P1-3 STATE: kv_layers=6 (stride=1024 f32/token, capacity=4096) conv_layers=18 (ring=24576 f32) delta_layers=18 (state=262144 f32) total_bytes=121307136
+P1-3 KVSLOT: mismatches=0
+P1-5 TOK0: maxrel=5.9604645e-8 conv_diff=0.0000013709068 q_diff=6.4074993e-7 k_diff=5.364418e-7 state_diff=6.7055225e-8
+P1-5 TOK1: maxrel=4.7683716e-7 conv_diff=0.000002026558 q_diff=7.1525574e-7 k_diff=7.599592e-7 state_diff=2.2351742e-7
+PROBE5: module+entry ok
+P1-0 RECONCILE: arch=qwen35 layers=24 (declared 25) attn_layers=24 ssm_layers=18 dim=1024 heads=8/2 head_dim=256 ffn=3584 ctx=262144 weight_bytes=800881920
+P1-0 BANDWIDTH: bytes=134217728 iters=20 d2d=127.92564 GB/s (20.983711 ms) h2d_pinned=27.01739 GB/s (99.356544 ms)
+P1-0 BANDWIDTH: bytes=536870912 iters=20 d2d=126.64037 GB/s (84.78669 ms) h2d_pinned=19.4006 GB/s (553.458 ms)
+L25 O1-hy: down dtypes q4k=24 q6k=23 max_slice=1290240 bytes_per_token=1072594944
+L25 O1-q4: recurrent=30 max_slice=204800 bpt=78643200
+L25 O1-q4: qmap=24/8/8/0 down17=8 slice0=16 bpt=78643200
+PROBE rc=0
+PROBE y0=0.9999998 y1=0.9999998
+P2-2 PLANE: PLANE: tier0=0B tier1=4096/8192B tier2=4096/8192B hits1=0 hits2=0 misses=1 evictions=0
+P2-2 PLANE2: PLANE: tier0=0B tier1=8192/8192B tier2=8192/8192B hits1=1 hits2=0 misses=3 evictions=2
+P2-3 H2D: bytes=56623104 ms=5.742592 GB/s=9.8602 (legacy path)
+P2-3b RING H2D: bytes=113246208 ms=4.779872 GB/s=23.69231
+P2-3b LEGACY H2D: ms=4.435168 GB/s=9.375652
+P2-3b RING STATS: PLANE: tier0=0B tier1=113246208/268435456B tier2=115015680/115015680B hits1=1 hits2=130 misses=0 evictions=2
+P2-4 MOE: experts_dev=5,23,25,34,42,77,103,121, experts_host=5,23,25,34,42,77,103,121,
+P2-4 MOE: weight_maxrel=1.4901161e-7 out_maxrel=1.1175871e-7 dev0=-0.039307352 host0=-0.039307415
+P2-4 MOE PLANE: PLANE: tier0=0B tier1=24477696/268435456B tier2=24477696/67108864B hits1=0 hits2=0 misses=24 evictions=0
+P1-6 REAL: dev_id=188021 host_id=188021 logits_sample_maxrel=0.0000037405605 top1_dev=13.863098 top1_host=13.863089
+P1-6b TIE: id=100 (expect 100)
+P1-7a EMBED: maxdiff=0 v0=3.5/3.5
+P1-7b FFN: maxrel=5.811453e-7 res_diff=0
+P1-7c LAYER: maxrel=0.0000013113022 dev0=0.2526701 host0=0.25267017
+P1-7d LAYERS: n=24 attn=6 recurrent=18
+P1-7d GEN: tokens=2:15,1 (host anchor 2:15,1)
+[S0-BUDGET] getinfo_rc=0 free=4654628864 total=8518369280 pool=4117757952
+P1-9b PERF: prefill_ms=32 (3 tokens) decode_ms=265 (16 tokens) ms_per_token=16.5625 tok_per_s=60.377357
+P1-9c ORACLE: device=11,353,599,264,3296,883,279,4864 oracle=11,353,599,264,3296,883,279,4864
+P1-8a HOST t0: -0.31803733,0.19150607,-0.14507055,-0.14739344
+P1-8a HOST t1: -0.08494577,0.08382295,0.7522389,0.030722821
+P1-8a BATCHGEMV: maxrel=8.940697e-7 dev=-0.31803742,-0.08494583,0.25223947,0.28032556,0.1915063,0.08382293,-0.12657838,-0.18186918
+FUSEDREL kind=Q4K m=1 k=256 maxrel=0
+Q4KREALBLOCK oracle_vs_host=0 device_vs_oracle=0
+FUSEDREL kind=Q4K m=1 k=256 maxrel=0
+FUSEDREL kind=BF16 m=4 k=2048 maxrel=0
+FUSEDREL kind=Q8_0 m=4 k=2048 maxrel=0
+FUSEDREL kind=Q6K m=4 k=2048 maxrel=0
+FUSEDREL kind=Q4K m=4 k=2048 maxrel=0
+FUSEDREL kind=BF16 m=1 k=256 maxrel=0
+P2-8 HUB: bytes=0 replay=4794/3228 hits1=10026 misses=8022
+P2-8 H STEPS1: [796,952,800,840,940,920,764,924,]
+P2-8 H R1: 120029,120030,24978,3080,507,33,
+P2-8 H R2: 120029,120030,24978,3080,507,33,
+P2-8 ATTR: fwd0_ms=844 head_ms=0
+P2-8 H STEPS2: [732,644,700,580,704,688,560,672,]
+P2-8 PERF: median_ms=688 tok_per_s=1.4534883 steps=6
+P2-8 H PLANE0: PLANE: tier0=2336046592B tier1=0/4117757952B tier2=0/300000000B hits1=0 hits2=0 misses=0 evictions=0
+P2-8 H PLANE1: PLANE: tier0=2336046592B tier1=4117598208/4117757952B tier2=0/300000000B hits1=10026 hits2=0 misses=8022 evictions=3725
+[S0-BUDGET] getinfo_rc=0 free=4444913664 total=8518369280 pool=3908042752
+[S0-BUDGET] getinfo_rc=0 free=4444913664 total=8518369280 pool=3908042752
+[S0-BUDGET] getinfo_rc=0 free=4444913664 total=8518369280 pool=3908042752
+P2-5 B LAYER1: maxrel=2.682209e-7
+P2-5 B LAYER2: maxrel=2.9802322e-7
+P2-5 B LAYER3: maxrel=4.172325e-7
+P2-5 B CHAIN: overall maxrel=4.172325e-7
+P2-5 D-1 EMBED: maxdiff=0
+P2-5 D-2 DENSE: maxrel=4.4703484e-7
+P2-7 G DEV: tokens=120029,120030, ms=2515
+P2-7 G: dev=120029,120030, host=120029,120030,
+P2-5 C-1 TIER0: bytes=2336046592 GiB_x100=217
+P2-5 C-2 VRAM: 512MiB probe rc=0
+P2-5 E NORMS dev=[0.09096509,9.103479,9.322742,9.789575,10.496484,11.343726,11.368576,11.255252,16.745174,] host=[0.09096508,9.103483,9.322746,9.7895775,10.496487,11.343731,11.36858,11.255256,16.745174,]
+P2-5 E FORWARD: rel_l2=0.0000037066607 maxrel=0.00018292665 maxabs=0.0005187988 norms_maxrel=4.2035302e-7 norms_n=9
+P2-5 A-1 ROPE: maxrel=5.662441e-7 (hd=128 half=64)
+P2-5 A-2 ATTN: maxrel=2.9802322e-7 (blk.1 pos 0..3)
+L22 T: bitwise_equal=true h1_0=6.2334375 h2_0=6.2334375 h1_7=7.643588 h2_7=7.643588
+Q0-1 DIFF qr maxdiff=0.0000042915344 at 2039 | kr maxdiff=0.0000054836273 at 21 | Kcache maxdiff=0.0000054836273 at 789
+Q0-1 HOST h0 scores=0,0,0,3.7871773 probs=0.021217164,0.021217164,0.021217164,0.93634856
+Q0-1 SEQ4: maxrel=0.0000014305115 | ATTN diff=0.000002026558 at 568 | hd attn diff: 0.0000013709068,0.0000015497208,0.000002026558,7.748604e-7,0.0000011920929,0.0000013113022,0.0000014305115,0.0000013113022 | PROJ diff=0.0000014901161 at 92 | dev x1=0.7691498 host x1=0.76915026 dev qf0=0.21068454 host qf0=0.21068439 dev qf1=0.18384671 host qf1=0.18384703 dev k0=-0.33576894 host kRAW0=-0.12512714 dev qN1=0.4827044 host qN1=0.48270497 dev qN0=0.5203295 host qN0=0.52032876 dev qN257=1.3594445 host qN257=1.359444 dev qr0=-0.26259455 host qr0=-0.26259392 dev kr0=0.27172914 host kr0=0.27172926 | dev Kslot0=0.27172914 host Kslot0=0.27172926 dev Vslot0=0.31513816 host Vslot0=0.3151385 | p3 host: 0.93634856,0.9455624,0.8774699,0.81959325,0.9986848,0.99979323,0.9642807,1 | p3 per head: 0.9363483,0.9455624,0.8774697,0.81959355,0.99868494,0.9997933,0.9642807,1 | dev sig0=0.2467203 host sig0=0.24672034 dev attn0=0.072802 host attn0=0.07280211 dev attn1=0.25869584 host attn1=0.25869602 dev proj0=0.03318478 host proj0=0.033184603 | dev scores=0,0,0,3.7871754 dev probs=0.0212172,0.0212172,0.0212172,0.9363483 | crosscheck: host dot of DEV qr/K slot3 (scaled) = 3.7871742
+Q0-1 DIFF qr maxdiff=0.0000042915344 at 2039 | kr maxdiff=0.0000054836273 at 21 | Kcache maxdiff=0.0000054836273 at 21
+Q0-1 SEQ1: maxrel=0.0000012516975 | ATTN diff=0.000002026558 at 568 | hd attn diff: 0.0000012516975,0.00000166893,0.000002026558,0.0000012516975,0.0000013113022,0.0000014305115,0.0000015497208,0.0000013113022 | PROJ diff=0.0000012814999 at 978 | dev x1=0.7691498 host x1=0.76915026 dev qf0=0.21068454 host qf0=0.21068439 dev qf1=0.18384671 host qf1=0.18384703 dev k0=-0.33576894 host kRAW0=-0.12512714 dev qN1=0.4827044 host qN1=0.48270497 dev qN0=0.5203295 host qN0=0.52032876 dev qN257=1.3594445 host qN257=1.359444 dev qr0=0.5203295 host qr0=0.52032876 dev kr0=-0.33576894 host kr0=-0.33576906 | dev Kslot0=-0.33576894 host Kslot0=-0.33576906 dev Vslot0=0.31513816 host Vslot0=0.3151385 | p3 host: 0,0,0,0,0,0,0,0 | dev sig0=0.2467203 host sig0=0.24672034 dev attn0=0.07775098 host attn0=0.07775108 dev attn1=0.27628163 host attn1=0.27628174 dev proj0=0.022127926 host proj0=0.022127626 | crosscheck: host dot of DEV qr/K slot3 (scaled) = 3.7871747
+PROBE rc=0
+PROBE y0=0.9999998
+PROBE-D rc=0
+PROBE-D maxrel=1.5556577e-7 dev0=-0.013761698 host0=-0.013761699
+P1-1 ARCH: arch=qwen35 layers=24 (full_attn=6 recurrent=18) dim=1024 ffn=3584 heads=8/2 head_dim=256 ctx=262144 vocab=248320 tied=true rope_base=10000000 rope_dims=64 ssm_state=128 kv_per_token=12288B
+Total tests: 129, passed: 129, failed: 0.

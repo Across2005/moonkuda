@@ -14,8 +14,8 @@ MoonKUDA 是 MoonBit 原生的本地大语言模型推理引擎核心。配置�
 | 权重格式 | MKW1 快照；GGUF 直连索引 GIDX v1 / v2 |
 | 反量化 | F32、Q4_0、Q8_0、Q4_K、Q6_K、BF16、IQ1_S；专家切片按需读取 |
 | 设备算子 | 13 个 PTX kernel：9 个通用算子 + 4 个量化融合 GEMV 核（Q8_0/Q4_K/Q6_K/BF16），三方逐位一致 |
-| 模型覆盖 | Qwen dense / SSM 完整层；gemma4 MoE 30 层；hy_v3 MoE 48 层；qwen4exp 部分验证 |
-| 验收 | `selfcheck` 五项自洽性契约；96 项测试全过；证据日志留在 `docs/evidence/` |
+| 模型覆盖 | Qwen dense / SSM 完整层；gemma4 MoE 30 层；hy_v3 MoE 48 层；qwen4exp 40 层 GPU 加速前向（Q4_K/Q8_0/Q5_K/IQ 融合内核，约 3.3–3.9 s/token，短窗口 pos<4） |
+| 验收 | `selfcheck` 五项自洽性契约；146 项测试全过；证据日志留在 `docs/evidence/` |
 | 许可 | MIT；仅参考 KUDA 设计思想，不包含其源码 |
 
 ## 纯 GPU 引擎重写（进行中）
@@ -120,7 +120,7 @@ tests/      MKW1 加载器单测夹具
 ```bash
 # 类型检查 / 单测（不需要 GPU）
 moon check --target native
-moon test --target native          # 96/96
+moon test --target native          # 146/146
 
 # CPU sim 端到端
 moon build --target native
@@ -311,7 +311,7 @@ SKIPPED 表示该架构的对应契约尚未定义；引擎不对其下结论，
 
 | 检查项 | 结果 | 证据 |
 | --- | --- | --- |
-| `moon check` / `moon test` | 0 error；96/96 通过 | 本地构建输出 |
+| `moon check` / `moon test` | 0 error；146/146 通过 | 本地构建输出 |
 | 量化融合 GEMV 设备核 | 4 核与 CPU 孪生、ggml 权威实现三方逐位一致（真实 GGUF 块） | `docs/evidence/r1-02-q4k-fix-2026-12-11.log` |
 | 设备带宽基准 | D2D 147.4/137.9 GB/s；pinned H2D 26.4 GB/s（CUDA event 计时） | `docs/evidence/p1-0-reconcile-2026-12-12.log` |
 | 0.8B 权重驻留显存 | 284 张量 800,881,920 B，逐字节回读 0 差异 | `docs/evidence/p1-2-weight-residency-2026-12-12.log` |
@@ -325,6 +325,9 @@ SKIPPED 表示该架构的对应契约尚未定义；引擎不对其下结论，
 | gemma4 完整前向 | 30 层 RMS 0.98 → 4.85，无爆炸；top-10 随 token 变化 | `docs/evidence/gemma4-full-forward.log` |
 | hy-mt3 A/B/C | 大小精确匹配；路由有区分度；48 层前向跑通；`selfcheck` 全项 PASS | `docs/evidence/hy-mt3-batch-tests.md` |
 | qwen4exp 批次 D | 两分片 20.48 GB 匹配；GIDX、IQ1_S 切片、F32 路由与元数据 PASS | `docs/evidence/qwen4-batch-d.md` |
+| qwen4exp L37 前向基线 | trunk=40 / 10 attn + 30 SSM；`q4full` token 1/2 finite、top10 有区分、重复一致；selfcheck C1–C5 PASS | `docs/evidence/l37-qwen4-forward-2026-12-17.log` |
+| qwen4exp GPU 前向（P1/P2） | GPU F32 GEMV + 并行反量化 + Q4_K/Q8_0 融合内核；`q4full` token 1/2 约 3.92/3.97 s/token（host 基线 34.2 s，约 8.7×），RMS/top10 与基线一致；selfcheck 与 146 测试全过 | `docs/evidence/l37-qwen4-gpu-2026-12-17.log` |
+| qwen4exp L38 全量融合 | Q5_K + IQ1_S/IQ2_XXS/IQ2_XS/IQ1_M 融合 kernel + 设备查表 + expert 原始切片上传 + GGUF 句柄缓存；`q4full` token 1/2 约 3.34/3.89 s/token（`fused=1473/1513`、`ms_dequant≈42 ms`），RMS/top10 与 host 基线一致；selfcheck 与 146 测试全过 | `docs/evidence/l38-qwen4-fused-2026-12-17.log` |
 | 工作台与 MoE 接入 | 全盘检索 99 个 GGUF / 53 个逻辑模型；hy-mt3 三级探测全 PASS 且服务生成 token；qwen4exp 元数据 PASS、端到端标未实现 | `docs/evidence/workbench-and-moe.log` |
 
 hy-mt3 Q4_K_M 为 19,502,694,048 字节。48 层前向单次约 25.1 s（层 17.3 s + LM head 7.3 s，release），层 RMS 平滑无爆炸，两次不同 token 的 top-10 完全不同。批量复跑：
@@ -345,7 +348,7 @@ bash tools/run_batch_tests.sh \
 | Qwen3.8-0.8B / Qwen3.5-2B | 完整层堆叠真实权重前向通过；SSM 按 Gated Delta Net 公式在 MoonBit 侧实现 |
 | gemma4 26B A4B | 30 层、128 专家 / top-8、GELU GEGLU、共享专家 + 路由专家；完整前向与 token 区分度通过；GIDX v1 未定义 hy_v3 张量名，C2-C5 为 SKIPPED |
 | hy_v3 / Hy-MT3-30B-A3B | 48 层、dim=2048、heads=32/4、128 专家 / top-8、ffn_exp=768、sigmoid gating、`expert_weights_norm=1`、scale=2.826、RoPE base=11158840；`selfcheck` 全项 PASS |
-| qwen4exp / Qwen4-35B-A3B | 41 层、256 专家 / top-8、RoPE dim=64；两分片下载完成；元数据、IQ1_S 切片、F32 路由 probe PASS。端到端前向未实施：11 种张量类型中 6 种超出当前反量化器范围，且需 HC 注入 / PLE / SSM / indexer 与跨分片索引 |
+| qwen4exp / Qwen4-35B-A3B | 41 层（40 trunk + blk.40 MTP 排除）、256 专家 / top-8、RoPE dim=64；两分片下载完成；元数据、IQ1_S 切片、反量化、HC/PLE/SSM/短窗口注意力/MoE 与 selfcheck C1–C5 全 PASS。端到端已 GPU 化（`q4full` 约 3.3–3.9 s/token，相对 host 34 s/token 约 9–10×；Q4_K/Q8_0/Q5_K/IQ 全部融合，仅剩 40 次 F32 router 走 CPU）；QSA 长上下文 indexer（pos>=4）、host 侧 PLE/SSM 编排与服务接线待后续 |
 
 能力边界如下：
 
@@ -370,6 +373,8 @@ bash tools/run_batch_tests.sh \
 | 魔搭 MoE 调研 | `docs/research/modelscope-moe-2months.md` |
 | Hy-MT3 分批测试 | `docs/evidence/hy-mt3-batch-tests.md` |
 | Qwen4 批次 D | `docs/evidence/qwen4-batch-d.md` |
+| Qwen4 L37 GPU 前向 | `docs/evidence/l37-qwen4-gpu-2026-12-17.log` |
+| Qwen4 L38 全量融合 | `docs/evidence/l38-qwen4-fused-2026-12-17.log` |
 | 验收日志 | `docs/evidence/selfcheck.log`、`docs/evidence/batch-hy-mt3.log` |
 
 ## 第三方许可与致谢

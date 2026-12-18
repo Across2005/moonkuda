@@ -1,0 +1,70 @@
+# L34 — GPU+HDD 联动：冷 KV 物理大块合并快照 v2 验收证据
+日期: 2026-12-17
+蓝图: docs/blueprints/L34-coalesced-snapshot-v2.md
+上游证据: L33 docs/evidence/l33-f-block-bench-2026-12-17.log
+
+## 1. 改动
+- 新增 `src/engine/kv_snapshot_v2.mbt`：
+  - 快照 v2 格式：magic MKVSP002 / version=2 / logical_page=4096 /
+    phys_bytes=64KiB..4MiB（4KiB 对齐），元数据块 0 内含 4KiB 头 + 4096 偏移的段表
+    （每条 48B：name[24] / bytes i64 / offset i64 相对 payload 起点），
+    段起点 / payload_bytes 均按 4096 对齐；payload 从物理块 1 开始。
+  - `snapshot_header_v2`：先读 4KiB 首部解析 phys_bytes，再读完整元数据块并
+    校验 magic/version/逻辑页/段名/bytes/偏移连续性/payload 几何；不触发 GPU。
+  - `snapshot_save_v2`：元数据块一次写；逐物理大块 claim pinned 槽 → 对块内所有
+    重叠段做 device→槽偏移 D2H → submit_write → wait/release；块层 2 workers 不变；
+    托管堆只承载最多一个 phys_bytes 元数据块，载荷不落堆。
+  - `snapshot_restore_v2`：指纹/段名/bytes 全部校验后再写设备；逐物理大块 read
+    到 pinned 槽 → 块内所有重叠段 `pinned_h2d_async` 批量入队 → 一次 stream_sync
+    → release；末尾 flush。
+  - v1 格式/API（L30/L31）保持不动；删除复用 `snapshot_delete`。
+- 新增 `src/engine/kv_snapshot_v2_test.mbt`：V2-A（合成多段）与 V2-B（F: 8MiB）。
+
+## 2. V2-A 合成多段（workspace，phys=64KiB）
+- 段大小 [70000, 100, 150000, 4096]（跨 64KiB 物理块边界、非 4K 尾、4096 页）：
+  - header 校验实测：offsets=[0, 73728, 77824, 229376]，
+    payload_bytes=233472，payload_phys_blocks=4，pos=9，ring=[0,1,2]，phys=65536；
+  - 错指纹 restore 返回 Err、out_pos 保持 0、目标设备 70000B 仍等于 poison 模式；
+  - 正确指纹 restore 后 4 段逐字节一致、pos/ring 恢复；
+  - snapshot_delete 后 snapshot_header_v2 返回 Err。
+- 结果：PASS。
+
+## 3. V2-B 真实 GPU <-> F: HDD（8 MiB 设备段，phys=1 MiB，8 物理块）
+命令: moon test --target native -f "*L34*"
+  L34 V2 F: bytes=8388608 phys_bytes=1048576 blocks=8
+  save_ms=141 save_MBps=59.493675 restore_ms=93 restore_MBps=90.20009
+全套件运行中:
+  L34 V2 F: bytes=8388608 phys_bytes=1048576 blocks=8
+  save_ms=140 save_MBps=59.91863 restore_ms=94 restore_MBps=89.24051
+判据：save ≥40 MB/s、restore ≥55 MB/s（蓝图 §3）→ 实测约 60 / 89–90 MB/s，PASS。
+对比：
+- L33 BlockStore 1MiB 块层基线：写 53.4–59.9 MB/s、读 67–77 MB/s；
+- v2 在 F: 上达到同一物理上限（8 段连续大块打包，无 4KiB 小 I/O）；
+- v1（4KiB 块）在 F: 上按 L33 4KiB 块层写 18–21MB/s / 读 33.6MB/s 估算会慢约 2–3 倍，
+  本片未直接在 F: 跑 v1 20MB 模型快照（避免长耗时）；F: 实测由 v2 达成。
+
+## 4. 全套件与门禁
+命令: moon test --target native
+退出码: 0
+结果: Total tests: 140, passed: 140, failed: 0.
+关键既有锚（全部保持）:
+  P1-7d GEN: tokens=2:15,1 (host anchor 2:15,1)
+  P1-9b PERF: decode_ms=188 ms_per_token=11.75 tok_per_s=85.106384
+  P1-9c ORACLE: device=11,353,599,264,3296,883,279,4864 oracle=同
+  L30 S2: orig=15,1 restored=15,1 segments=43 snap_bytes=20852736 save_ms=281 restore_ms=188
+  L31 H3: orig=120029,120030 restored=120029,120030 segments=97 save_ms=31 restore_ms=32
+  L28 H1 STATS: hot=2/2 pages hits=1 misses=1 evictions=2 writebacks=3 loads=1
+  L22 T: bitwise_equal=true
+  P2-5 E FORWARD: rel_l2=0.0000037066607 norms_maxrel=4.2035302e-7
+  P2-7 G: dev=120029,120030, host=120029,120030
+
+- moon check --target native --deny-warn：exit 0
+- moon build --target native：exit 0
+- 工作区 `_l34*` / `_l33*` / `_l30*` 残留：无
+- F: 残留：无（仅 System Volume Information）
+
+## 5. 未验证 / 后续
+- v2 尚未接入 model-level 快捷入口（当前 StateSegment 适配器来自 v1；v2 可直接复用
+  同一 segments 列表；下一步可在 session manager 中按驱动器选择 v1/v2）。
+- 下一片方向（蓝图 §0.2/§0.3）：session/prefix 目录 + 增量页快照 + VRAM 热页缓存联动；
+  更长期：paged KV kernel + sparse/预取。

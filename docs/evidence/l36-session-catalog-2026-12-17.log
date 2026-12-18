@@ -1,0 +1,44 @@
+# L36 — 会话/前缀快照目录验收证据
+日期: 2026-12-17
+蓝图: docs/blueprints/L36-session-catalog.md
+上游: L34 v2 快照 + L35 VRAM 热块缓存
+
+## 1. 实现
+- `src/engine/kv_session.mbt`：MKSSC001 会话 catalog（load/save/find/list/delete）、
+  session_save、session_restore、session_restore_cached；v2 快照路径由 root_dir + id
+  重新计算并校验与 catalog 条目一致，禁止使用 catalog 中的任意 file_path。
+- 目录写入顺序调整：`session_save` 先校验已有 catalog 再写快照，新增条目失败时清理
+  新快照；`session_delete` 先提交 catalog 再删除快照文件，避免 dangling entry。
+
+## 2. 测试与修复后回归
+命令: moon test --target native
+退出码: 0
+结果: Total tests: 144, passed: 144, failed: 0.
+关键行:
+  L36 CACHE: hits=2 misses=2 loads=2 evictions=0
+  L35 CACHE: bytes=4194304 first_ms=0 second_ms=0 hits=4 misses=4 loads=4 evictions=0
+  L34 V2 F: bytes=8388608 phys_bytes=1048576 blocks=8 save_ms=140 save_MBps=59.91863 restore_ms=94 restore_MBps=89.24051
+  L31 H3: orig=120029,120030 restored=120029,120030 segments=97 snap_bytes=1593344 save_ms=32 restore_ms=15
+  L30 S2: orig=15,1 restored=15,1 segments=43 snap_bytes=20852736 save_ms=266 restore_ms=171
+
+过滤运行:
+命令: moon test --target native -f "*L36*"
+退出码: 0
+  L36 CACHE: hits=2 misses=2 loads=2 evictions=0
+  Total tests: 1, passed: 1, failed: 0.
+
+## 3. 判据核对
+- 保存/列表/持久化重载、普通恢复、错指纹与未知 id 拒绝、覆盖保存、删除与清理全 PASS。
+- 热缓存恢复两次：首次 misses=2 loads=2，第二次 hits=2 且 loads 仍为 2；
+  第一、第二段（含 70,000 B 跨块段与 4,096 B 尾段）逐字节一致，pos/ring 恢复正确。
+- 路径校验：root_dir/id 与 catalog file_path 不一致时在写设备前返回 Err；
+  非法的 `../escape` id 在落盘前被拒绝。
+- 清理后工作区无 `_l36*` 残留；F: 无残留。
+
+## 4. 门禁与说明
+- moon check --target native --deny-warn：exit 0（仅工具链主包 blackbox 测试提示）。
+- moon build --target native：exit 0。
+- 本轮同时修复块层 worker 关闭生命周期、超时槽延迟回收、只读恢复 flush、
+  动态 Tier1 预算、plane 异步释放顺序、UTF-8 路径、快照 padding 清零与
+  kv_tier 64 位/幂等关闭；详见代码改动与审查报告。
+- 全套件计数由 142 增至 144（新增 L28 B4 超时槽延迟释放与 B5 非 ASCII 路径回归测试）。

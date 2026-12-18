@@ -407,6 +407,16 @@ fn main {
     }
     return
   }
+  if cmd == "q4full" {
+    let gidx = if args.length() > 2 { args[2] } else { "" }
+    let tok = if args.length() > 3 { parse_int_arg(args[3]) } else { 1 }
+    if gidx.length() == 0 {
+      println("Q4FULL: usage: moonkuda q4full <model.gidx> [token_id]")
+    } else {
+      ignore(run_q4_full_forward(gidx, tok))
+    }
+    return
+  }
   if cmd == "ginfo" {
     let a = if args.length() > 2 { args[2] } else { "" }
     let ok = inspect_gidx(a)

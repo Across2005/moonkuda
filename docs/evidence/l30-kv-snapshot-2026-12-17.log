@@ -1,0 +1,65 @@
+# L30 — 模型运行态快照/恢复（qwen35 0.8B）验收证据
+日期: 2026-12-17
+蓝图: docs/blueprints/L30-kv-snapshot-resume.md
+基线: L29 后 134/134（新增 L30 后全套件 136/136）
+工具链: moon 0.1.20261104
+
+## 1. 交付摘要
+- 新增 `src/engine/kv_snapshot.mbt`：
+  - 通用状态段协议：StateSegment{name, dev, bytes}；模型无关。
+  - 快照 v1 格式：块 0 头（magic MKVSP001 / version=1 / page=4096 /
+    fingerprint FNV-1a 64 / pos / ring_pos[<=512] / segment_count / table_blocks /
+    data_start / payload_blocks），块 1..table_blocks 段表（每条 48B：
+    name[24]+bytes i64+block_start i64+reserved），载荷块 data_start 起 4KiB 对齐连续。
+  - snapshot_fingerprint / snapshot_save / snapshot_header / snapshot_restore /
+    snapshot_delete；device_state_segments（DeviceStates 适配器：kv/conv/delta/hidden）；
+    hy_state_segments（hy_v3 适配器已编译，端到端续跑留后续片）。
+- `src/engine/gen_dev.mbt`：gen_set_pos / gen_set_ring_pos 恢复控制状态。
+- `src/engine/block_store.mbt` + C stub：新增 `block_open_existing`（OPEN_EXISTING，
+  读头/恢复不因路径不存在而创建空文件）、`block_delete_file`/`moonku_file_delete`。
+- C 块层等待修复：初版 `Sleep(1)` 在 Windows 默认 15.6ms 时钟粒度下把 S2 的
+  5325 块快照拖到 **save_ms=49969 / restore_ms=76484**；改为每个 store 的
+  完成条件变量 `done_cv`（worker 持 CS 改状态+WakeAll，wait 持 CS 等待）后
+  **save_ms=515 / restore_ms=421**（20,852,736 B → 写≈40.5 MB/s、读≈49.5 MB/s）。
+  同步改善 B3 F: 读出 94ms→15ms（写仍受 F: 4K 延迟主导 469–516ms）。
+
+## 2. 测试输出（权威口径：全套件）
+命令: moon test --target native
+退出码: 0
+结果: Total tests: 136, passed: 136, failed: 0.
+
+新增关键行：
+  L30 S2: orig=15,1 restored=15,1 segments=43 snap_bytes=20852736 save_ms=515 restore_ms=421
+既有锚（全部保持）：
+  P1-7d GEN: tokens=2:15,1 (host anchor 2:15,1)
+  P1-9b PERF: prefill_ms=31 (3 tokens) decode_ms=172 (16 tokens) ms_per_token=10.75 tok_per_s=93.023254
+  P1-9c ORACLE: device=11,353,599,264,3296,883,279,4864 oracle=11,353,599,264,3296,883,279,4864
+  P2-5 E FORWARD: rel_l2=0.0000037066607 maxrel=0.00018292665 maxabs=0.0005187988 norms_maxrel=4.2035302e-7
+  P2-7 G: dev=120029,120030, host=120029,120030
+  L22 T: bitwise_equal=true
+  L28 H1 STATS: hot=2/2 pages page_bytes=4096 hot_bytes=8192 hits=1 misses=1 evictions=2 writebacks=3 loads=1
+  L28 B3 F: blocks=256 bytes=1048576 write_ms=469 read_ms=15
+
+## 3. 判据覆盖
+- S1 通用协议（合成 3 段 4096/100/8192 B）：
+  - header：fingerprint/pos=7/ring[4]/3 段名与字节/table_blocks=1/data_start=2/payload_blocks=4；
+  - 错误指纹 restore 返回 Err 且目标设备 4096 B 仍等于 poison 模式（未写入任何字节）；
+  - 正确指纹恢复 3 段逐字节一致（含 100 B 非整页末块）；pos/ring 恢复；
+  - snapshot_delete 后 snapshot_header 返回 Err（现有-only 打开不创建空文件）。
+- S2 qwen35 0.8B 端到端：
+  - 真实权重 + 真实设备状态（6 KV + 18 conv + 18 delta + hidden = 43 段），
+    seq_cap=8，prefill [1,2,3]，pos=3；
+  - 原会话贪心 2 token = [15,1]；新 DeviceStates + 新 GenScratch + 清零 + rope 表 +
+    snapshot_restore 后按 pos/ring_pos 续跑 = [15,1] 逐位一致；
+  - 错指纹 restore 返回 Err 且 out_pos 保持 0；
+  - 20,852,736 B 快照写 515ms / 恢复 421ms；测试结束删除临时快照。
+- T4 门禁：
+  - moon check --target native --deny-warn：exit 0
+  - moon build --target native：exit 0
+  - 工作区 `_l30*` 与 F: 残留：无
+
+## 4. 未验证 / 后续
+- hy_v3 端到端快照续跑未跑（hy_state_segments 已编译，需后续片用 hy 真实权重测试）。
+- 未接 paged attention/KV 4KiB 页布局改造（当前快照是现有设备状态布局的整段字节快照）。
+- 未做快照压缩/增量/异步流水线；未改量化层。
+- 本机 `moon test -p ... -f ...` 选择器仍输出 0 tests，定向测试不可判。

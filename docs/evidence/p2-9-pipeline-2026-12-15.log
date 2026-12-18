@@ -1,0 +1,44 @@
+# L25（P2-9 管线）· Y 流枢纽 + Z 保热实验 · 验收证据
+日期: 2026-12-15 · 蓝图: L23 v3 / L25 计划 · 基线: L22 终局(HEAD 3a8dcfa+)
+
+## 结论
+- hy-mt3 纯 GPU decode 稳态：median 612→**344 ms = 2.91 tok/s**（Y 流枢纽 +70~78%，Z 回退后复测微升属负载窗口）。
+- 用户分层原则全数落地为可判读数：HUB bytes=**0**（托管堆零带货）；入队点唯一=top-k 后（Z-7）；线程体零 CUDA（Y-1 审查）；槽字节自 profile 导出（O1 接上 Y）。
+- Z 保热实验结论：二元 hist 保热劣于 LRU（24.2% vs 39.3%），机制=首用即热+配额饱和+插入序驱逐；机制保留默认关，门降级为记录行。
+- 吞吐位置：2.91 tok/s 对 warm-disk 顶 4.7 tok/s = 62% 利用；剩余差距=读链单线程深度与 40% 首触 miss 的重读，非架构缺陷。
+
+## 关键原始输出（终局轮）
+P2-8 HUB: bytes=0 replay=4794/6153 hits1=7101 misses=10947
+P2-8 PERF: median_ms=344 tok_per_s=2.9069767 steps=6
+P2-8 H STEPS2: 逐轮见套件日志; P1-9b 0.8B: 113.5 tok/s（旁路锚不变）
+P2-7 G: dev=120029,120030 == host（逐位）
+P2-5 E FORWARD: rel_l2=0.0000037066607 norms_maxrel=4.2035302e-7（逐位）
+L22 T: bitwise_equal=true（哨兵）
+Total tests: 129, passed: 129, failed: 0.
+
+## Y 实施档案（排障四轮实录，教训入技能）
+1. 陈旧槽指针：r_ptrs 建时快照漏后续复用同步 → 改实时 moonku_reader_ptr。
+2. match 只认 filled → 同片重复 post 双槽 → state1/3 全算命中 + post 侧去重。
+3. 专家偏移跨步恒定（同 layer+expert 同 off）→ state3 槽字节仍有效，直接复用重发。
+4. reclaim 只回收 sent → 层末未消费 filled 泄漏 → 放宽 2/3 回收。
+每轮修复后全锚逐位不变，Y 首轮死亡窗口（step1 即 exhausted）逐轮推后到消失。
+
+## Z 数据（对照表）
+| 配置 | hits1 | misses | hits% | median |
+| Y(无保热)   | 7101  | 10947  | 39.3% | 360ms |
+| Z(二元保热) | 4368  | 13680  | 24.2% | -     |
+| Z(回退验证) | 7101  | 10947  | 39.3% | 344ms |
+replay=4794/6153: 56% 的 Tier-1 miss 是曾激活条目——保热上界存在，但二元策略拿不到；
+可行的下一形态是计数/近期度量的分层保护（需先出 LRU 基线对照，已写入技能）。
+
+## Roofline 更新
+- 本轮 344ms vs 盘顶 213ms：差值主项=每步 ~780 miss × 单线程读链 ~0.15-0.3ms 残余 + H2D 交错间隙；
+- 多线程读已把盘读与计算重叠（Y 收益 70%），再提速方向按收益排序：读线程 2→4（+10~20%）、
+  分层预取队列跨层化（需预测，触 Z-6 护栏）、VRAM 池扩容（本机受 8GB 限）。
+
+## 门禁
+check exit 0 · test 129/129 · build exit 0 · verify_all: __VA__
+
+## 待推清单（L0-1 零推送执行记录：全会话 push 计数=0）
+a0bcbc0→12b6ec9→b26be88→8afc88d→a0c1bd9→(5a)→(5c)→7816ec0→3a8dcfa(98abe68/9e63c13 中间)→125收尾docs→(P1)→(P2/Y)→(P3/Z)→(P5)
+实际以 git status -sb ahead 数为准；推送等用户单独指令。

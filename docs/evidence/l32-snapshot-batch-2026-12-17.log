@@ -1,0 +1,66 @@
+# L32 — 冷 KV 快照批量异步流水线 验收证据
+日期: 2026-12-17
+蓝图: docs/blueprints/L32-snapshot-batch-pipeline.md
+基线: L31 后 137/137；本次仅改 `src/engine/kv_snapshot.mbt` 载荷传输批量在飞
+
+## 1. 基线（L30/L31 证据）
+- qwen35 0.8B（43 段，20,852,736 B）：
+  save_ms=500 / restore_ms=422（L30，40–50 MB/s）
+- hy-mt3（97 段，1,593,344 B）：
+  save_ms=47 / restore_ms=31（L31）
+
+## 2. 改动（一次变量：块层 1 块在飞 → 批量在飞）
+- 新增 `SNAP_IO_BATCH` + `snap_drain_writes` / `snap_abort_reads` /
+  `snap_drain_reads_and_h2d`：
+  - save：每批 claim 槽 → D2H 到槽 → submit_write；批满统一 wait/release；
+    错误路径仍排空/释放已提交槽。
+  - restore：每批 claim/submit_read 全部 → 统一 wait → 批量 pinned_h2d_async →
+    单次 stream_sync → 统一 release。
+- 快照 store 槽数随 batch 同步（block_open/block_open_existing 的 nslots =
+  SNAP_IO_BATCH），workers 保持 2 不变；协议格式 v1 与 C ABI 不变。
+
+## 3. 迭代记录（不调参硬凑，按 skill 闭环 C）
+- batch=8（nslots=8）一次全套件：
+  S2 save_ms=297 restore_ms=219；H3 save_ms=31 restore_ms=31。
+  -> restore 达 ≤250ms，save 未达 250ms；继续单变量试 batch=16。
+- batch=16（最终）一次全套件：
+  S2 save_ms=281 restore_ms=188；H3 save_ms=32 restore_ms=16。
+  -> save 相对 8 只改善 16ms，边际已小；停止加批（不继续硬凑），如实记录
+     save 281ms 未达 250ms 目标（1.78× 提速），restore 188ms 达标（2.24× 提速）。
+
+## 4. 最终全套件（batch=16）
+命令: moon test --target native
+退出码: 0
+结果: Total tests: 137, passed: 137, failed: 0.
+
+关键行:
+  L30 S2: orig=15,1 restored=15,1 segments=43 snap_bytes=20852736 save_ms=281 restore_ms=188
+  L31 H3 orig: tokens=120029,120030
+  L31 H3: orig=120029,120030 restored=120029,120030 segments=97 snap_bytes=1593344 save_ms=32 restore_ms=16
+
+既有锚（全部保持）:
+  P1-7d GEN: tokens=2:15,1 (host anchor 2:15,1)
+  P1-9b PERF: prefill_ms=31 decode_ms=187 ms_per_token=11.6875 tok_per_s=85.5615
+  P1-9c ORACLE: device=11,353,599,264,3296,883,279,4864 oracle=同
+  P2-5 E FORWARD: rel_l2=0.0000037066607 norms_maxrel=4.2035302e-7
+  P2-7 G: dev=120029,120030, host=120029,120030
+  L22 T: bitwise_equal=true
+  L28 H1 STATS: hot=2/2 pages hits=1 misses=1 evictions=2 writebacks=3 loads=1
+  L28 B3 F: blocks=256 bytes=1048576 write_ms=375 read_ms=32
+
+## 5. 观察（非本次改动引入，继续观察）
+- 第一次全套件运行在 P1-9b 处出现 0xc0000005（当时尚未执行到 kv_snapshot 测试）；
+  之后两次全套件均 137/137 正常。按既有 L27-S0 记录，这是大型 GPU 测试的
+  偶发问题，需要独立排查，不混入 L32 结论。
+
+## 6. 门禁
+- moon check --target native --deny-warn：exit 0
+- moon build --target native：exit 0
+- 工作区与 F: 无 `_l30*` / `_l31*` / `_l28*` 残留
+
+## 7. 结论
+- 正确性：S1/S2/H3 byte-exact / token 逐位一致；137/137 全过。
+- 性能：qwen0.8B 20.85MB 快照 save 500→281ms（1.78×），restore 422→188ms
+  （2.24×）；hy 1.59MB save 47→32ms、restore 31→16ms。
+- 未达项：save_ms 281 > 250 目标（如实上报；batch 8→16 边际仅 16ms，停止调参）。
+- 未改：块层 C ABI/worker 数、协议 v1、量化层、模型前向。

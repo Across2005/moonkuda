@@ -1,0 +1,78 @@
+# L33 — F:\ 移动硬盘实测运行速度（裸盘层 + 引擎 BlockStore 层）
+日期: 2026-12-17
+蓝图: docs/blueprints/L33-f-block-bench.md
+设备: EAGET PHDD（USB，320,072,933,376 B，NTFS，4K 簇，MBR，
+      LogicalSector=512 / PhysicalSector=4096，CommandQueueing=0，TRIM=0，
+      Removable=0，SeekPenalty IOCTL 该 USB 桥不支持）
+定位: 仅冷 KV / 容量层（L28 决策），不是 NVMe SSD。
+
+## 1. 裸盘层（PowerShell/C# FILE_FLAG_NO_BUFFERING，512 MiB 文件，最新复测）
+源脚本: 会话 scratch bench_f.ps1（与 docs/evidence/ssd-f-probe-2026-12-17.log 同法）
+
+第一轮（4 MiB 块）:
+  SEQ_WRITE: 512.0 MiB in 6.609 s = 77.5 MiB/s (81.2 MB/s)
+  SEQ_READ:  512.0 MiB in 6.080 s = 84.2 MiB/s (88.3 MB/s)
+  SEQ_READ_4K_QD1: 8192 blocks in 1501.2 ms = 5457 IOPS (21.3 MiB/s)
+  RAND_READ_4K_QD1: 800 ops in 6673.7 ms = 119.9 IOPS, avg 8.34 ms/op
+  RAND_READ_4K_QD4: 6400 ops in 33099.0 ms = 193.4 IOPS, approx avg 20.69 ms
+  RAND_READ_4K_QD16: 6400 ops in 24471.0 ms = 261.5 IOPS, approx avg 61.18 ms
+  RAND_READ_4K_QD32: 6400 ops in 24080.0 ms = 265.8 IOPS, approx avg 120.40 ms
+  RAND_WRITE_4K_QD1: 400 ops in 1509.1 ms = 265.1 IOPS, avg 3.77 ms/op
+
+第二轮（64 KiB 块，机器负载波动可见）:
+  SEQ_WRITE: 512.0 MiB in 7.025 s = 72.9 MiB/s (76.4 MB/s)
+  SEQ_READ:  512.0 MiB in 7.635 s = 67.1 MiB/s (70.3 MB/s)
+  SEQ_READ_4K_QD1: 8192 blocks in 3440.2 ms = 2381 IOPS (9.3 MiB/s)
+  RAND_READ_4K_QD1: 800 ops in 7391.5 ms = 108.2 IOPS, avg 9.24 ms/op
+  RAND_READ_4K_QD4: 6400 ops in 33855.6 ms = 189.0 IOPS, avg 21.16 ms
+  RAND_READ_4K_QD16: 6400 ops in 24398.0 ms = 262.3 IOPS, avg 61.00 ms
+  RAND_READ_4K_QD32: 6400 ops in 24549.1 ms = 260.7 IOPS, avg 122.75 ms
+  RAND_WRITE_4K_QD1: 400 ops in 1444.8 ms = 276.9 IOPS, avg 3.61 ms/op
+  Cleanup: exists=False（F:\_moonkuda_bench.tmp 已删除）
+
+裸盘结论:
+- 顺序读约 70–88 MB/s，顺序写约 76–81 MB/s（受机器负载/缓存影响有波动）。
+- 随机 4K 读 QD1 约 108–120 IOPS / 8.3–9.2 ms；QD16/32 吞吐封顶约 260–266 IOPS
+  但延迟升到 61–122 ms（CommandQueueing=0，深队列不提吞吐）。
+- 随机 4K 写约 265–277 IOPS / 3.6–3.8 ms（有写缓存，未逐次 FUA）。
+- 4 KiB 单发顺序读仅 9–21 MiB/s，必须大块合并才接近 80+ MB/s。
+
+## 2. 引擎 BlockStore 层（L33 新增测试 `block_store_bench_test.mbt`）
+命令: moon test --target native -f "*L33*"
+第一次（solo）:
+  seq 4K  block_bytes=4096    blocks=1024 bytes=4194304 write_ms=234 write_MBps=17.92 read_ms=125 read_MBps=33.55
+  rand4k  qd1 ops=200 ms=407 iops=491.40 avg_ms=2.035 checksum=24751
+  seq 64K block_bytes=65536   blocks=64   bytes=4194304 write_ms=78  write_MBps=53.77 read_ms=62  read_MBps=67.65
+  seq 1M  block_bytes=1048576 blocks=8    bytes=8388608 write_ms=157 write_MBps=53.43 read_ms=109 read_MBps=76.96
+第二次（全套件运行，机器负载略高）:
+  seq 4K  write_ms=203 write_MBps=20.66 read_ms=125 read_MBps=33.55
+  rand4k  qd1 ops=200 ms=406 iops=492.61 avg_ms=2.03
+  seq 64K write_ms=94  write_MBps=44.62 read_ms=63  read_MBps=66.58
+  seq 1M  write_ms=156 write_MBps=53.77 read_ms=109 read_MBps=76.96
+
+BlockStore 结论:
+- 4 KiB 块（快照/冷 KV 页单位）顺序写约 18–21 MB/s、读约 34 MB/s，明显低于裸盘
+  大块顺序 70–88 MB/s，说明 F: 上 4 KiB 单块延迟主导，冷 KV 页必须合并大块
+  （或依赖 L32 的 16 块批量在飞，但仍低于大块顺序）。
+- 64 KiB 块：写约 45–54 MB/s、读约 67 MB/s。
+- 1 MiB 块：写约 54 MB/s、读约 77 MB/s，已接近裸盘顺序读上限（88 MB/s）的 87%。
+- BlockStore 随机 4K QD1 在 4 MiB 小工作集上约 491–493 IOPS / 2.03 ms，
+  高于裸盘 512 MiB 全盘的 108–120 IOPS / 8.3–9.2 ms：这是小工作集/驱动缓存与
+  短寻道导致的上下文差异；冷 KV 长历史应按裸盘全盘随机口径（约 120 IOPS /
+  8.3 ms，深队列封顶约 260 IOPS）做保守规划，不能按 4 MiB 小文件乐观估计。
+
+## 3. 对架构读取参数的落地含义
+- F: 冷 KV 页/快照：优先大块（≥64 KiB，优选 1 MiB）顺序合并读写；4 KiB 页逻辑
+  单位保留给协议，但物理 I/O 应 coalesce 或按批（至少 64 KiB–1 MiB）进行。
+- 队列深度：有效取 2–4，不加深；QD16/32 只增加延迟不增吞吐（CQ=0）。
+- 随机 4 KiB 冷块访问：按约 120 IOPS / 8.3 ms 保守预算；只适合冷恢复/容量层，
+  不可用于稳态 decode 的同步盘读。
+- 非 NVMe：不得假设 MFlashKV 的 ~32µs 4KiB 页面延迟；MFlashKV 仅作协议/架构参考。
+
+## 4. 门禁与残留
+- moon test --target native：138/138 PASS（L33 新增 1 项；全套件完整日志在
+  会话 scratch l33_full_test2.log）
+- 说明：L33 开发中两次全套件在既有大型 GPU 测试附近偶发 0xc0000005（其中一次在
+  P1-9b，另一次在 fused gemv 测试之间；单独过滤运行 L33 / fused / L30 / L31
+  均通过，随后全套件 138/138 通过）；按既有 L27-S0 记录为偶发问题，需独立排查。
+- 工作区 `_l33*` 残留：无；F: 仅 System Volume Information（无临时文件）

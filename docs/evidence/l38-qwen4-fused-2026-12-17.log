@@ -1,0 +1,106 @@
+# L38 — qwen4exp P2 剩余量化类型融合内核验收证据
+日期: 2026-12-17
+蓝图: docs/blueprints/L38-qwen4-fused-kernels.md
+模型: qwen4-35b-a3b-iq1s 两分片（qwen4-exp.gidx + shard2 PLE 表）
+硬件: i7-14650HX (16C/24T), RTX 5060 Laptop 8 GB
+
+## 1. 实现
+
+### 1.1 新增融合 PTX kernel（src/engine/）
+- `ptx_q5k.mbt`：`PTX_GEMV_Q5K`（type 13，256/176B，get_scale_min_k4 + qh 第 5 bit）。
+- `ptx_iq_fused.mbt`：
+  - `PTX_GEMV_IQ1S`（type 19，256/50B，iq1s_grid + delta）；
+  - `PTX_GEMV_IQ2XXS`（type 16，256/66B，aux1 组装 + ksigns/iq2xxs_grid）；
+  - `PTX_GEMV_IQ2XS`（type 17，256/74B，u16 qs + scales + ksigns/iq2xs_grid）；
+  - `PTX_GEMV_IQ1M`（type 29，256/56B，packed fp16 scale + 复用 iq1s_grid）。
+- 均为 one-warp-per-row：grid.x=M，blockDim=32，lane 步长 32 遍历 K，
+  warp shfl reduce，lane0 写 y。
+- IQ 系列参数增加 `p_tab`（设备查表 blob 基址）。
+
+### 1.2 设备查表与原始切片上传
+- C `moonku_iq_tables_bytes()` = 22656，`moonku_iq_tables_fill(host_ptr)` 打包：
+  `+0 iq1s_grid(16384)`、`+16384 ksigns_iq2xs(128)`、
+  `+16512 iq2xxs_grid(2048)`、`+18560 iq2xs_grid(4096)`。
+- `Q4Gpu.tab_dev` 32 KiB 设备缓冲，初始化时经 pinned staging 一次 H2D 上传。
+- C 新增 `moonku_gguf_raw_expert_ptr`（3D 专家切片原始字节一次性读入 pinned staging），
+  与既有 `moonku_gguf_raw_rows_ptr` 对称；FFI 声明加入 `ffi/ffi.mbt`。
+- `q4_gpu_gemv_rows` / `q4_gpu_gemv_expert` 共用 `q4_gpu_fused_run`：
+  dispatch type 12(Q4_K)/8(Q8_0)/13(Q5_K)/19(IQ1_S)/16(IQ2_XXS)/17(IQ2_XS)/29(IQ1_M)；
+  3D expert 上传后按 `m = ne1, k = ne0` 启动同一融合 kernel。
+- 仍保留类型回退：未命中类型走 CPU 并行反量化 + `gemv_f32`；无 GPU 时整体回退 host C。
+
+### 1.3 GGUF 文件句柄缓存（profile 驱动修正）
+- 每次切片 `fopen/fclose` 9.7 GB 分片在约 1500 次/token 下带来显著开销；
+  新增 `mk_fopen_cached`（4 槽、`__declspec(thread)` 线程局部缓存），调用方每次
+  `_fseeki64 + fread`；`moonku_gguf_dequant`、raw rows/expert、dequant rows ptr
+  使用缓存句柄。`ms_raw` 从 ≈1.39 s 降到 ≈0.82–1.14 s。
+
+## 2. 性能（native debug，warm 后）
+
+| 阶段 | token 1 | token 2 |
+|---|---:|---:|
+| L37 host 基线 | 34,172 ms | 34,360 ms |
+| L37 P2 首版（Q4_K/Q8_0） | 3,922 ms | 3,969 ms |
+| L38 全部融合 + 句柄缓存 | **3,344–3,360 ms** | **3,890 ms** |
+
+最终 profile（token 1，第二次运行）:
+```
+MODEL: arch=qwen4exp trunk=40 dim=2048 experts=256/8 vocab=248320 ple=1 kpool=4 gpu=true
+Q4 PROFILE: calls=1513 fused=1473 bytes=13150191616 ms_fused=1230 ms_raw=815 ms_dequant=42 ms_copy=116 ms_launch=31 ms_read=20 ms_sync=226 ms_unpack=31
+```
+- `fused=1473/1513`：除 40 次 F32 router 投影外，全部 GEMV 走融合 kernel。
+- `ms_dequant` 由 L37 的 ≈1900 ms 降至 **≈42 ms**；`ms_fused` 中 raw 读取
+  ≈815 ms，kernel/copy/sync/unpack 合计 ≈415 ms。
+- token 2 profile: `calls=1513 fused=1473 ms_fused=1624 ms_raw=1140 ms_dequant=44 ms_copy=133 ms_launch=39 ms_read=18 ms_sync=268 ms_unpack=36`。
+- 线程局部缓存最终复测（token 1）：`ms=2797`，profile
+  `ms_fused=1444 ms_raw=986 ms_dequant=45 ms_copy=75 ms_launch=23 ms_read=11 ms_sync=346 ms_unpack=17`；
+  同一 token 不同运行在 2.8–3.4 s 间波动（主要来自磁盘切片读取与 GPU/CPU 调度）。
+
+## 3. 正确性（与 host 基线一致）
+
+命令: `src.exe q4full docs/evidence/moonkuda/weights/qwen4-exp.gidx 1`
+```
+Q4 LAYER-RMS: l0=0.052430432 l4=0.07531183 l8=0.122860625 l12=0.2739436 l16=0.30349153 l20=0.30676833 l24=0.35452908 l28=0.45594218 l32=0.5758168 l36=1.0736771 l39=1.2254224
+Q4 HIDDEN: finite=true rms=1.8035547 top10=[1, 220, 13, 63, 332, 487, 83, 294, 2, 510]
+Q4 FULL: PASS ms=3344 / ms=3360（两次运行）
+```
+
+命令: `src.exe q4full docs/evidence/moonkuda/weights/qwen4-exp.gidx 2`
+```
+Q4 LAYER-RMS: l0=0.081185006 l4=0.2737782 l8=0.31758615 l12=0.4808788 l16=0.5036266 l20=0.51234835 l24=0.54319555 l28=0.59583944 l32=3.0519307 l36=2.9112408 l39=3.029757
+Q4 HIDDEN: finite=true rms=1.8552368 top10=[12, 198, 6, 2, 11668, 504, 19, 24, 41982, 46701]
+Q4 FULL: PASS ms=3890
+```
+- token 1/2 每层 RMS、最终 RMS、top-10 与 host 基线及 L37 GPU 首版完全一致。
+
+## 4. selfcheck
+
+命令: `src.exe selfcheck docs/evidence/moonkuda/weights/qwen4-exp.gidx`
+```
+SC C1-META: PASS | arch=qwen4exp layers=41 dim=2048 heads=16/2 vocab=248320 experts=256/8
+SC C1-HCPLE: PASS | hc=4/256 ple_layer=1 ngram=3 k=4 heads=16 offs=16 mult=3
+SC C2-DIMS: PASS | emb=true attn3=true exps=true rope=true(32*2=64/head256) idx=true ssm=true ple=true
+SC C3-REPLAY: PASS | elems=1048576 bit_identical=true finite=true nonzero=1048576
+SC C4-ROUTE: PASS | top-8 finite=true distinct=true sumA=1 sumB=1 expertsA=[32, 210, 54, 99, 241, 102, 141, 246]
+SC C5-FORWARD: PASS | tokenA finite=true rms=1.8035547 tokenB finite=true rms=1.8552368 split=true
+SELF-CONTRACT: PASS
+SELFCHECK: PASS
+```
+
+hy-mt3 回归：`src.exe selfcheck docs/evidence/moonkuda/weights/hy-mt3.gidx` → SELFCHECK PASS（结果同步记录于本轮最终门禁）。
+
+## 5. 门禁
+
+- `moon check --target native --deny-warn`：exit 0
+- `moon build --target native`：exit 0
+- `moon test --target native`：**Total tests: 146, passed: 146, failed: 0**
+  （全量测试曾出现一次并发测试进程 access violation 0xc0000005；engine 单跑
+  64/64 通过，重跑全量 146/146 通过；随后将 C 句柄缓存改为 `__declspec(thread)`
+  线程局部并再次验证 build/check 与全量测试。）
+
+## 6. 后续瓶颈（下一片）
+
+- GEMV 之外的 host 侧约 **2.0 s**：PLE `q4_ple_step_core` 与 SSM delta 递推/
+  attention/HC 的 MoonBit 编排；raw 读取仍约 **0.8–1.1 s**（随机切片同步 fread）。
+- 可作为 L39 优化方向：host 数学下沉 GPU / PLE 路径、异步预取或 mmap 读取、
+  QSA 长上下文（`pos>=4`）。

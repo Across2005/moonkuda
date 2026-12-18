@@ -147,6 +147,30 @@ pub fn sc_dims(snap : LazySnapshot) -> Bool {
 
 ///| C3: dequant replay - reading one expert slice twice yields identical f32.
 pub fn sc_replay(snap : LazySnapshot) -> Bool {
+  if sc_is_qwen4(snap) {
+    let a = lazy_expert_slice(snap, "blk.0.ffn_gate_exps.weight", 0)
+    let b = lazy_expert_slice(snap, "blk.0.ffn_gate_exps.weight", 0)
+    guard a is Some(x) && b is Some(y) else {
+      sc_line("C3-REPLAY", false, "qwen4 expert slice unreadable")
+      return false
+    }
+    if x.length() == 0 || x.length() != y.length() {
+      sc_line("C3-REPLAY", false, "qwen4 empty or mismatched slice")
+      return false
+    }
+    let mut identical = true
+    let mut finite = true
+    let mut nonzero = 0
+    for i in 0..<x.length() {
+      if x[i].reinterpret_as_uint() != y[i].reinterpret_as_uint() { identical = false }
+      if !x[i].is_finite() { finite = false }
+      if x[i] != (0.0 : Float) { nonzero = nonzero + 1 }
+    }
+    let ok = identical && finite && nonzero > 0
+    sc_line("C3-REPLAY", ok, "elems=\{x.length()} bit_identical=\{identical} " +
+            "finite=\{finite} nonzero=\{nonzero}")
+    return ok
+  }
   guard snap.is_moe && snap.layers > 1 && sc_is_hyv3(snap) else {
     sc_skip("C3-REPLAY", "no hy_v3 three-slice expert layout")
     return true
@@ -182,6 +206,40 @@ pub fn sc_replay(snap : LazySnapshot) -> Bool {
 ///| C4: routing invariants. Uses exp_probs_b as the architecture marker for
 ///| sigmoid-top-k routers; dense or gemma4-style gates are checked structurally.
 pub fn sc_route(snap : LazySnapshot) -> Bool {
+  if sc_is_qwen4(snap) {
+    let a = Array::make(snap.dim, (0.0 : Float))
+    let b = Array::make(snap.dim, (0.0 : Float))
+    for i in 0..<snap.dim {
+      a[i] = Float::from_int((i % 13) - 6) / (13.0 : Float)
+      b[i] = Float::from_int((i % 7) - 3) / (7.0 : Float)
+    }
+    let ra = q4_route_layer(snap, 1, a)
+    let rb = q4_route_layer(snap, 1, b)
+    guard ra is Some((ea, wa)) && rb is Some((eb, wb)) else {
+      sc_line("C4-ROUTE", false, "qwen4 router read failed")
+      return false
+    }
+    let k = snap.expert_used
+    let mut ok = ea.length() == k && eb.length() == k
+    for e in ea { if e < 0 || e >= snap.expert_count { ok = false } }
+    for e in eb { if e < 0 || e >= snap.expert_count { ok = false } }
+    let mut finite = true
+    let mut sa : Float = 0.0
+    let mut sb : Float = 0.0
+    for w in wa {
+      if !w.is_finite() { finite = false }
+      sa = sa + w
+    }
+    for w in wb {
+      if !w.is_finite() { finite = false }
+      sb = sb + w
+    }
+    if ea == eb { ok = false }
+    ok = ok && finite
+    sc_line("C4-ROUTE", ok, "top-\{k} finite=\{finite} distinct=\{ea != eb} " +
+            "sumA=\{sa} sumB=\{sb} expertsA=\{@debug.to_string(ea)}")
+    return ok
+  }
   guard snap.is_moe && snap.layers > 1 &&
         sc_has(snap, "blk.1.exp_probs_b") else {
     sc_line("C4-ROUTE", true, "skipped (router style not sigmoid-top-k)")
@@ -271,6 +329,35 @@ pub fn run_selfcheck(gidx_path : String) -> Bool {
     c5 = f1 && f2 && bounded && t1 != t2
     sc_line("C5-FORWARD", c5, "tokenA finite=\{f1} rms=\{r1} " +
             "tokenB finite=\{f2} rms=\{r2} split=\{t1 != t2}")
+  } else if sc_is_qwen4(snap) {
+    let fo = q4_forward_build(gidx_path, 8)
+    match fo {
+      Err(e) => {
+        c5 = false
+        sc_line("C5-FORWARD", false, "qwen4 build: " + e)
+      }
+      Ok(f) => {
+        let st1 = q4_state_new(f, 8)
+        let r1 = q4_forward_token(f, st1, 1)
+        let st2 = q4_state_new(f, 8)
+        let r2 = q4_forward_token(f, st2, 2)
+        match (r1, r2) {
+          (Ok(a), Ok(b)) => {
+            let bounded = a.hidden_rms > (0.0 : Float) && a.hidden_rms < 10000.0 &&
+                          b.hidden_rms > (0.0 : Float) && b.hidden_rms < 10000.0
+            let split = a.top != b.top
+            c5 = a.finite && b.finite && bounded && split
+            sc_line("C5-FORWARD", c5, "tokenA finite=\{a.finite} rms=\{a.hidden_rms} " +
+                    "tokenB finite=\{b.finite} rms=\{b.hidden_rms} split=\{split}")
+          }
+          _ => {
+            c5 = false
+            sc_line("C5-FORWARD", false, "qwen4 forward failed")
+          }
+        }
+        q4_forward_free(f)
+      }
+    }
   } else {
     sc_line("C5-FORWARD", true, "skipped (arch forward not covered by selfcheck)")
   }

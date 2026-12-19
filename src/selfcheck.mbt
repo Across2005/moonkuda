@@ -23,18 +23,52 @@ fn sc_skip(name : String, detail : String) -> Unit {
   println("SC \{name}: SKIPPED | \{detail}")
 }
 
-///| sigmoid-top-k MoE router marker: exp_probs_b is unique to hy_v3-style GIDX.
-fn sc_is_hyv3(snap : LazySnapshot) -> Bool {
-  snap.arch == "hy_v3" || sc_has(snap, "blk.1.exp_probs_b")
+///| Feature predicate for the sigmoid-top-k MoE forward contract.
+fn sc_is_hyv3(spec : @engine.ModelSpec) -> Bool {
+  let router_ok = match spec.ffn {
+    @engine.FfnSpec::Moe(m) => m.router == "sigmoid"
+    _ => false
+  }
+  let state_ok = match spec.state.kind {
+    @engine.StateKind::KvOnly => true
+    _ => false
+  }
+  let schedule_ok = match spec.schedule {
+    @engine.ScheduleSpec::Uniform => true
+    _ => false
+  }
+  let residual_ok = match spec.residual {
+    @engine.ResidualSpec::Standard => true
+    _ => false
+  }
+  router_ok && state_ok && schedule_ok && residual_ok
 }
 
-///| qwen4exp marker: sectioned RoPE + indexer + PLE architecture.
-fn sc_is_qwen4(snap : LazySnapshot) -> Bool {
-  snap.arch == "qwen4exp"
+///| Feature predicate for the delta-SSM forward contract (qwen4exp family).
+fn sc_is_qwen4(spec : @engine.ModelSpec) -> Bool {
+  match spec.state.kind {
+    @engine.StateKind::DeltaSsm => true
+    _ => false
+  }
+}
+
+fn sc_needs_hcple(spec : @engine.ModelSpec) -> Bool {
+  match spec.residual {
+    @engine.ResidualSpec::HyperConnection(_) => true
+    _ => spec.embedding.has_ple
+  }
+}
+
+fn sc_spec_of(snap : LazySnapshot) -> @engine.ModelSpec? {
+  match build_model_spec(snap) {
+    Ok(spec) => Some(spec)
+    Err(_) => None
+  }
 }
 
 ///| C1: index integrity - metadata self-consistent and required tensors exist.
 pub fn sc_index(snap : LazySnapshot) -> Bool {
+  let spec = match sc_spec_of(snap) { Some(s) => s; None => return false }
   let meta_ok = snap.layers > 0 && snap.dim > 0 && snap.vocab > 0 &&
                 snap.head_dim > 0 && snap.n_heads > 0 && snap.n_kv > 0
   let moe_ok = !snap.is_moe || (snap.expert_used > 0 && snap.expert_count >= snap.expert_used)
@@ -42,7 +76,7 @@ pub fn sc_index(snap : LazySnapshot) -> Bool {
           "dim=\{snap.dim} heads=\{snap.n_heads}/\{snap.n_kv} vocab=\{snap.vocab} " +
           "experts=\{snap.expert_count}/\{snap.expert_used}")
   if !meta_ok || !moe_ok { return false }
-  if sc_is_qwen4(snap) {
+  if sc_is_qwen4(spec) || sc_needs_hcple(spec) {
     // P2-04a: hyper-connection + PLE header fields present and self-consistent
     let hc_ok = snap.hc_count > 0 && snap.hc_low_rank > 0 &&
                 sc_has(snap, "blk.0.hc_attn_norm.weight")
@@ -57,8 +91,9 @@ pub fn sc_index(snap : LazySnapshot) -> Bool {
             "offs=\{snap.ple_offsets.length()} mult=\{snap.ple_mult.length()}")
     return ok
   }
-  if !sc_is_hyv3(snap) {
-    sc_skip("C1-TENSORS", "tensor-name contract not defined for arch=\{snap.arch}")
+  if !sc_is_hyv3(spec) {
+    sc_skip("C1-TENSORS", "tensor-name contract not defined for tree=" +
+            @engine.spec_tree_path(spec))
     return true
   }
   let req = ["token_embd.weight", "output_norm.weight", "output.weight",
@@ -73,7 +108,8 @@ pub fn sc_index(snap : LazySnapshot) -> Bool {
 
 ///| C2: dimension coherence - arch parameters agree with actual tensor shapes.
 pub fn sc_dims(snap : LazySnapshot) -> Bool {
-  if sc_is_qwen4(snap) {
+  let spec = match sc_spec_of(snap) { Some(s) => s; None => return false }
+  if sc_is_qwen4(spec) || sc_needs_hcple(spec) {
     // embedding: GGUF stores fastest-varying first -> [dim, vocab]
     let emb_ok = match lazy_dims(snap, "token_embd.weight") {
       Some(d) => d.length() >= 2 && d[0] == snap.dim && d[1] == snap.vocab
@@ -110,8 +146,9 @@ pub fn sc_dims(snap : LazySnapshot) -> Bool {
             "idx=\{idx_ok} ssm=\{ssm_ok} ple=\{ple_ok}")
     return ok
   }
-  if !sc_is_hyv3(snap) {
-    sc_skip("C2-DIMS", "shape contract not defined for arch=\{snap.arch}")
+  if !sc_is_hyv3(spec) {
+    sc_skip("C2-DIMS", "shape contract not defined for tree=" +
+            @engine.spec_tree_path(spec))
     return true
   }
   let mut ok = true
@@ -147,7 +184,8 @@ pub fn sc_dims(snap : LazySnapshot) -> Bool {
 
 ///| C3: dequant replay - reading one expert slice twice yields identical f32.
 pub fn sc_replay(snap : LazySnapshot) -> Bool {
-  if sc_is_qwen4(snap) {
+  let spec = match sc_spec_of(snap) { Some(s) => s; None => return false }
+  if sc_is_qwen4(spec) {
     let a = lazy_expert_slice(snap, "blk.0.ffn_gate_exps.weight", 0)
     let b = lazy_expert_slice(snap, "blk.0.ffn_gate_exps.weight", 0)
     guard a is Some(x) && b is Some(y) else {
@@ -171,8 +209,8 @@ pub fn sc_replay(snap : LazySnapshot) -> Bool {
             "finite=\{finite} nonzero=\{nonzero}")
     return ok
   }
-  guard snap.is_moe && snap.layers > 1 && sc_is_hyv3(snap) else {
-    sc_skip("C3-REPLAY", "no hy_v3 three-slice expert layout")
+  guard snap.is_moe && snap.layers > 1 && sc_is_hyv3(spec) else {
+    sc_skip("C3-REPLAY", "no sigmoid-MoE three-slice expert layout")
     return true
   }
   let a = lazy_expert_slice(snap, "blk.1.ffn_gate_exps.weight", 0)
@@ -206,7 +244,8 @@ pub fn sc_replay(snap : LazySnapshot) -> Bool {
 ///| C4: routing invariants. Uses exp_probs_b as the architecture marker for
 ///| sigmoid-top-k routers; dense or gemma4-style gates are checked structurally.
 pub fn sc_route(snap : LazySnapshot) -> Bool {
-  if sc_is_qwen4(snap) {
+  let spec = match sc_spec_of(snap) { Some(s) => s; None => return false }
+  if sc_is_qwen4(spec) {
     let a = Array::make(snap.dim, (0.0 : Float))
     let b = Array::make(snap.dim, (0.0 : Float))
     for i in 0..<snap.dim {
@@ -240,7 +279,7 @@ pub fn sc_route(snap : LazySnapshot) -> Bool {
             "sumA=\{sa} sumB=\{sb} expertsA=\{@debug.to_string(ea)}")
     return ok
   }
-  guard snap.is_moe && snap.layers > 1 &&
+  guard snap.is_moe && snap.layers > 1 && sc_is_hyv3(spec) &&
         sc_has(snap, "blk.1.exp_probs_b") else {
     sc_line("C4-ROUTE", true, "skipped (router style not sigmoid-top-k)")
     return true
@@ -312,24 +351,35 @@ fn sc_forward(snap : LazySnapshot, tok : Int) -> (Bool, Array[Int], Float) {
 ///| other architectures still get C1-C4, with C5 reported as not-covered.
 pub fn run_selfcheck(gidx_path : String) -> Bool {
   println("=== MoonKUDA self-consistency contract ===")
-  let so = load_gguf_direct(gidx_path)
-  guard so is Some(snap) else {
+  let so = weight_store_new(gidx_path)
+  guard so is Some(store) else {
     println("SELFCHECK: cannot load GIDX")
     return false
   }
+  let snap = store.snapshot()
+  let spec = match build_model_spec(snap) {
+    Ok(s) => s
+    Err(errs) => {
+      for e in errs { println("SC SPEC: FAIL | " + e.path + ": " + e.message) }
+      println("SELFCHECK: FAIL")
+      return false
+    }
+  }
+  println("SC SPEC: PASS | tree=" + @engine.spec_tree_path(spec) +
+          " arch=" + spec.arch_id + " tokenizer=" + spec.tokenizer)
   let c1 = sc_index(snap)
   let c2 = sc_dims(snap)
   let c3 = sc_replay(snap)
   let c4 = sc_route(snap)
   let mut c5 = true
-  if sc_is_hyv3(snap) {
+  if sc_is_hyv3(spec) {
     let (f1, t1, r1) = sc_forward(snap, 1)
     let (f2, t2, r2) = sc_forward(snap, 2)
     let bounded = r1 < 10000.0 && r2 < 10000.0 && r1 > 0.0 && r2 > 0.0
     c5 = f1 && f2 && bounded && t1 != t2
     sc_line("C5-FORWARD", c5, "tokenA finite=\{f1} rms=\{r1} " +
             "tokenB finite=\{f2} rms=\{r2} split=\{t1 != t2}")
-  } else if sc_is_qwen4(snap) {
+  } else if sc_is_qwen4(spec) {
     let fo = q4_forward_build(gidx_path, 8)
     match fo {
       Err(e) => {

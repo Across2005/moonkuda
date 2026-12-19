@@ -164,7 +164,10 @@ fn models_json(models : Array[ModelEntry]) -> String {
       "\",\"dim\":" + m.dim.to_string() +
       ",\"ctx\":" + m.ctx.to_string() +
       ",\"snapshot_ready\":" + (if m.snapshot_ready { "true" } else { "false" }) +
-      ",\"gidx_ready\":" + (if m.gidx.length() > 0 { "true" } else { "false" }) + "}"
+      ",\"gidx_ready\":" + (if m.gidx.length() > 0 { "true" } else { "false" }) +
+      ",\"tree_path\":\"" + srv_json_escape(m.tree_path) +
+      "\",\"capability\":\"" + srv_json_escape(m.capability) +
+      "\",\"missing_nodes\":" + srv_string_array_json(m.missing_nodes) + "}"
   }
   out + "]}"
 }
@@ -186,16 +189,7 @@ fn health_json(models : Array[ModelEntry], active : BoundModel?) -> String {
 fn srv_completion_reply(b : BoundModel, model : String, prompt : Array[Int],
                         max_tokens : Int, temperature : Float, top_p : Float,
                         eos : Int, stream : Bool) -> String {
-  let gen = if b.gidx.length() > 0 {
-    let t0 = @ffi.moonku_time_ms()
-    // Cross-token KV is carried now: the whole prompt is prefilled and each
-    // sampled token is fed back as the next position.
-    let toks = hyv3_generate(b.gidx, prompt, max_tokens)
-    let ms = @ffi.moonku_time_ms() - t0
-    { tokens: toks, ms, bytes_per_token: 0L, scope: "gidx-multi-token" }
-  } else {
-    run_completion_timed(b, prompt, max_tokens, temperature, top_p, eos)
-  }
+  let gen = run_completion_timed(b, prompt, max_tokens, temperature, top_p, eos)
   let tokens = gen.tokens
   if stream {
     let mut sse = ""

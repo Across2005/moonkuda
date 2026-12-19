@@ -449,9 +449,9 @@ pub fn run_nanbeige_forward(snap_path : String, prompt : Array[Int], steps : Int
 pub fn run_nanbeige_text(snap_path : String, tk_path : String, text : String) -> Bool {
   println("=== MoonKUDA Nanbeige full layer stack (text prompt) ===")
   let tk = load_tokenizer(tk_path, 400000000)
-  println("TOKENIZER: \{tk.note} ok=\{tk.ok}")
+  println("TOKENIZER: kind=\{tokenizer_kind_name(tk.kind)} \{tk.note} ok=\{tk.ok}")
   if !tk.ok { return false }
-  let prompt = encode_sp(tk, text)
+  let prompt = encode(tk, text)
   println("PROMPT: text=\{text} tokens=\{@debug.to_string(prompt)}")
   if prompt.length() == 0 { return false }
   let seq_cap = prompt.length() + 8
@@ -490,7 +490,7 @@ pub fn run_nanbeige_text(snap_path : String, tk_path : String, text : String) ->
       h = hh
     }
   }
-  let out_text = decode_sp(tk, toks)
+  let out_text = decode(tk, toks)
   println("FULL TEXT: tokens=\{@debug.to_string(toks)} text=\{out_text}")
   println("NANBEIGE TEXT: ms=\{@ffi.moonku_time_ms() - t0}")
   true

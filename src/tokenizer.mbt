@@ -1,6 +1,21 @@
 ///| MKT1 tokenizer: GGUF-exported BPE vocab + merges, pure MoonBit.
 ///| Encoding uses merge-rank BPE over UTF-8 byte tokens.
 
+///| L42 Phase 4: tokenizer family tree. Both families read MKT1 files but
+///| differ in pre-tokenization and byte fallback (GPT-2 byte-unicode vs
+///| SentencePiece Metaspace + `<0xXX>`).
+pub(all) enum TokenizerKind {
+  Gpt2ByteBpe
+  SentencePieceBpe
+}
+
+pub fn tokenizer_kind_name(kind : TokenizerKind) -> String {
+  match kind {
+    TokenizerKind::Gpt2ByteBpe => "gpt2_bpe"
+    TokenizerKind::SentencePieceBpe => "sentencepiece_bpe"
+  }
+}
+
 pub struct Tokenizer {
   tokens : Array[String]
   token_ids : Map[String, Int]
@@ -11,6 +26,7 @@ pub struct Tokenizer {
   add_eos : Bool
   ok : Bool
   note : String
+  kind : TokenizerKind
 }
 
 fn tk_path_bytes(path : String) -> FixedArray[Byte] {
@@ -39,23 +55,38 @@ fn bytes_to_str(b : FixedArray[Byte], p : Int, n : Int) -> String {
   tk_utf8_string(bytes)
 }
 
+///| Detect the tokenizer family from MKT1 vocabulary content. SentencePiece
+///| vocabularies carry the Metaspace marker U+2581 and/or `<0xXX>` fallback
+///| tokens; GPT-2 byte-unicode vocabularies do not.
+fn tk_detect_kind(tokens : Array[String]) -> TokenizerKind {
+  for tok in tokens {
+    if tok.contains("\u{2581}") || tok.contains("<0x") || tok.contains("<0X") {
+      return TokenizerKind::SentencePieceBpe
+    }
+  }
+  TokenizerKind::Gpt2ByteBpe
+}
+
 ///| Load an MKT1 file. Returns ok=false tokenizer on any format error.
 pub fn load_tokenizer(path : String, cap : Int) -> Tokenizer {
   let p = tk_path_bytes(path)
   let sz = @ffi.moonku_file_size(p, path.length())
   if sz <= 0 || sz > cap.to_int64() {
     return { tokens: [], token_ids: Map([], capacity=8), merge_ranks: Map([], capacity=8),
-      bos: 0, eos: 0, add_bos: false, add_eos: false, ok: false, note: "file missing or too large" }
+      bos: 0, eos: 0, add_bos: false, add_eos: false, ok: false,
+      note: "file missing or too large", kind: TokenizerKind::Gpt2ByteBpe }
   }
   let buf = FixedArray::make(sz.to_int(), b'\x00')
   if @ffi.moonku_read_file(p, path.length(), buf, sz.to_int()) != sz.to_int() {
     return { tokens: [], token_ids: Map([], capacity=8), merge_ranks: Map([], capacity=8),
-      bos: 0, eos: 0, add_bos: false, add_eos: false, ok: false, note: "read failed" }
+      bos: 0, eos: 0, add_bos: false, add_eos: false, ok: false,
+      note: "read failed", kind: TokenizerKind::Gpt2ByteBpe }
   }
   if sz.to_int() < 24 || buf[0].to_int() != 77 || buf[1].to_int() != 75 ||
      buf[2].to_int() != 84 || buf[3].to_int() != 49 {
     return { tokens: [], token_ids: Map([], capacity=8), merge_ranks: Map([], capacity=8),
-      bos: 0, eos: 0, add_bos: false, add_eos: false, ok: false, note: "bad magic" }
+      bos: 0, eos: 0, add_bos: false, add_eos: false, ok: false,
+      note: "bad magic", kind: TokenizerKind::Gpt2ByteBpe }
   }
   let mut pos = 8
   let n_tokens = rd_u64(buf, pos)
@@ -88,16 +119,18 @@ pub fn load_tokenizer(path : String, cap : Int) -> Tokenizer {
     add_bos = buf[pos + 8].to_int() != 0
     add_eos = buf[pos + 9].to_int() != 0
   }
+  let kind = tk_detect_kind(tokens)
   {
     tokens, token_ids: ids, merge_ranks: ranks, bos, eos, add_bos, add_eos,
-    ok: true, note: "tokens=\{n_tokens} merges=\{n_merges}",
+    ok: true, note: "tokens=\{n_tokens} merges=\{n_merges} kind=\{tokenizer_kind_name(kind)}",
+    kind,
   }
 }
 
 fn merge_key(a : String, b : String) -> String { a + " " + b }
 
-///| Encode text to token ids with merge-rank BPE.
-pub fn encode(tk : Tokenizer, text : String) -> Array[Int] {
+///| GPT-2 byte-unicode BPE encoder (the original MKT1 path).
+fn encode_gpt2(tk : Tokenizer, text : String) -> Array[Int] {
   let out : Array[Int] = []
   if !tk.ok { return out }
   // start from byte-level tokens: the vocab stores raw UTF-8 bytes, so the
@@ -232,11 +265,11 @@ fn tk_utf8_string(bytes : Array[Int]) -> String {
   out
 }
 
-///| Decode token ids back to text.
+///| GPT-2 byte-unicode BPE decoder.
 ///| Every vocab entry holds raw UTF-8 bytes (one byte per code unit), so the
 ///| bytes are concatenated first and decoded as UTF-8 afterwards. Concatenating
 ///| the code units directly would mojibake every multi-byte character.
-pub fn decode(tk : Tokenizer, ids : Array[Int]) -> String {
+fn decode_gpt2(tk : Tokenizer, ids : Array[Int]) -> String {
   let bytes : Array[Int] = []
   for id in ids {
     if id >= 0 && id < tk.tokens.length() {
@@ -248,6 +281,22 @@ pub fn decode(tk : Tokenizer, ids : Array[Int]) -> String {
     }
   }
   tk_utf8_string(bytes)
+}
+
+///| L42 Phase 4 unified tokenizer entry: dispatch on `Tokenizer.kind`.
+pub fn encode(tk : Tokenizer, text : String) -> Array[Int] {
+  match tk.kind {
+    TokenizerKind::Gpt2ByteBpe => encode_gpt2(tk, text)
+    TokenizerKind::SentencePieceBpe => encode_sp(tk, text)
+  }
+}
+
+///| L42 Phase 4 unified decoder entry: dispatch on `Tokenizer.kind`.
+pub fn decode(tk : Tokenizer, ids : Array[Int]) -> String {
+  match tk.kind {
+    TokenizerKind::Gpt2ByteBpe => decode_gpt2(tk, ids)
+    TokenizerKind::SentencePieceBpe => decode_sp(tk, ids)
+  }
 }
 
 test "tokenizer byte round trip keeps ASCII intact" {

@@ -25,6 +25,9 @@ pub struct ModelGroup {
   layers : Int
   is_moe : Bool
   meta_ok : Bool
+  tree_path : String
+  capability : String
+  missing_nodes : Array[String]
 }
 
 pub struct Prep {
@@ -32,6 +35,16 @@ pub struct Prep {
   snapshot : String
   gidx : String
   state : String
+  tree_path : String
+  capability : String
+  missing_nodes : Array[String]
+}
+
+struct WbGidxReport {
+  verdict : String
+  tree_path : String
+  capability : String
+  missing_nodes : Array[String]
 }
 
 pub struct ScanState {
@@ -273,6 +286,8 @@ pub fn wb_groups(scans : Array[ScanState]) -> Array[ModelGroup] {
             size: out[i].size + f.size, mtime: if f.mtime > out[i].mtime { f.mtime } else { out[i].mtime },
             arch: out[i].arch, quant: out[i].quant, layers: out[i].layers,
             is_moe: out[i].is_moe, meta_ok: out[i].meta_ok,
+            tree_path: out[i].tree_path, capability: out[i].capability,
+            missing_nodes: out[i].missing_nodes,
           }
           merged = true
         }
@@ -282,6 +297,7 @@ pub fn wb_groups(scans : Array[ScanState]) -> Array[ModelGroup] {
           group: f.group, path: f.path, shards: 1, size: f.size, mtime: f.mtime,
           arch: f.arch, quant: f.quant, layers: f.layers,
           is_moe: f.is_moe, meta_ok: f.meta_ok,
+          tree_path: "", capability: "meta-only", missing_nodes: [],
         })
       }
     }
@@ -314,22 +330,68 @@ pub fn wb_find_prep(preps : Array[Prep], path : String) -> Prep? {
   None
 }
 
-///| Verdict for a GIDX-backed model: "ready" when the engine has a forward
-///| path for it, "forward-pending" when metadata is fine but generation is
-///| not implemented for that architecture or quantization mix.
-pub fn wb_gidx_verdict(gidx_path : String) -> String {
-  match load_gguf_direct(gidx_path) {
-    None => "forward-pending"
-    Some(s) => {
-      let bad : Array[Int] = []
+///| Feature-driven GIDX report: verdict, tree path, capability summary and
+///| concrete missing feature/quant nodes. No architecture-name branches.
+fn wb_gidx_report(gidx_path : String) -> WbGidxReport {
+  match weight_store_new(gidx_path) {
+    None => {
+      verdict: "forward-pending",
+      tree_path: "unknown",
+      capability: "unloadable",
+      missing_nodes: ["weights: load failed"],
+    }
+    Some(store) => {
+      let s = store.snapshot()
+      let cap = spec_capability_from_snapshot(s)
+      let missing : Array[String] = []
+      for n in cap.missing_nodes { missing.push(n) }
+      let seen_bad : Array[Int] = []
       for t in s.tensors {
-        if !wb_type_supported(t.gg_type) { bad.push(t.gg_type) }
+        if !wb_type_supported(t.gg_type) {
+          let mut seen = false
+          for x in seen_bad {
+            if x == t.gg_type { seen = true }
+          }
+          if !seen {
+            seen_bad.push(t.gg_type)
+            missing.push("quant: ggml_type=" + t.gg_type.to_string())
+          }
+        }
       }
-      if bad.length() > 0 { return "forward-pending" }
-      if s.arch == "hy_v3" { return "ready" }
-      "forward-pending"
+      let ok = cap.ok && missing.length() == 0
+      {
+        verdict: if ok { "ready" } else { "forward-pending" },
+        tree_path: cap.tree_path,
+        capability: cap.capability,
+        missing_nodes: missing,
+      }
     }
   }
+}
+
+///| Verdict for a GIDX-backed model: "ready" when the engine has a forward
+///| path for it, "forward-pending" when metadata is fine but generation is
+///| not implemented for that feature combination or quantization mix.
+pub fn wb_gidx_verdict(gidx_path : String) -> String {
+  wb_gidx_report(gidx_path).verdict
+}
+
+fn wb_str_array_json(items : Array[String]) -> String {
+  let mut out = "["
+  for i in 0..<items.length() {
+    if i > 0 { out = out + "," }
+    out = out + "\"" + wb_json_escape(items[i]) + "\""
+  }
+  out + "]"
+}
+
+fn wb_missing_detail(items : Array[String]) -> String {
+  let mut out = "missing nodes: ["
+  for i in 0..<items.length() {
+    if i > 0 { out = out + ", " }
+    out = out + items[i]
+  }
+  out + "]"
 }
 
 ///| Availability state of one logical model.
@@ -351,6 +413,18 @@ pub fn wb_groups_json(groups : Array[ModelGroup], preps : Array[Prep]) -> String
   for i in 0..<groups.length() {
     if i > 0 { out = out + "," }
     let g = groups[i]
+    let tree = match wb_find_prep(preps, g.path) {
+      Some(p) => if p.tree_path.length() > 0 { p.tree_path } else { g.tree_path }
+      None => g.tree_path
+    }
+    let capability = match wb_find_prep(preps, g.path) {
+      Some(p) => if p.capability.length() > 0 { p.capability } else { g.capability }
+      None => g.capability
+    }
+    let missing = match wb_find_prep(preps, g.path) {
+      Some(p) => if p.missing_nodes.length() > 0 { p.missing_nodes } else { g.missing_nodes }
+      None => g.missing_nodes
+    }
     out = out + "{\"group\":\"" + wb_json_escape(g.group) +
       "\",\"path\":\"" + wb_json_escape(g.path) +
       "\",\"shards\":" + g.shards.to_string() +
@@ -361,7 +435,10 @@ pub fn wb_groups_json(groups : Array[ModelGroup], preps : Array[Prep]) -> String
       "\",\"layers\":" + g.layers.to_string() +
       ",\"is_moe\":" + (if g.is_moe { "true" } else { "false" }) +
       ",\"meta_ok\":" + (if g.meta_ok { "true" } else { "false" }) +
-      ",\"state\":\"" + wb_state(g, preps) + "\"}"
+      ",\"state\":\"" + wb_state(g, preps) + "\"" +
+      ",\"tree_path\":\"" + wb_json_escape(tree) +
+      "\",\"capability\":\"" + wb_json_escape(capability) +
+      "\",\"missing_nodes\":" + wb_str_array_json(missing) + "}"
   }
   out + "],\"count\":" + groups.length().to_string() + "}"
 }
@@ -391,7 +468,13 @@ pub fn wb_scan_json(scans : Array[ScanState], id : String) -> String {
 
 ///| Persist the logical-model inventory as the workbench cache.
 pub fn wb_cache_write(path : String, groups : Array[ModelGroup]) -> Int {
-  let json = wb_groups_json(groups, [])
+  wb_cache_write_with_preps(path, groups, [])
+}
+
+///| Persist the inventory together with prepared-weight capability reports.
+pub fn wb_cache_write_with_preps(path : String, groups : Array[ModelGroup],
+                                preps : Array[Prep]) -> Int {
+  let json = wb_groups_json(groups, preps)
   let b = FixedArray::make(json.length() + 1, b'\x00')
   for i in 0..<json.length() { b[i] = (json[i].to_uint() & 0xFF).to_byte() }
   @ffi.moonku_write_file(wb_path_bytes(path), path.length(), b, json.length())
@@ -425,6 +508,25 @@ fn wb_json_bool(j : Json, key : String) -> Bool {
   }
 }
 
+fn wb_json_str_array(j : Json, key : String) -> Array[String] {
+  let out : Array[String] = []
+  match (if j is Object(__obj) { __obj.get(key) } else { None }) {
+    Some(v) =>
+      match (if v is Array(__arr) { Some(__arr) } else { None }) {
+        Some(arr) =>
+          for item in arr {
+            match item {
+              String(s) => out.push(s)
+              _ => ()
+            }
+          }
+        None => ()
+      }
+    None => ()
+  }
+  out
+}
+
 ///| Read the workbench cache back into logical models.
 pub fn wb_cache_read(path : String) -> Array[ModelGroup] {
   let out : Array[ModelGroup] = []
@@ -454,6 +556,9 @@ pub fn wb_cache_read(path : String) -> Array[ModelGroup] {
       layers: wb_json_int(item, "layers"),
       is_moe: wb_json_bool(item, "is_moe"),
       meta_ok: wb_json_bool(item, "meta_ok"),
+      tree_path: wb_json_str(item, "tree_path"),
+      capability: wb_json_str(item, "capability"),
+      missing_nodes: wb_json_str_array(item, "missing_nodes"),
     })
   }
   out
@@ -502,24 +607,31 @@ pub fn wb_connect_load(path : String, preps : Array[Prep]) -> String {
     }
     Some(p) => {
       if p.gidx.length() > 0 {
-        match load_gguf_direct(p.gidx) {
+        match weight_store_new(p.gidx) {
           None => {
             wb_result("load", "FAIL", @ffi.moonku_time_ms() - t0, "cannot load GIDX " + p.gidx)
           }
-          Some(s) => {
+          Some(store) => {
+            let s = store.snapshot()
+            let cap = spec_capability_from_snapshot(s)
             wb_result("load", "PASS", @ffi.moonku_time_ms() - t0,
-              "gidx tensors=" + s.tensors.length().to_string() + " arch=" + s.arch +
+              "gidx tensors=" + s.tensors.length().to_string() +
+              " tree=" + cap.tree_path +
               " layers=" + s.layers.to_string())
           }
         }
       } else if p.snapshot.length() > 0 {
-        match load_lazy(p.snapshot) {
+        match weight_store_new(p.snapshot) {
           None => {
             wb_result("load", "FAIL", @ffi.moonku_time_ms() - t0, "cannot load snapshot " + p.snapshot)
           }
-          Some(s) => {
+          Some(store) => {
+            let s = store.snapshot()
+            let cap = spec_capability_from_snapshot(s)
             wb_result("load", "PASS", @ffi.moonku_time_ms() - t0,
-              "snapshot tensors=" + s.tensors.length().to_string() + " layers=" + s.layers.to_string())
+              "snapshot tensors=" + s.tensors.length().to_string() +
+              " tree=" + cap.tree_path +
+              " layers=" + s.layers.to_string())
           }
         }
       } else {
@@ -538,31 +650,21 @@ pub fn wb_connect_generate(path : String, preps : Array[Prep], models : Array[Mo
     }
     Some(p) => {
       if p.gidx.length() > 0 {
-        match load_gguf_direct(p.gidx) {
-          None => {
-            wb_result("generate", "FAIL", @ffi.moonku_time_ms() - t0, "cannot load GIDX " + p.gidx)
+        let report = wb_gidx_report(p.gidx)
+        if report.capability == "unloadable" {
+          wb_result("generate", "FAIL", @ffi.moonku_time_ms() - t0, "cannot load GIDX " + p.gidx)
+        } else if report.verdict == "ready" {
+          let toks = hyv3_top_tokens(p.gidx, 1, 4)
+          if toks.length() == 0 {
+            wb_result("generate", "FAIL", @ffi.moonku_time_ms() - t0,
+              "feature-compatible GIDX forward produced no token")
+          } else {
+            wb_result("generate", "PASS", @ffi.moonku_time_ms() - t0,
+              "tree=" + report.tree_path + " tokens=" + wb_int_array_str(toks))
           }
-          Some(s) => {
-            let bad : Array[Int] = []
-            for t in s.tensors {
-              if !wb_type_supported(t.gg_type) { bad.push(t.gg_type) }
-            }
-            if bad.length() > 0 {
-              wb_result("generate", "UNIMPLEMENTED", @ffi.moonku_time_ms() - t0,
-                "unsupported ggml types in " + bad.length().to_string() + " tensor entries")
-            } else if s.arch == "hy_v3" {
-              let toks = hyv3_top_tokens(p.gidx, 1, 4)
-              if toks.length() == 0 {
-                wb_result("generate", "FAIL", @ffi.moonku_time_ms() - t0, "hy_v3 forward produced no token")
-              } else {
-                wb_result("generate", "PASS", @ffi.moonku_time_ms() - t0,
-                  "tokens=" + wb_int_array_str(toks))
-              }
-            } else {
-              wb_result("generate", "UNIMPLEMENTED", @ffi.moonku_time_ms() - t0,
-                "no forward path for arch=" + s.arch)
-            }
-          }
+        } else {
+          wb_result("generate", "UNIMPLEMENTED", @ffi.moonku_time_ms() - t0,
+            wb_missing_detail(report.missing_nodes))
         }
       } else if p.snapshot.length() > 0 {
         wb_generate_snapshot(path, models, t0)
@@ -641,7 +743,11 @@ pub fn wb_build_preps(models : Array[ModelEntry], gidx_dir : String) -> Array[Pr
   for e in models {
     // A snapshot path without the file behind it is not usable weights.
     let snap = if e.snapshot_ready { e.snapshot } else { "" }
-    out.push({ gguf: e.gguf, snapshot: snap, gidx: "", state: "meta-only" })
+    out.push({
+      gguf: e.gguf, snapshot: snap, gidx: "", state: "meta-only",
+      tree_path: e.tree_path, capability: e.capability,
+      missing_nodes: e.missing_nodes,
+    })
   }
   if gidx_dir.length() == 0 { return out }
   let files : Array[String] = []
@@ -652,16 +758,25 @@ pub fn wb_build_preps(models : Array[ModelEntry], gidx_dir : String) -> Array[Pr
       None => ()
       Some(s) => {
         let gguf = s.path
-        let verdict = wb_gidx_verdict(f)
+        let report = wb_gidx_report(f)
         let mut found = false
         for i in 0..<out.length() {
           if wb_norm_path(out[i].gguf) == wb_norm_path(gguf) {
-            out[i] = { gguf: out[i].gguf, snapshot: out[i].snapshot, gidx: f, state: verdict }
+            out[i] = {
+              gguf: out[i].gguf, snapshot: out[i].snapshot, gidx: f,
+              state: report.verdict, tree_path: report.tree_path,
+              capability: report.capability,
+              missing_nodes: report.missing_nodes,
+            }
             found = true
           }
         }
         if !found {
-          out.push({ gguf, snapshot: "", gidx: f, state: verdict })
+          out.push({
+            gguf, snapshot: "", gidx: f, state: report.verdict,
+            tree_path: report.tree_path, capability: report.capability,
+            missing_nodes: report.missing_nodes,
+          })
         }
       }
     }
@@ -684,7 +799,7 @@ pub fn wb_pump(wb : WorkbenchConfig) -> Unit {
   for i in 0..<wb.scans.length() {
     if wb.scans[i].status != "running" && !wb.scans[i].cached {
       let groups = wb_groups(wb.scans)
-      ignore(wb_cache_write(wb.cache_path, groups))
+      ignore(wb_cache_write_with_preps(wb.cache_path, groups, wb.preps))
       let st = wb.scans[i]
       wb.scans[i] = {
         id: st.id, roots: st.roots, root_idx: st.root_idx, pending: st.pending,
@@ -714,4 +829,37 @@ pub fn wb_norm_path(p : String) -> String {
     if c == 92 { out = out + "/" } else { out = out + (c).unsafe_to_char().to_string() }
   }
   out
+}
+
+test "L42 workbench: spec report lists missing nodes and ready feature match" {
+  let gemma = "docs/evidence/moonkuda/weights/gemma4moe.gidx"
+  match weight_store_new(gemma) {
+    Some(_) => {
+      let report = wb_gidx_report(gemma)
+      println("L42 WB GIDX: tree=" + report.tree_path +
+              " verdict=" + report.verdict +
+              " missing=" + @debug.to_string(report.missing_nodes))
+      assert_eq(report.tree_path, "decoder/uniform/moe/gemma4")
+      assert_eq(report.verdict, "forward-pending")
+      let mut has_router = false
+      for n in report.missing_nodes {
+        if n == "forward:ffn/router=softmax" { has_router = true }
+      }
+      assert_eq(has_router, true)
+    }
+    None => ()
+  }
+  let hy = "docs/evidence/moonkuda/weights/hy-mt3.gidx"
+  match weight_store_new(hy) {
+    Some(_) => {
+      let report = wb_gidx_report(hy)
+      println("L42 WB GIDX: tree=" + report.tree_path +
+              " verdict=" + report.verdict +
+              " missing=" + @debug.to_string(report.missing_nodes))
+      assert_eq(report.tree_path, "decoder/uniform/moe/hy_v3")
+      assert_eq(report.verdict, "ready")
+      assert_eq(report.missing_nodes.length(), 0)
+    }
+    None => ()
+  }
 }

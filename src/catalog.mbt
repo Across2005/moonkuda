@@ -27,6 +27,9 @@ pub struct ModelEntry {
   snapshot : String
   snapshot_ready : Bool
   gidx : String
+  tree_path : String
+  capability : String
+  missing_nodes : Array[String]
 }
 
 fn cat_path_bytes(path : String) -> FixedArray[Byte] {
@@ -165,6 +168,16 @@ pub fn inspect_model(path : String, snapshot_root : String) -> ModelEntry? {
   let final_key = if key.length() > 0 { key } else { normalize_key(base_name(path)) }
   let snap = join_path(snapshot_root, final_key + ".bin")
   let snap_size = @ffi.moonku_file_size(cat_path_bytes(snap), snap.length())
+  let cap : SpecCapability = if snap_size > 0 {
+    spec_capability_for_path(snap)
+  } else {
+    {
+      ok: false,
+      tree_path: "",
+      capability: "meta-only",
+      missing_nodes: [],
+    }
+  }
   Some({
     key: final_key, label, gguf: path, arch: info.arch, quant: final_quant,
     dim: info.dim, ffn: info.ffn, n_heads: info.n_heads,
@@ -175,6 +188,8 @@ pub fn inspect_model(path : String, snapshot_root : String) -> ModelEntry? {
     expert_count: info.expert_count, expert_used: info.expert_used,
     ffn_exp: info.ffn_exp, is_moe: info.is_moe,
     snapshot: snap, snapshot_ready: snap_size > 0, gidx: "",
+    tree_path: cap.tree_path, capability: cap.capability,
+    missing_nodes: cap.missing_nodes,
   })
 }
 
@@ -199,6 +214,15 @@ fn f32_str(x : Float) -> String {
   let mut s = x.to_string()
   if !s.contains(".") { s = s + ".0" }
   s
+}
+
+fn cat_str_array_json(items : Array[String]) -> String {
+  let mut out = "["
+  for i in 0..<items.length() {
+    if i > 0 { out = out + "," }
+    out = out + "\"" + json_escape(items[i]) + "\""
+  }
+  out + "]"
 }
 
 fn entry_json(e : ModelEntry) -> String {
@@ -226,7 +250,10 @@ fn entry_json(e : ModelEntry) -> String {
   ",\"is_moe\":" + (if e.is_moe { "true" } else { "false" }) +
   ",\"snapshot\":\"" + json_escape(e.snapshot) +
   "\",\"snapshot_ready\":" + (if e.snapshot_ready { "true" } else { "false" }) +
-  ",\"gidx\":\"" + json_escape(e.gidx) + "\"}"
+  ",\"gidx\":\"" + json_escape(e.gidx) +
+  "\",\"tree_path\":\"" + json_escape(e.tree_path) +
+  "\",\"capability\":\"" + json_escape(e.capability) +
+  "\",\"missing_nodes\":" + cat_str_array_json(e.missing_nodes) + "}"
 }
 
 ///| Attach GIDX indexes to the catalog entries whose GGUF they point at.
@@ -242,6 +269,7 @@ pub fn apply_gidx(models : Array[ModelEntry], gidx_dir : String) -> Array[ModelE
     match load_gguf_direct(f) {
       None => ()
       Some(s) => {
+        let cap = spec_capability_for_path(f)
         for i in 0..<out.length() {
           if wb_norm_path(out[i].gguf) == wb_norm_path(s.path) {
             let e = out[i]
@@ -253,6 +281,8 @@ pub fn apply_gidx(models : Array[ModelEntry], gidx_dir : String) -> Array[ModelE
               eos: e.eos, bos: e.bos, expert_count: e.expert_count,
               expert_used: e.expert_used, ffn_exp: e.ffn_exp, is_moe: e.is_moe,
               snapshot: e.snapshot, snapshot_ready: e.snapshot_ready, gidx: f,
+              tree_path: cap.tree_path, capability: cap.capability,
+              missing_nodes: cap.missing_nodes,
             }
           }
         }

@@ -41,6 +41,9 @@ pub fn load_catalog(path : String) -> Array[ModelEntry] {
       snapshot: json_str(item, "snapshot"),
       snapshot_ready: json_bool(item, "snapshot_ready"),
       gidx: json_str(item, "gidx"),
+      tree_path: json_str(item, "tree_path"),
+      capability: json_str(item, "capability"),
+      missing_nodes: json_str_array_field(item, "missing_nodes"),
     })
   }
   out
@@ -65,4 +68,23 @@ fn json_bool(j : Json, key : String) -> Bool {
     Some(v) => match v { True => true; False => false; _ => false }
     None => false
   }
+}
+
+fn json_str_array_field(j : Json, key : String) -> Array[String] {
+  let out : Array[String] = []
+  match (if j is Object(__obj) { __obj.get(key) } else { None }) {
+    Some(v) =>
+      match (if v is Array(__arr) { Some(__arr) } else { None }) {
+        Some(arr) =>
+          for item in arr {
+            match item {
+              String(s) => out.push(s)
+              _ => ()
+            }
+          }
+        None => ()
+      }
+    None => ()
+  }
+  out
 }

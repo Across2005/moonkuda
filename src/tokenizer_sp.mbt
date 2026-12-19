@@ -176,6 +176,7 @@ test "sentencepiece tokenizer encode/decode" {
     add_eos: false,
     ok: true,
     note: "test",
+    kind: TokenizerKind::SentencePieceBpe,
   }
   for i, t in tks { tk.token_ids.set(t, i) }
   tk.merge_ranks.set("\u{2581} H", 0)
@@ -188,4 +189,9 @@ test "sentencepiece tokenizer encode/decode" {
   assert_eq(decode_sp(tk, [7, 3]), "Hi\n")
   assert_eq(decode_sp(tk, [13]), "\u{4f60}\u{597d}")
   assert_eq(decode_sp(tk, [7, 3, 13]), "Hi\n \u{4f60}\u{597d}")
+  // Unified entry dispatches on Tokenizer.kind.
+  assert_eq(encode(tk, "Hi"), [1, 7])
+  assert_eq(encode(tk, "\u{4f60}\u{597d}"), [1, 13])
+  assert_eq(decode(tk, [7, 3]), "Hi\n")
+  assert_eq(decode(tk, [13]), "\u{4f60}\u{597d}")
 }

@@ -1,12 +1,13 @@
 # L42 — MoonKUDA 树状兼容引擎设计规划
 
 日期：2026-12-18
-状态：**Phase 3 已落地**（Part 0/1：ModelSpec schema v1 + sidecar + WeightStore 壳层；
+状态：**Phase 4 已落地**（Part 0/1：ModelSpec schema v1 + sidecar + WeightStore 壳层；
 Part 2：统一 Host Runner 覆盖 Uniform/Hybrid/Looped 调度并通过 nanbeige/qwen35 双跑对拍；
-Part 3：ExecPolicy/ExecutionPlan 壳层接入 qwen4exp/hy_v3/gemma4，环境开关迁入 policy，
+Part 3：ExecPolicy/ExecutionPlan 壳层接入 qwen4exp/hy_v3/gemma4，环境开关迁入 policy；
+Part 4：tokenizer 统一分派、service/catalog/workbench/selfcheck 收敛到 ModelSpec 能力树，
 旧 per-arch 入口与设备内核保留为兼容路径）
 基线：`5556021` → `91cff4b` → `b0ef99f` → `7d91112` → `9906ffc`（接入 → 规划 → Phase 0/1/2）；
-Phase 3 记录见 §11；当前 158/158 测试
+Phase 3 记录见 §11，Phase 4 记录见 §12；当前 160/160 测试
 
 ---
 
@@ -568,3 +569,27 @@ schema 校验成功/失败路径）；总测试 153/153。下一阶段（Phase 1
 - 测试：新增 `L42 ExecPolicy` 与 `L42 ExecutionPlan` 两项，总测试 **158/158**；`moon check --deny-warn` / `moon build` 通过；qwen4exp/hy-mt3 selfcheck PASS。
 
 下一阶段（Phase 4）：service/catalog/workbench/selfcheck/tokenizer 收敛到统一 ModelRunner/WeightStore/Tokenizer；Phase 5 清理 per-arch 循环并加防回归检查（核心层禁止 `arch ==` / model_key 前缀）。
+
+---
+
+## 12. Phase 4 落地记录（2026-12-18）
+
+| 交付 | 位置 |
+|---|---|
+| `TokenizerKind` 树（Gpt2ByteBpe / SentencePieceBpe）、MKT1 词表自动识别、统一 `encode`/`decode` 分派；Nanbeige 文本入口改用统一入口 | `src/tokenizer.mbt`、`src/tokenizer_sp.mbt`、`src/nanbeige.mbt` |
+| `SpecCapability` 与 `spec_forward_missing`（纯 ModelSpec 特征枚举判定缺失节点）；`spec_capability_from_snapshot` / `spec_capability_for_path` | `src/spec_capability.mbt` |
+| `ModelEntry` 增加 `tree_path`/`capability`/`missing_nodes` 并写入/读取 catalog JSON；`inspect_model`、`apply_gidx` 通过 spec 能力报告填充 | `src/catalog.mbt`、`src/catalog_load.mbt` |
+| workbench `Prep`/`ModelGroup` 保存树路径/能力/缺失节点；`wb_gidx_report` 用特征判定 verdict 与具体缺失节点；`wb_connect_load/generate` 改用 `WeightStore` 与 spec 能力；cache 写入保留能力字段 | `src/workbench.mbt` |
+| service `bind_model` 统一 snapshot/GIDX 唤醒与能力日志（保留 `bind_entry`/`bind_gidx_entry` 兼容入口）；`run_completion_timed` 统一 GIDX 就绪判定；server completion 统一委托 service，models JSON 输出树路径/能力/缺失节点 | `src/service.mbt`、`src/server.mbt` |
+| selfcheck 通过 `WeightStore` 加载并先输出 `SC SPEC`（ModelSpec 树路径/tokenizer）；C1–C5 分支判定改用 spec 枚举，不再有 `arch ==` | `src/selfcheck.mbt` |
+| 证据日志（workbench 缺失节点、qwen4exp/hy_v3/gemma4 selfcheck、160/160 测试） | `docs/evidence/l42-phase4-service-tokenizer-selfcheck-2026-12-18.log` |
+
+要点：
+
+- `spec_forward_missing` 对当前 GIDX 服务/生成支持面给出具体缺失节点：例如 gemma4 为 `forward:ffn/router=softmax`，qwen4exp 为 hybrid/gqa_qsa/delta_ssm/router/residual/ple 等节点，nanbeige 为 looped/dense；未知架构走 legacy resolver 的 `arch_id` 错误并原样成为缺失节点。
+- workbench 测试实测：`gemma4moe.gidx` → `verdict=forward-pending missing=["forward:ffn/router=softmax"]`；`hy-mt3.gidx` → `verdict=ready missing=[]`。
+- selfcheck 新增 `SC SPEC: PASS | tree=... arch=... tokenizer=...`，qwen4exp / hy_v3 / gemma4 均 `SELFCHECK: PASS`；C1–C5 语义与数值结果不变。
+- 测试：新增 `L42 SpecCapability` 与 `L42 workbench` 两项，总测试 **160/160**；`moon check --deny-warn` / `moon build` 通过。
+- 兼容说明：本次通过 service 层统一 GIDX 的 forward-ready 判定与生成调用，`hyv3_generate`/`hyv3_top_tokens` 等既有内核保持不变；HTTP 生成路径对已验证的 hy_v3 特征组合与旧实现调用同一函数、同一 scope。
+
+下一阶段（Phase 5）：清理/降级旧 per-arch 循环与配置结构，增加静态防回归检查（核心/服务/自检禁止 `arch ==`、model_key 前缀判断），补《如何新增一个架构》流程文档。

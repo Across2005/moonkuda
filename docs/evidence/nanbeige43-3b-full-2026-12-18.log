@@ -1,0 +1,48 @@
+$ nbfull models/candidates/Nanbeige4.3-3B/nanbeige43-3b-full.bin 1 2
+exit=0
+=== MoonKUDA Nanbeige looped forward (real weights) ===
+SNAPSHOT: key=nanbeige43-3b tensors=201 layers=22 loops=2 dim=3072 ffn=10752 heads=48/8 hd=128 eps=0.00001 rope_theta=120000000
+PROMPT: tokens=[1]
+STEP: pos=0 hidden_rms=4.1788077 logits_rms=7.582572 finite=true top10_ids=[13, 152608, 7255, 7617, 2950, 454, 1495, 152343, 19577, 152367] top10_vals=[
+  30.679382,
+  29.962664,
+  29.120537,
+  26.582172,
+  26.069841,
+  25.311108,
+  25.094128,
+  25.092155,
+  25.026484,
+  24.961111,
+] ms=2735
+STEP: pos=1 hidden_rms=3.9909914 logits_rms=6.761503 finite=true top10_ids=[13, 152608, 7255, 454, 152383, 152396, 7617, 150345, 152422, 259] top10_vals=[
+  34.89154,
+  30.83082,
+  28.879677,
+  28.186922,
+  27.4081,
+  27.362535,
+  26.457367,
+  26.152845,
+  25.14773,
+  25.080172,
+] ms=2719
+NANBEIGE FORWARD: tokens=[13, 13] ms=84328
+
+$ python tools/reference_nanbeige.py models/candidates/Nanbeige4.3-3B 1 2
+CONFIG 3072 10752 48 8 128 22 2 1e-05 120000000.0 166144
+STEP pos=0 hidden_rms=4.17880821 logits_rms=7.58266592 top10_ids=[13, 152608, 7255, 7617, 2950, 454, 1495, 152343, 19577, 152367] top10_vals=[30.679367, 29.962662, 29.120525, 26.582211, 26.069853, 25.311134, 25.094067, 25.092102, 25.026508, 24.961123]
+STEP pos=1 hidden_rms=3.99099350 logits_rms=6.76161909 top10_ids=[13, 152608, 7255, 454, 152383, 152396, 7617, 150345, 152422, 259] top10_vals=[34.891632, 30.830774, 28.879646, 28.186905, 27.408028, 27.362495, 26.457336, 26.152756, 25.147709, 25.0802]
+GENERATED [13, 13]
+
+$ full models/candidates/Nanbeige4.3-3B/nanbeige43-3b-full.bin "Hi" models/candidates/Nanbeige4.3-3B/tokenizer.mkt1
+exit=0
+=== MoonKUDA Nanbeige full layer stack (text prompt) ===
+TOKENIZER: tokens=166144 merges=296888 ok=true
+PROMPT: text=Hi tokens=[166100, 15050]
+SNAPSHOT: key=nanbeige43-3b tensors=201 layers=22 loops=2 dim=3072 ffn=10752 heads=48/8 hd=128 rope_theta=120000000
+EMB RMS: 0.008971757
+TOP5: ids=[165999, 118645, 143984, 36083, 50898] vals=[20.008696, 19.564495, 19.439865, 18.558697, 18.467936]
+FULL TEXT: tokens=[165999, 152350, 13, 143984] text=Einzelnachs
+ Män
+NANBEIGE TEXT: ms=199359

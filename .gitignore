@@ -7,6 +7,7 @@ pkg.generated.mbti
 # Large local artifacts: export/download these locally; keep small indexes in git.
 *.bin
 !tests/fixtures/test_small.bin
+!tests/fixtures/nanbeige_tiny.bin
 *.gguf
 *.mkt1
 /models/

@@ -14,8 +14,8 @@ MoonKUDA 是 MoonBit 原生的本地大语言模型推理引擎核心。配置�
 | 权重格式 | MKW1 快照；GGUF 直连索引 GIDX v1 / v2 |
 | 反量化 | F32、Q4_0、Q8_0、Q4_K、Q6_K、BF16、IQ1_S；专家切片按需读取 |
 | 设备算子 | 基础 PTX 算子 + 量化融合 GEMV 核（Q4_K/Q8_0/Q5_K/Q6_K/BF16/IQ1_S/IQ2_XXS/IQ2_XS/IQ1_M，设备查表）+ qwen4exp SSM delta GPU 核；量化融合核与 CPU/ggml 对拍一致 |
-| 模型覆盖 | Qwen dense / SSM 完整层；gemma4 MoE 30 层；hy_v3 MoE 48 层；qwen4exp 40 层 GPU 加速前向（Q4_K/Q8_0/Q5_K/IQ/BF16 融合内核 + MoE/共享专家批处理 + Tier0 权重常驻显存 + SSM delta/HC/SSM 小算子 GPU，约 0.30–0.47 s/token，短窗口 pos<4） |
-| 验收 | `selfcheck` 五项自洽性契约（qwen4exp / hy_v3 等全 PASS）；147 项测试全过；证据日志留在 `docs/evidence/` |
+| 模型覆盖 | Qwen dense / SSM 完整层；Nanbeige4.3-3B Looped Transformer 22×2 层主机 F32 完整前向；gemma4 MoE 30 层；hy_v3 MoE 48 层；qwen4exp 40 层 GPU 加速前向（Q4_K/Q8_0/Q5_K/IQ/BF16 融合内核 + MoE/共享专家批处理 + Tier0 权重常驻显存 + SSM delta/HC/SSM 小算子 GPU，约 0.30–0.47 s/token，短窗口 pos<4） |
+| 验收 | `selfcheck` 五项自洽性契约（qwen4exp / hy_v3 等全 PASS）；150 项测试全过；证据日志留在 `docs/evidence/` |
 | 许可 | MIT；仅参考 KUDA 设计思想，不包含其源码 |
 
 ## 开发环境、性能边界与性能充沛主机档位（2026-12-17）
@@ -165,7 +165,7 @@ tests/      MKW1 加载器单测夹具
 ```bash
 # 类型检查 / 单测（不需要 GPU）
 moon check --target native
-moon test --target native          # 147/147
+moon test --target native          # 150/150
 
 # CPU sim 端到端
 moon build --target native
@@ -326,7 +326,7 @@ GPU 档与强制 CPU 档同速说明生产前向尚未接入设备算子：0.8B 
 ```bash
 moon check --target native --deny-warn
 moon build --target native
-moon test --target native          # 147/147；包含 GPU 算子、qwen35 0.8B 设备路径与 qwen4 配置/router 测试
+moon test --target native          # 150/150；包含 GPU 算子、qwen35 0.8B 设备路径、qwen4 配置/router、Nanbeige tiny fixture 与 SentencePiece tokenizer 测试
 ```
 
 `moon test` 默认并行执行测试可执行文件（需要 GPU 的测试在 RTX 5060 8 GB 上已可通过；
@@ -375,6 +375,13 @@ qwen4exp 可用环境开关做 A/B 与回退：
 **支持**。当前非 MoE 前向覆盖 **Qwen3.8-0.8B** 与 **Qwen3.5-2B**（`qwen35` 架构：全注意力 +
 Gated Delta Net SSM 完整层，使用 MKW1 快照 `.bin` + 同目录 `.idx`），且引擎测试覆盖 0.8B
 全驻显存纯 GPU 路径（`moon test --target native` 内 P1-x 测试，0.8B device decode 约 93 tok/s 量级）。
+另已接入 **Nanbeige4.3-3B**（`nanbeige` Looped Transformer：22 物理层 ×2 圈、hidden 3072、
+48/8 heads、head_dim 128、full-head RoPE theta=1.2e8、SwiGLU、独立 lm_head；MKW1 v2 F32
+快照 16.68 GB，主机 F32 流式前向），使用 `nbfull` 或 `full`（按 model_key 前缀 `nanbeige`
+自动识别；文本 prompt 需 `tokenizer.mkt1`，可由 `tools/export_hf_tokenizer.py` 生成；
+该 tokenizer 为 SentencePiece 风格（Metaspace/byte fallback/add_bos），文本入口使用
+`src/tokenizer_sp.mbt` 的 `encode_sp`/`decode_sp`，token id 与 HF `add_special_tokens=true` 对齐）。
+
 非 MoE CLI 验证命令：
 
 ```bash
@@ -385,6 +392,16 @@ Gated Delta Net SSM 完整层，使用 MKW1 快照 `.bin` + 同目录 `.idx`）�
 # 文本完整前向（第三个参数为 tokenizer.mkt1 路径，可用 tools/export_tokenizer.py 生成）
 ./_build/native/debug/build/src/src.exe full docs/evidence/moonkuda/weights/qwen08b-full.bin \
   "The capital of France is" <tokenizer.mkt1>
+# Nanbeige4.3-3B：先导出 MKW1 F32 快照与 tokenizer.mkt1（权重被 gitignore，需本地下载）
+python tools/export_nanbeige_snapshot.py models/candidates/Nanbeige4.3-3B \
+  models/candidates/Nanbeige4.3-3B/nanbeige43-3b-full.bin
+python tools/export_hf_tokenizer.py models/candidates/Nanbeige4.3-3B \
+  models/candidates/Nanbeige4.3-3B/tokenizer.mkt1
+./_build/native/debug/build/src/src.exe nbfull \
+  models/candidates/Nanbeige4.3-3B/nanbeige43-3b-full.bin 1 2
+./_build/native/debug/build/src/src.exe full \
+  models/candidates/Nanbeige4.3-3B/nanbeige43-3b-full.bin "The capital of France is Paris." \
+  models/candidates/Nanbeige4.3-3B/tokenizer.mkt1
 ```
 
 注意：MKW1 快照的 CLI `bench`/`full` 当前仍走主机 FP32 编排（0.8B release 约 0.319 tok/s、
@@ -400,6 +417,7 @@ debug 约 0.145 tok/s），与引擎测试中的纯 GPU 设备层循环（93 tok
   - `hy_v3`（Hy-MT3-30B-A3B，MoE，`hyfull` / `selfcheck`）
   - `qwen35`（Qwen3.8-0.8B / Qwen3.5-2B，非 MoE，`bench` / `full`；引擎测试）
   - `gemma4`（Gemma4 26B A4B MoE，`gfull`，部分契约 SKIPPED）
+  - `nanbeige`（Nanbeige4.3-3B，Looped Transformer 22 物理层 ×2 圈，非 MoE；`nbfull` / `full`；主机 FP32 流式前向，tiny fixture 单测 + 真实权重冒烟）
 - **不支持任意 GGUF 通用推理**：没有实现 Llama / Mistral / 通用 Qwen2 dense / DeepSeek 等架构的
   tensor 映射与完整前向；`ginfo` 只能读元数据，workbench 会把这类模型标为 `forward-pending`，
   `selfcheck` 的 C5 不会对其给出通过结论。要支持新架构必须新增 arch 解析、tensor 名称映射、前向实现与测试，
@@ -417,6 +435,7 @@ debug 约 0.145 tok/s），与引擎测试中的纯 GPU 设备层循环（93 tok
   引擎测试验证，HTTP 服务仍未接入 qwen4exp 的长上下文/完整 GPU 路径，走旧单层/探针路径时响应会标明
   `engine_scope=single-full-attention-layer`，不要将其等同于 CLI 的 GPU 加速前向。
 - qwen4exp 目前仅支持短窗口 `pos<4`；QSA 长上下文 indexer、服务接线与并发批处理仍是后续 T5 项。
+- Nanbeige4.3-3B 目前只走 CLI `nbfull`/`full` 主机 F32 流式前向（无 GPU kernel、无量化快照、无服务/catalog 接入）；单 token 需流式读取约 27 GB F32 权重，属于正确性冒烟口径。
 
 ## CLI 验收入口
 
@@ -432,7 +451,8 @@ debug 约 0.145 tok/s），与引擎测试中的纯 GPU 设备层循环（93 tok
 | `selfcheck <gidx>` | 一次运行 C1-C5 自洽性契约 |
 | `discover --roots <a;b> --gidx-dir <dir> --out <file>` | 扫描多个根目录的 GGUF，关联 GIDX 索引，写出 catalog |
 | `serve --catalog <path> --host <addr> --port <n> --idle-unload <sec>` | 零预加载 HTTP 服务；按请求唤醒模型，空闲释放 |
-| `full <snapshot> <prompt> <tokenizer>` | MKW1 全量快照完整层前向 |
+| `full <snapshot> <prompt> <tokenizer>` | MKW1 全量快照完整层前向（`full <snapshot>` 在 model_key 为 `nanbeige*` 时自动路由到 Nanbeige 前向） |
+| `nbfull <snapshot.bin> [token_id] [steps]` | Nanbeige Looped Transformer 主机 F32 完整前向（默认 token 1 / 2 步） |
 | `wbscan --roots <a;b> --depth <n> --timeout <ms> --cache <file>` | 全盘模型检索：多盘符、限深、限时、结果落缓存 |
 | `bench <snapshot.bin\|gidx> --tokens <n> --rounds <r>` | 完整层生成度量：tokens/s、每 token 权重字节、有效带宽 |
 
@@ -455,7 +475,7 @@ SKIPPED 表示该架构的对应契约尚未定义；引擎不对其下结论，
 
 | 检查项 | 结果 | 证据 |
 | --- | --- | --- |
-| `moon check` / `moon test` | 0 error；147/147 通过 | 本地构建输出 |
+| `moon check` / `moon test` | 0 error；150/150 通过 | 本地构建输出 |
 | 量化融合 GEMV 设备核 | 4 核与 CPU 孪生、ggml 权威实现三方逐位一致（真实 GGUF 块） | `docs/evidence/r1-02-q4k-fix-2026-12-11.log` |
 | 设备带宽基准 | D2D 147.4/137.9 GB/s；pinned H2D 26.4 GB/s（CUDA event 计时） | `docs/evidence/p1-0-reconcile-2026-12-12.log` |
 | 0.8B 权重驻留显存 | 284 张量 800,881,920 B，逐字节回读 0 差异 | `docs/evidence/p1-2-weight-residency-2026-12-12.log` |
@@ -475,6 +495,7 @@ SKIPPED 表示该架构的对应契约尚未定义；引擎不对其下结论，
 | qwen4exp L39 E盘/GPU 协同 | E: NVMe 异步切片 reader（多线程/pinned 槽）+ token-independent 513 切片与 MoE 960 专家切片预取（`pref_hits=513`、`exp_hits=960`、`ms_raw≈0`）+ PLE BF16 融合 GEMV + SSM delta 两遍融合并上 GPU（设备常驻转置状态，`ssm` 1073→127–153 ms，30 层 60 MiB VRAM）；`q4full` token 1/2 **0.97–1.39 / 0.99 s/token**（L38 3.9 s，host 34.2 s），top10 一致，RMS 容差内；147 测试全过 | `docs/evidence/l39-io-profile-2026-12-17.log` |
 | qwen4exp L40 P1/P2 | MoE gate/up 批处理 + down 分组发射 + shared expert 双核单 sync + HC down_inject 合并；Tier0 `t0_dev` 1.38 GB 常驻（435 切片含 PLE key/value），`t0_hits=435`、`pref_hits=0/0`、`exp_hits=960/0`；`syncs` 1465→585；token 1 **0.56–0.59 s**、token 2 **0.625 s**（token1 Tier0 A/B 1141→563 ms），top10 一致，RMS 容差内，147 测试与双模型 selfcheck 全过 | `docs/evidence/l40-p1-p2-2026-12-17.log` |
 | qwen4exp L40 P2b/P3 | F32 router 进 Tier0（Tier0 1.46 GB、`t0_hits=475`、`ms_dequant≈0`）；新增 `q4_hc_mix`/`q4_ssm_conv`/`q4_ssm_gnorm` 小 kernel（`MOONKUDA_Q4_AUX=0` 可回退）；AUX A/B 407→**297 ms**（hc 78→60、ssm 94→62），token 1 **0.30–0.36 s**（warm；冷专家 ms_wait 波动时 0.48–0.70 s）、token 2 **0.47 s**；top10 一致，RMS 相对差 ≤2e-7；147 测试与 selfcheck 全过；GPU/Tier0 改为惰性初始化修复并行测试显存叠加 | `docs/evidence/l40-p3-2026-12-17.log` |
+| Nanbeige4.3-3B 架构与前向 | 22 物理层×2 圈 looped dense GQA+SwiGLU，201 张量/4.17B BF16；MKW1 F32 快照 16.68 GB + SentencePiece tokenizer；`nbfull` token1 top10/RMS 与流式 Python F32 参考一致（tokens=[13,13]），文本入口 `Hi` 编码为 `[166100,15050]` 与 HF 对齐；tiny fixture 与官方 PyTorch 一致 | `docs/evidence/nanbeige-research-2026-12-18.md`、`docs/evidence/nanbeige43-3b-full-2026-12-18.log` |
 | 工作台与 MoE 接入 | 全盘检索 99 个 GGUF / 53 个逻辑模型；hy-mt3 三级探测全 PASS 且服务生成 token；qwen4exp 元数据 PASS、端到端标未实现 | `docs/evidence/workbench-and-moe.log` |
 
 hy-mt3 Q4_K_M 为 19,502,694,048 字节。48 层前向单次约 25.1 s（层 17.3 s + LM head 7.3 s，release），层 RMS 平滑无爆炸，两次不同 token 的 top-10 完全不同。批量复跑：
@@ -495,6 +516,7 @@ bash tools/run_batch_tests.sh \
 | Qwen3.8-0.8B / Qwen3.5-2B | 完整层堆叠真实权重前向通过；SSM 按 Gated Delta Net 公式在 MoonBit 侧实现 |
 | gemma4 26B A4B | 30 层、128 专家 / top-8、GELU GEGLU、共享专家 + 路由专家；完整前向与 token 区分度通过；GIDX v1 未定义 hy_v3 张量名，C2-C5 为 SKIPPED |
 | hy_v3 / Hy-MT3-30B-A3B | 48 层、dim=2048、heads=32/4、128 专家 / top-8、ffn_exp=768、sigmoid gating、`expert_weights_norm=1`、scale=2.826、RoPE base=11158840；`selfcheck` 全项 PASS |
+| nanbeige / Nanbeige4.3-3B | 22 物理层 ×2 圈 Looped Transformer、hidden=3072、heads=48/8、head_dim=128、full-head RoPE theta=1.2e8、SwiGLU、独立 lm_head（tie=false）、每圈后共享 RMSNorm；201 张量 4.17B BF16；MKW1 F32 快照 16.68 GB + tokenizer.mkt1；`nbfull`/`full` 主机 F32 流式前向；tiny fixture 与官方 PyTorch 对拍一致；GPU/量化/服务接入待后续 |
 | qwen4exp / Qwen4-35B-A3B | 41 层（40 trunk + blk.40 MTP 排除）、256 专家 / top-8、RoPE dim=64；两分片下载完成；元数据、IQ1_S 切片、反量化、HC/PLE/SSM/短窗口注意力/MoE 与 selfcheck C1–C5 全 PASS。端到端已 GPU 化（`q4full` 约 0.30–0.47 s/token，相对 host 34 s/token 约 70–110×；Q4_K/Q8_0/Q5_K/IQ/BF16 融合 + MoE/共享专家批处理 + Tier0 1.46 GB 权重常驻 VRAM + PLE BF16 GPU GEMV + SSM delta 设备常驻 + HC/SSM 小算子 GPU）；QSA 长上下文 indexer（pos>=4）、剩余 host 侧 SSM/HC/MoE 编排与服务接线待后续 |
 
 能力边界如下：
@@ -505,6 +527,7 @@ bash tools/run_batch_tests.sh \
 - 全量前向为单 token 串行、prompt 逐 token 重算，复杂度 O(n²)；无增量预填充优化。
 - HTTP 服务一次只绑定一个 ready 模型；MKW1 快照小模型服务走 full-stack，GIDX MoE 大模型（qwen4exp/hy-mt3）的完整 GPU 前向目前仍以 CLI `q4full`/`hyfull`/`selfcheck` 与引擎测试为主，服务对 GIDX 条目可能返回旧单层探针口径（`engine_scope=single-full-attention-layer`）。
 - 小快照旧 harness 保留，用于 GPU / sim 逐阶段数值验证，但不作为新架构前向验收门槛。
+- Nanbeige4.3-3B 当前为 CLI 主机 F32 流式前向（无 GPU kernel/量化快照/预填批处理优化）；未接入 HTTP 服务与 workbench catalog。
 
 ## 文档索引
 
@@ -528,6 +551,7 @@ bash tools/run_batch_tests.sh \
 | L40 P2b/P3 证据 | `docs/evidence/l40-p3-2026-12-17.log` |
 | 下一步规划（P3 之后） | `docs/blueprints/L41-next-steps-after-p3.md` |
 | ModelScope 候选模型调研（2026-12-18） | `docs/evidence/modelscope-candidates-2026-12-18.md` |
+| Nanbeige4.3-3B 架构与前向 | `docs/evidence/nanbeige-research-2026-12-18.md` |
 | 验收日志 | `docs/evidence/selfcheck.log`、`docs/evidence/batch-hy-mt3.log` |
 
 ## 第三方许可与致谢

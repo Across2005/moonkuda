@@ -417,6 +417,18 @@ fn main {
     }
     return
   }
+  if cmd == "nbfull" {
+    let snap_path = if args.length() > 2 { args[2] } else { "" }
+    let tok = if args.length() > 3 { parse_int_arg(args[3]) } else { 1 }
+    let steps = if args.length() > 4 { parse_int_arg(args[4]) } else { 2 }
+    if snap_path.length() == 0 {
+      println("NBFULL: usage: moonkuda nbfull <snapshot.bin> [token_id] [steps]")
+    } else {
+      let prompt : Array[Int] = [tok]
+      ignore(run_nanbeige_forward(snap_path, prompt, steps))
+    }
+    return
+  }
   if cmd == "ginfo" {
     let a = if args.length() > 2 { args[2] } else { "" }
     let ok = inspect_gidx(a)
@@ -470,6 +482,15 @@ fn main {
     let snap_path = if args.length() > 2 { args[2] } else { "" }
     if snap_path.length() == 0 {
       println("FULL: usage: moonkuda full <snapshot.bin> [text] [tokenizer.mkt1]")
+    } else if args.length() == 3 && nanbeige_snapshot_supported(snap_path) {
+      let prompt : Array[Int] = [1, 2, 3]
+      ignore(run_nanbeige_forward(snap_path, prompt, 2))
+    } else if args.length() > 3 && nanbeige_snapshot_supported(snap_path) {
+      let text = args[3]
+      let tk_path = if args.length() > 4 { args[4] } else {
+        "E:/model/_snapshots/.moonkuda/qwen3-8-0-8b-distill-qwen3-8-0-8b-distill-q8-0-gguf.mkt1"
+      }
+      ignore(run_nanbeige_text(snap_path, tk_path, text))
     } else if args.length() > 3 {
       let text = args[3]
       let tk_path = if args.length() > 4 { args[4] } else {

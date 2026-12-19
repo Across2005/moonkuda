@@ -7,6 +7,8 @@ pub struct Tokenizer {
   merge_ranks : Map[String, Int]
   bos : Int
   eos : Int
+  add_bos : Bool
+  add_eos : Bool
   ok : Bool
   note : String
 }
@@ -43,17 +45,17 @@ pub fn load_tokenizer(path : String, cap : Int) -> Tokenizer {
   let sz = @ffi.moonku_file_size(p, path.length())
   if sz <= 0 || sz > cap.to_int64() {
     return { tokens: [], token_ids: Map([], capacity=8), merge_ranks: Map([], capacity=8),
-      bos: 0, eos: 0, ok: false, note: "file missing or too large" }
+      bos: 0, eos: 0, add_bos: false, add_eos: false, ok: false, note: "file missing or too large" }
   }
   let buf = FixedArray::make(sz.to_int(), b'\x00')
   if @ffi.moonku_read_file(p, path.length(), buf, sz.to_int()) != sz.to_int() {
     return { tokens: [], token_ids: Map([], capacity=8), merge_ranks: Map([], capacity=8),
-      bos: 0, eos: 0, ok: false, note: "read failed" }
+      bos: 0, eos: 0, add_bos: false, add_eos: false, ok: false, note: "read failed" }
   }
   if sz.to_int() < 24 || buf[0].to_int() != 77 || buf[1].to_int() != 75 ||
      buf[2].to_int() != 84 || buf[3].to_int() != 49 {
     return { tokens: [], token_ids: Map([], capacity=8), merge_ranks: Map([], capacity=8),
-      bos: 0, eos: 0, ok: false, note: "bad magic" }
+      bos: 0, eos: 0, add_bos: false, add_eos: false, ok: false, note: "bad magic" }
   }
   let mut pos = 8
   let n_tokens = rd_u64(buf, pos)
@@ -80,8 +82,14 @@ pub fn load_tokenizer(path : String, cap : Int) -> Tokenizer {
   }
   let bos = rd_u32(buf, pos)
   let eos = rd_u32(buf, pos + 4)
+  let mut add_bos = false
+  let mut add_eos = false
+  if pos + 10 <= sz.to_int() {
+    add_bos = buf[pos + 8].to_int() != 0
+    add_eos = buf[pos + 9].to_int() != 0
+  }
   {
-    tokens, token_ids: ids, merge_ranks: ranks, bos, eos,
+    tokens, token_ids: ids, merge_ranks: ranks, bos, eos, add_bos, add_eos,
     ok: true, note: "tokens=\{n_tokens} merges=\{n_merges}",
   }
 }

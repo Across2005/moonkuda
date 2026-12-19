@@ -278,3 +278,22 @@ pub fn resolve_global_tensors(m : GgufMeta) -> GlobalTensors? {
   let out = match gguf_tensor(m, "output.weight") { Some(_) => "output.weight"; None => "" }
   Some({ token_embd: emb, output_norm: onorm, output: out })
 }
+///| Map a canonical role name (as emitted by role_name / spec JSON) back to
+///| the TensorRole enum. Used by the L42 schema v1 sidecar parser.
+pub fn tensor_role_from_name(name : String) -> TensorRole? {
+  let roles : Array[TensorRole] = [
+    AttnNorm, AttnQ, AttnK, AttnV, AttnOutput, AttnQNorm, AttnKNorm,
+    AttnQkvGate, FfnNorm, FfnGate, FfnUp, FfnDown, PostAttnNorm, SsmA,
+    SsmBetaAlpha, SsmBeta, SsmAlpha, SsmConv1d, SsmDtBias, SsmNorm, SsmOut,
+    TokenEmbedding, OutputNorm, LmHead, RopeFreqs, AttnGate, AttnQkv,
+    FfnGateInp, FfnGateInpShexp, FfnGateExps, FfnUpExps, FfnDownExps,
+    FfnGateShexp, FfnUpShexp, FfnDownShexp, FfnExpProbsB, HcAttnNorm,
+    HcFfnNorm, HcAttnUp, HcAttnDownInject, HcFfnUp, HcFfnDownInject, PleKey,
+    PleValue, PleConv1d, PleNormConv, PleNormKey, PleNormQuery, IndexerQProj,
+    FfnPostNorm,
+  ]
+  for r in roles {
+    if role_name(r) == name { return Some(r) }
+  }
+  None
+}

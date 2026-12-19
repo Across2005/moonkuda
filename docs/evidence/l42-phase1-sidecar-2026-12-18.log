@@ -1,0 +1,20 @@
+L42 Phase 1 sidecar metadata evidence (2026-12-18)
+
+$ specdump tests/fixtures/nanbeige_tiny.bin
+=== MoonKUDA spec dump (read-only, schema v1) ===
+SOURCE: path=tests/fixtures/nanbeige_tiny.bin format=MKW1 model_key=nanbeige-tiny arch=
+META: source=tests/fixtures/nanbeige_tiny.bin.spec.json
+TREE: decoder/uniform/dense/looped/nanbeige
+SPEC: schema=1 arch=nanbeige tree=decoder/uniform/dense/looped/nanbeige dim=32 layers=2(declared=2,logical=4) schedule=looped(physical=2,loops=2,norm_per_loop=true) attention=gqa/qkvo/rope=full(8) state=kv ffn=dense(silu) residual=standard tied_lm_head=false tokenizer=sentencepiece_bpe roles=12
+SPECDUMP: PASS
+
+$ specdump models/candidates/Nanbeige4.3-3B/nanbeige43-3b-full.bin
+=== MoonKUDA spec dump (read-only, schema v1) ===
+SOURCE: path=models/candidates/Nanbeige4.3-3B/nanbeige43-3b-full.bin format=MKW1 model_key=nanbeige43-3b arch=
+META: source=models/candidates/Nanbeige4.3-3B/nanbeige43-3b-full.bin.spec.json
+TREE: decoder/uniform/dense/looped/nanbeige
+SPEC: schema=1 arch=nanbeige tree=decoder/uniform/dense/looped/nanbeige dim=3072 layers=22(declared=22,logical=44) schedule=looped(physical=22,loops=2,norm_per_loop=true) attention=gqa/qkvo/rope=full(128) state=kv ffn=dense(silu) residual=standard tied_lm_head=false tokenizer=sentencepiece_bpe roles=12
+SPECDUMP: PASS
+
+Sidecars: tests/fixtures/nanbeige_tiny.bin.spec.json, models/candidates/Nanbeige4.3-3B/nanbeige43-3b-full.bin.spec.json
+PHASE1_SIDECAR: PASS

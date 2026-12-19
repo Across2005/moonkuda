@@ -382,8 +382,8 @@ fn spec_build_ffn(snap : LazySnapshot, arch : String)
   }
 }
 
-///| Build and validate a ModelSpec from existing snapshot metadata.
-pub fn build_model_spec(snap : LazySnapshot)
+///| Build a ModelSpec from existing snapshot metadata (legacy resolver).
+fn build_legacy_spec(snap : LazySnapshot)
   -> Result[@engine.ModelSpec, Array[@engine.SpecError]] {
   let arch = spec_detect_arch(snap)
   if arch == "" {
@@ -597,6 +597,27 @@ pub fn build_model_spec(snap : LazySnapshot)
   Ok(spec)
 }
 
+fn spec_result_from_sidecar(r : Result[@engine.ModelSpec, String])
+  -> Result[@engine.ModelSpec, Array[@engine.SpecError]] {
+  match r {
+    Ok(spec) => {
+      let errs = @engine.validate_model_spec(spec)
+      if errs.length() > 0 { Err(errs) } else { Ok(spec) }
+    }
+    Err(msg) => Err([@engine.spec_error("spec_json", msg)])
+  }
+}
+
+///| Build and validate a ModelSpec: prefer `<snapshot>.spec.json` sidecar,
+///| fall back to the Phase 0 legacy resolver when no sidecar exists.
+pub fn build_model_spec(snap : LazySnapshot)
+  -> Result[@engine.ModelSpec, Array[@engine.SpecError]] {
+  match read_spec_sidecar(snap.path) {
+    Some(r) => spec_result_from_sidecar(r)
+    None => build_legacy_spec(snap)
+  }
+}
+
 fn spec_vocab_from_tensors(snap : LazySnapshot) -> Int {
   match lazy_dims(snap, "token_embd.weight") {
     Some(d) => if d.length() >= 2 { d[1] } else { 0 }
@@ -615,7 +636,29 @@ pub fn run_spec_dump(path : String, json_mode : Bool) -> Bool {
   let fmt = if snap.is_direct { "GIDX" } else { "MKW1" }
   println("SOURCE: path=" + path + " format=" + fmt +
     " model_key=" + snap.model_key + " arch=" + snap.arch)
-  match build_model_spec(snap) {
+  let spec_res = match read_spec_sidecar(path) {
+    Some(r) => {
+      println("META: source=" + path + ".spec.json")
+      spec_result_from_sidecar(r)
+    }
+    None =>
+      if snap.path != path {
+        match read_spec_sidecar(snap.path) {
+          Some(r) => {
+            println("META: source=" + snap.path + ".spec.json")
+            spec_result_from_sidecar(r)
+          }
+          None => {
+            println("META: source=legacy resolver")
+            build_legacy_spec(snap)
+          }
+        }
+      } else {
+        println("META: source=legacy resolver")
+        build_legacy_spec(snap)
+      }
+  }
+  match spec_res {
     Ok(spec) => {
       println("TREE: " + @engine.spec_tree_path(spec))
       println("SPEC: " + @engine.spec_summary(spec))

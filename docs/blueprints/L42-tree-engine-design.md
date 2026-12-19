@@ -1,9 +1,11 @@
 # L42 — MoonKUDA 树状兼容引擎设计规划
 
 日期：2026-12-18
-状态：**Phase 0 已落地**（ModelSpec schema v1 / TensorRole 扩展 / 校验 / `specdump` 只读工具；
-不改动现有数值前向路径）；Phase 1 元数据统一待开始
-基线：`5556021` + `91cff4b`（Nanbeige4.3-3B 接入；规划落库；随后 Phase 0 153/153 测试）
+状态：**Phase 1 已落地**（ModelSpec schema v1 / `specdump` / `.spec.json` 边车解析与
+legacy resolver 回退 / Nanbeige 转换器产 sidecar 且 runtime 从 ModelSpec 取配置 /
+WeightStore 接口壳层；不改动现有数值前向路径）
+基线：`5556021` + `91cff4b` + `b0ef99f`（Nanbeige4.3-3B 接入 → 规划 → Phase 0/1；
+当前 155/155 测试）
 
 ---
 
@@ -481,3 +483,30 @@ fn engine_support(store) -> Result[ModelSpec, SupportReport]
 Phase 0 测试：`moon test --target native -f "*L42 spec*"` 3/3（tiny nanbeige spec + JSON parse、
 schema 校验成功/失败路径）；总测试 153/153。下一阶段（Phase 1）把 legacy resolver 的
 架构常量迁入转换器产出的 `<snapshot>.spec.json` 边车/元数据段，并引入 `WeightStore` 接口壳层。
+
+---
+
+## 9. Phase 1 落地记录（2026-12-18）
+
+| 交付 | 位置 |
+|---|---|
+| ModelSpec schema v1 JSON 解析/序列化、`<path>.spec.json` 读取 | `src/spec_json.mbt`（`parse_model_spec_json`、`read_spec_sidecar`、`spec_meta_source`） |
+| `build_model_spec` 优先 sidecar、缺失时回退 legacy resolver；`specdump` 打印 `META: source=...` | `src/model_spec.mbt` |
+| Nanbeige 转换器输出 `.spec.json`（`num_loops`、`rope_theta`、`skip_loop_final_norm`、`max_position_embeddings` 等进入 spec）；新增 `--spec-only` | `tools/export_nanbeige_snapshot.py` |
+| Nanbeige runtime 不再用 model_key 前缀硬编码：`nb_config_for` 从 ModelSpec 的 `Looped`/`rope.theta` 派生 | `src/nanbeige.mbt` |
+| `WeightStore` 接口壳层（format/has_tensor/tensor_meta/read_tensor/read_expert_slice） | `src/weight_store.mbt` |
+| 证据日志（tiny + 真实 Nanbeige 均 `META: source=...spec.json`） | `docs/evidence/l42-phase1-sidecar-2026-12-18.log` |
+
+要点：
+
+- tiny fixture 重新生成后 `common.context=64`（legacy resolver 为 0），测试据此证明 sidecar 生效；
+  真实 Nanbeige4.3-3B `nanbeige43-3b-full.bin.spec.json` 已生成（被 `.gitignore` 忽略，本地保留）。
+- tiny fixture sidecar `tests/fixtures/nanbeige_tiny.bin.spec.json` 入库，JSON 解析 roundtrip 测试
+  `spec_to_json(parse(js)) == js`。
+- 现有 qwen4exp/hy_v3/gemma4/qwen35 仍走 legacy resolver（无 sidecar 时打印 `META: source=legacy resolver`），
+  下一阶段随转换器/Phase 2 统一迁移；所有前向数值路径零改动。
+- 测试：`moon test --target native -f "*L42*"` 5/5（Phase 0 三项 + JSON roundtrip/sidecar + WeightStore）；
+  全套 155/155；双 selfcheck PASS；Phase 0 的 `specdump` 7 模型结果仍 PASS。
+
+下一阶段（Phase 2）：统一 Host Runner —— `DecoderRoot` 通用层遍历 + `ScheduleSpec`（Uniform/Hybrid/Looped）
+覆盖 nanbeige 与 qwen35，旧函数先作为特征节点 adapter 双跑对拍。

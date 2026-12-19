@@ -12,17 +12,20 @@ pub struct NbConfig {
   skip_final_norm : Bool
 }
 
-///| Supported Nanbeige snapshots: loops=2, full-head NeoX RoPE theta=1.2e8,
-///| per-loop final norm applied.
+///| Resolve Nanbeige looped-forward config from the declarative ModelSpec
+///| (sidecar metadata when present, legacy resolver otherwise). No model-key
+///| prefix checks remain in the runtime path.
 pub fn nb_config_for(snap : LazySnapshot) -> NbConfig? {
-  if snap.model_key.has_prefix("nanbeige") {
-    Some({
-      num_loops: 2,
-      rope_theta: 120000000.0,
-      skip_final_norm: false,
-    })
-  } else {
-    None
+  guard build_model_spec(snap) is Ok(spec) else { return None }
+  if spec.arch_id != "nanbeige" { return None }
+  match spec.schedule {
+    @engine.ScheduleSpec::Looped(l) =>
+      Some({
+        num_loops: l.loops,
+        rope_theta: spec.attention.rope.theta,
+        skip_final_norm: !l.norm_per_loop,
+      })
+    _ => None
   }
 }
 

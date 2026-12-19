@@ -85,11 +85,79 @@ def build_mapping(layers: int):
     return m
 
 
+def build_spec(cfg, dim, ffn, head_dim, n_heads, n_kv, eps, layers, vocab):
+    loops = int(cfg.get("num_loops", 1))
+    rope_theta = float(cfg.get("rope_theta", 0.0))
+    skip_norm = bool(cfg.get("skip_loop_final_norm", False))
+    tied = bool(cfg.get("tie_word_embeddings", False))
+    context = int(cfg.get("max_position_embeddings", 0) or 0)
+    roles = []
+    for role, pat in [
+        ("token_embd", "token_embd.weight"),
+        ("output_norm", "output_norm.weight"),
+        ("lm_head", "lm_head.weight"),
+        ("attn_norm", "blk.*.attn_norm.weight"),
+        ("attn_q", "blk.*.attn_q.weight"),
+        ("attn_k", "blk.*.attn_k.weight"),
+        ("attn_v", "blk.*.attn_v.weight"),
+        ("attn_output", "blk.*.attn_output.weight"),
+        ("post_attention_norm", "blk.*.post_attention_norm.weight"),
+        ("ffn_gate", "blk.*.ffn_gate.weight"),
+        ("ffn_up", "blk.*.ffn_up.weight"),
+        ("ffn_down", "blk.*.ffn_down.weight"),
+    ]:
+        roles.append({"role": role, "pattern": pat, "required": True})
+    return {
+        "schema_version": 1,
+        "arch_id": "nanbeige",
+        "tree_path": ["decoder", "uniform", "dense", "looped", "nanbeige"],
+        "common": {
+            "dim": dim, "ffn": ffn, "vocab": vocab, "layers": layers,
+            "declared_layers": layers, "context": context, "eps": eps,
+        },
+        "schedule": {
+            "kind": "looped", "physical_layers": layers, "loops": loops,
+            "norm_per_loop": not skip_norm,
+        },
+        "attention": {
+            "kind": "gqa", "qkv_layout": "separate",
+            "n_heads": n_heads, "n_kv": n_kv, "head_dim": head_dim,
+            "qk_norm": False, "v_norm": False, "attention_gate": False,
+            "causal": True,
+            "rope": {"kind": "full_neox", "theta": rope_theta,
+                     "dim_count": head_dim, "sections": []},
+        },
+        "state": {"kind": "kv_only", "ssm_state": 0, "ssm_group": 0,
+                  "ssm_dt_rank": 0, "ssm_inner": 0, "ssm_conv": 0,
+                  "fused_qkv_gate": False},
+        "ffn": {"kind": "dense", "activation": "silu", "gated": True,
+                "fused_gate_up": False},
+        "residual": {"kind": "standard"},
+        "embedding": {"tied_lm_head": tied, "has_lm_head_tensor": True,
+                      "has_ple": False, "ple_dim": 0, "ple_layer": -1,
+                      "ple_ngram": 0, "ple_heads_per_ngram": 0,
+                      "ple_conv_kernel": 0},
+        "extras": {"rope_freqs": False, "indexer_heads": 0,
+                   "excluded_blocks": []},
+        "tokenizer": "sentencepiece_bpe",
+        "tensor_roles": roles,
+    }
+
+
+def write_spec_sidecar(out_path, spec):
+    side = out_path + ".spec.json"
+    with open(side, "w", encoding="utf-8") as f:
+        json.dump(spec, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    print("SPEC_SIDECAR", side, flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("model_dir")
     ap.add_argument("out")
     ap.add_argument("--key", default="nanbeige43-3b")
+    ap.add_argument("--spec-only", action="store_true")
     args = ap.parse_args()
 
     cfg = json.load(open(os.path.join(args.model_dir, "config.json"), encoding="utf-8"))
@@ -103,6 +171,13 @@ def main():
     vocab = int(cfg["vocab_size"])
     assert int(cfg.get("num_loops", 1)) == 2, "expected num_loops=2 snapshot"
     assert cfg.get("hidden_act", "silu") == "silu"
+
+    spec = build_spec(cfg, dim, ffn, head_dim, n_heads, n_kv, eps, layers, vocab)
+    if args.spec_only:
+        os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+        write_spec_sidecar(args.out, spec)
+        print("DONE_SPEC_ONLY", args.out + ".spec.json", flush=True)
+        return
 
     handles = open_shards(args.model_dir)
     all_keys = set()
@@ -172,6 +247,7 @@ def main():
             for d in dims:
                 ix.write(struct.pack("<Q", d))
             ix.write(struct.pack("<QQ", off, n))
+    write_spec_sidecar(args.out, spec)
     print("DONE", args.out, os.path.getsize(args.out), flush=True)
 
 

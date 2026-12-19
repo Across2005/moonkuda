@@ -9,7 +9,7 @@
 ///| No model-specific string is hard-coded anywhere else.
 
 ///| The role a tensor plays inside a layer.
-pub enum TensorRole {
+pub(all) enum TensorRole {
   AttnNorm
   AttnQ
   AttnK
@@ -31,6 +31,40 @@ pub enum TensorRole {
   SsmDtBias
   SsmNorm
   SsmOut
+  // Global (layer parameter ignored) canonical roles.
+  TokenEmbedding
+  OutputNorm
+  LmHead
+  RopeFreqs
+  // Additional attention / projection aliases.
+  AttnGate
+  AttnQkv
+  // MoE and shared-expert roles.
+  FfnGateInp
+  FfnGateInpShexp
+  FfnGateExps
+  FfnUpExps
+  FfnDownExps
+  FfnGateShexp
+  FfnUpShexp
+  FfnDownShexp
+  FfnExpProbsB
+  // qwen4exp hyper-connection / PLE / indexer roles.
+  HcAttnNorm
+  HcFfnNorm
+  HcAttnUp
+  HcAttnDownInject
+  HcFfnUp
+  HcFfnDownInject
+  PleKey
+  PleValue
+  PleConv1d
+  PleNormConv
+  PleNormKey
+  PleNormQuery
+  IndexerQProj
+  // gemma4 extra FFN norm aliases.
+  FfnPostNorm
 }
 
 ///| The resolved tensor names of one layer.
@@ -109,6 +143,35 @@ pub fn role_candidates(role : TensorRole, layer : Int) -> Array[String] {
     SsmDtBias => [blk_name(layer, "ssm_dt.bias"), blk_name(layer, "ssm_dt_bias")]
     SsmNorm => [blk_name(layer, "ssm_norm.weight")]
     SsmOut => [blk_name(layer, "ssm_out.weight")]
+    TokenEmbedding => ["token_embd.weight"]
+    OutputNorm => ["output_norm.weight"]
+    LmHead => ["output.weight", "lm_head.weight"]
+    RopeFreqs => ["rope_freqs.weight"]
+    AttnGate => [blk_name(layer, "attn_gate.weight")]
+    AttnQkv => [blk_name(layer, "attn_qkv.weight")]
+    FfnGateInp => [blk_name(layer, "ffn_gate_inp.weight")]
+    FfnGateInpShexp => [blk_name(layer, "ffn_gate_inp_shexp.weight")]
+    FfnGateExps => [blk_name(layer, "ffn_gate_exps.weight")]
+    FfnUpExps => [blk_name(layer, "ffn_up_exps.weight")]
+    FfnDownExps => [blk_name(layer, "ffn_down_exps.weight")]
+    FfnGateShexp => [blk_name(layer, "ffn_gate_shexp.weight")]
+    FfnUpShexp => [blk_name(layer, "ffn_up_shexp.weight")]
+    FfnDownShexp => [blk_name(layer, "ffn_down_shexp.weight")]
+    FfnExpProbsB => [blk_name(layer, "exp_probs_b")]
+    HcAttnNorm => [blk_name(layer, "hc_attn_norm.weight")]
+    HcFfnNorm => [blk_name(layer, "hc_ffn_norm.weight")]
+    HcAttnUp => [blk_name(layer, "hc_attn_up.weight")]
+    HcAttnDownInject => [blk_name(layer, "hc_attn_down_inject.weight")]
+    HcFfnUp => [blk_name(layer, "hc_ffn_up.weight")]
+    HcFfnDownInject => [blk_name(layer, "hc_ffn_down_inject.weight")]
+    PleKey => [blk_name(layer, "ple_key.weight")]
+    PleValue => [blk_name(layer, "ple_value.weight")]
+    PleConv1d => [blk_name(layer, "ple_conv1d.weight")]
+    PleNormConv => [blk_name(layer, "ple_norm_conv.weight")]
+    PleNormKey => [blk_name(layer, "ple_norm_key.weight")]
+    PleNormQuery => [blk_name(layer, "ple_norm_query.weight")]
+    IndexerQProj => [blk_name(layer, "indexer.q_proj.weight")]
+    FfnPostNorm => [blk_name(layer, "ffn_post_norm.weight")]
   }
 }
 

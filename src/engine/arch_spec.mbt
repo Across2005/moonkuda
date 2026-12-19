@@ -9,7 +9,7 @@
 ///| fused into attn_qkv_gate), and 6 are pure attention.
 
 ///| What a layer does.
-pub enum LayerKind {
+pub(all) enum LayerKind {
   ///| Full attention layer: separate attn_q / attn_k / attn_v / attn_output.
   FullAttention
   ///| Recurrent layer: gated attention sharing the fused attn_qkv_gate

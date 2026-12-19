@@ -1,8 +1,9 @@
 # L42 — MoonKUDA 树状兼容引擎设计规划
 
 日期：2026-12-18
-状态：**规划设计**（本文件只定架构与迁移路线，不改动现有数值前向路径）
-基线：`5556021`（Nanbeige4.3-3B 接入完成；150/150 测试；qwen4exp/hy-mt3 selfcheck PASS）
+状态：**Phase 0 已落地**（ModelSpec schema v1 / TensorRole 扩展 / 校验 / `specdump` 只读工具；
+不改动现有数值前向路径）；Phase 1 元数据统一待开始
+基线：`5556021` + `91cff4b`（Nanbeige4.3-3B 接入；规划落库；随后 Phase 0 153/153 测试）
 
 ---
 
@@ -452,3 +453,31 @@ fn engine_support(store) -> Result[ModelSpec, SupportReport]
 3. 从 **Nanbeige + Qwen35** 开始迁统一 Host Runner（路径最短、无量化设备策略干扰）；
 4. 再迁 qwen4exp/hy_v3/gemma4 到 `ExecutionPlan`/`OpImpl`，保持 q4full/hyfull/gfull 基线；
 5. 最后收敛 service/catalog/workbench/selfcheck/tokenizer 并加防回归检查。
+
+---
+
+## 8. Phase 0 落地记录（2026-12-18）
+
+本轮只加元数据 schema 与只读 dump，未触碰任何前向/设备 kernel 路径：
+
+| 交付 | 位置 |
+|---|---|
+| `ModelSpec` schema v1 / 子 spec 枚举 / 校验 / JSON 序列化 | `src/engine/spec.mbt` |
+| 现有 MKW1/GIDX → ModelSpec 的 legacy resolver；`specdump` CLI | `src/model_spec.mbt`、`src/main.mbt`（`specdump` 分支） |
+| 规范 `TensorRole` 扩展（global / MoE / shared / HC / PLE / indexer / ffn_post_norm） | `src/engine/tensor_names.mbt`、`src/engine/role_report.mbt` |
+| 未改动前向：`stack.mbt` / `gemma4.mbt` / `hy_v3.mbt` / `qwen4_forward.mbt` / `nanbeige.mbt` 均零改动 | — |
+| 证据日志（7 个模型全部 `SPECDUMP: PASS`） | `docs/evidence/l42-phase0-specdump-2026-12-18.log` |
+
+现有模型树路径（由 `moonkuda specdump` 实测）：
+
+| 模型 | 树路径 | 关键能力 |
+|---|---|---|
+| qwen35 (0.8B/2B) | `decoder/hybrid/dense/qwen35` | hybrid attn=6/recurrent=18；fused_q_gate；partial RoPE(64)；GDN state |
+| nanbeige (4.3-3B) | `decoder/uniform/dense/looped/nanbeige` | looped physical=22 loops=2 norm_per_loop=true；full RoPE(128)；untied lm_head |
+| gemma4 | `decoder/uniform/moe/gemma4` | freq_table RoPE；MoE 128/8 ffn=704 shared=true；GEGLU |
+| hy_v3 | `decoder/uniform/moe/hy_v3` | MoE 128/8 ffn=768 router=sigmoid shared=true |
+| qwen4exp | `decoder/hybrid/moe/qwen4exp` | hybrid attn=10/recurrent=30；qwen4 41 声明层排除 MTP 后 40 执行层；gqa_qsa；sectioned RoPE(64)；delta_ssm；HC(4/256)；MoE 256/8 shared=true；PLE |
+
+Phase 0 测试：`moon test --target native -f "*L42 spec*"` 3/3（tiny nanbeige spec + JSON parse、
+schema 校验成功/失败路径）；总测试 153/153。下一阶段（Phase 1）把 legacy resolver 的
+架构常量迁入转换器产出的 `<snapshot>.spec.json` 边车/元数据段，并引入 `WeightStore` 接口壳层。

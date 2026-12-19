@@ -1,0 +1,52 @@
+L42 Phase 0 specdump evidence (2026-12-18)
+
+$ specdump docs/evidence/moonkuda/weights/qwen4-exp.gidx
+=== MoonKUDA spec dump (read-only, schema v1) ===
+SOURCE: path=docs/evidence/moonkuda/weights/qwen4-exp.gidx format=GIDX model_key=qwen4exp arch=qwen4exp
+TREE: decoder/hybrid/moe/qwen4exp
+SPEC: schema=1 arch=qwen4exp tree=decoder/hybrid/moe/qwen4exp dim=2048 layers=40(declared=41,logical=40) schedule=hybrid(attn=10,recurrent=30) attention=gqa_qsa/qkvo/rope=sectioned(64) state=delta_ssm ffn=moe(e=256/8,ffn=512,router=softmax,shared=true) residual=hc(4/256) tied_lm_head=false tokenizer=gpt2_bpe roles=36
+SPECDUMP: PASS
+
+$ specdump docs/evidence/moonkuda/weights/hy-mt3.gidx
+=== MoonKUDA spec dump (read-only, schema v1) ===
+SOURCE: path=docs/evidence/moonkuda/weights/hy-mt3.gidx format=GIDX model_key=hy_v3 arch=hy_v3
+TREE: decoder/uniform/moe/hy_v3
+SPEC: schema=1 arch=hy_v3 tree=decoder/uniform/moe/hy_v3 dim=2048 layers=48(declared=48,logical=48) schedule=uniform attention=gqa/qkvo/rope=full(128) state=kv ffn=moe(e=128/8,ffn=768,router=sigmoid,shared=true) residual=standard tied_lm_head=false tokenizer=gpt2_bpe roles=19
+SPECDUMP: PASS
+
+$ specdump docs/evidence/moonkuda/weights/gemma4moe.gidx
+=== MoonKUDA spec dump (read-only, schema v1) ===
+SOURCE: path=docs/evidence/moonkuda/weights/gemma4moe.gidx format=GIDX model_key=gemma4moe-direct arch=
+TREE: decoder/uniform/moe/gemma4
+SPEC: schema=1 arch=gemma4 tree=decoder/uniform/moe/gemma4 dim=2816 layers=30(declared=30,logical=30) schedule=uniform attention=gqa/qkvo/rope=freq_table(256) state=kv ffn=moe(e=128/8,ffn=704,router=softmax,shared=true) residual=standard tied_lm_head=true tokenizer=gpt2_bpe roles=20
+SPECDUMP: PASS
+
+$ specdump docs/evidence/moonkuda/weights/qwen08b-full.bin
+=== MoonKUDA spec dump (read-only, schema v1) ===
+SOURCE: path=docs/evidence/moonkuda/weights/qwen08b-full.bin format=MKW1 model_key=qwen08b arch=
+TREE: decoder/hybrid/dense/qwen35
+SPEC: schema=1 arch=qwen35 tree=decoder/hybrid/dense/qwen35 dim=1024 layers=24(declared=25,logical=24) schedule=hybrid(attn=6,recurrent=18) attention=gqa/fused_q_gate/rope=partial(64) state=gdn ffn=dense(silu) residual=standard tied_lm_head=true tokenizer=gpt2_bpe roles=20
+SPECDUMP: PASS
+
+$ specdump docs/evidence/moonkuda/weights/qwen2b-full.bin
+=== MoonKUDA spec dump (read-only, schema v1) ===
+SOURCE: path=docs/evidence/moonkuda/weights/qwen2b-full.bin format=MKW1 model_key=qwen2b arch=
+TREE: decoder/hybrid/dense/qwen35
+SPEC: schema=1 arch=qwen35 tree=decoder/hybrid/dense/qwen35 dim=2048 layers=24(declared=24,logical=24) schedule=hybrid(attn=6,recurrent=18) attention=gqa/fused_q_gate/rope=partial(64) state=gdn ffn=dense(silu) residual=standard tied_lm_head=true tokenizer=gpt2_bpe roles=22
+SPECDUMP: PASS
+
+$ specdump models/candidates/Nanbeige4.3-3B/nanbeige43-3b-full.bin
+=== MoonKUDA spec dump (read-only, schema v1) ===
+SOURCE: path=models/candidates/Nanbeige4.3-3B/nanbeige43-3b-full.bin format=MKW1 model_key=nanbeige43-3b arch=
+TREE: decoder/uniform/dense/looped/nanbeige
+SPEC: schema=1 arch=nanbeige tree=decoder/uniform/dense/looped/nanbeige dim=3072 layers=22(declared=22,logical=44) schedule=looped(physical=22,loops=2,norm_per_loop=true) attention=gqa/qkvo/rope=full(128) state=kv ffn=dense(silu) residual=standard tied_lm_head=false tokenizer=sentencepiece_bpe roles=12
+SPECDUMP: PASS
+
+$ specdump tests/fixtures/nanbeige_tiny.bin
+=== MoonKUDA spec dump (read-only, schema v1) ===
+SOURCE: path=tests/fixtures/nanbeige_tiny.bin format=MKW1 model_key=nanbeige-tiny arch=
+TREE: decoder/uniform/dense/looped/nanbeige
+SPEC: schema=1 arch=nanbeige tree=decoder/uniform/dense/looped/nanbeige dim=32 layers=2(declared=2,logical=4) schedule=looped(physical=2,loops=2,norm_per_loop=true) attention=gqa/qkvo/rope=full(8) state=kv ffn=dense(silu) residual=standard tied_lm_head=false tokenizer=sentencepiece_bpe roles=12
+SPECDUMP: PASS
+
+PHASE0_SPECDUMP: PASS

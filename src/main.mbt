@@ -429,6 +429,16 @@ fn main {
     }
     return
   }
+  if cmd == "specdump" {
+    let path = if args.length() > 2 { args[2] } else { "" }
+    if path.length() == 0 {
+      println("SPECDUMP: usage: moonkuda specdump <snapshot.bin|model.gidx> [--json]")
+    } else {
+      let json_mode = args.length() > 3 && args[3] == "--json"
+      ignore(run_spec_dump(path, json_mode))
+    }
+    return
+  }
   if cmd == "ginfo" {
     let a = if args.length() > 2 { args[2] } else { "" }
     let ok = inspect_gidx(a)

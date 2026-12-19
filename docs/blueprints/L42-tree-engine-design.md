@@ -1,11 +1,11 @@
 # L42 — MoonKUDA 树状兼容引擎设计规划
 
 日期：2026-12-18
-状态：**Phase 1 已落地**（ModelSpec schema v1 / `specdump` / `.spec.json` 边车解析与
-legacy resolver 回退 / Nanbeige 转换器产 sidecar 且 runtime 从 ModelSpec 取配置 /
-WeightStore 接口壳层；不改动现有数值前向路径）
-基线：`5556021` + `91cff4b` + `b0ef99f`（Nanbeige4.3-3B 接入 → 规划 → Phase 0/1；
-当前 155/155 测试）
+状态：**Phase 2 已落地**（Part 0/1：ModelSpec schema v1 + sidecar + WeightStore 壳层；
+Part 2：统一 Host Runner 覆盖 Uniform/Hybrid/Looped 调度并通过 nanbeige/qwen35 双跑对拍；
+旧 per-arch host 入口保留为兼容 alias，设备优化路径不变）
+基线：`5556021` → `91cff4b` → `b0ef99f` → `7d91112`（接入 → 规划 → Phase 0/1/2；
+当前 156/156 测试）
 
 ---
 
@@ -510,3 +510,40 @@ schema 校验成功/失败路径）；总测试 153/153。下一阶段（Phase 1
 
 下一阶段（Phase 2）：统一 Host Runner —— `DecoderRoot` 通用层遍历 + `ScheduleSpec`（Uniform/Hybrid/Looped）
 覆盖 nanbeige 与 qwen35，旧函数先作为特征节点 adapter 双跑对拍。
+
+---
+
+## 10. Phase 2 落地记录（2026-12-18）
+
+| 交付 | 位置 |
+|---|---|
+| `DecoderRunner`（`DecoderRoot` 通用调度、embedding/lm_head、per-loop/final norm、prefill/step API） | `src/host_runner.mbt` |
+| 统一前向 CLI `runmodel <snapshot.bin> [token_id] [steps]` | `src/main.mbt` + `run_unified_forward` |
+| 双跑对拍 CLI `runnercheck <snapshot.bin> [token_id]` | `src/main.mbt` + `run_runner_check` |
+| `WeightStore` 行读取与通用 LM head（F32 snapshot / GIDX 分块点积） | `src/weight_store.mbt`（`read_embedding_row`、`logits_for`） |
+| 证据日志（nanbeige tiny + qwen08b） | `docs/evidence/l42-phase2-host-runner-2026-12-18.log` |
+
+实现要点：
+
+- `runner_new` 从 `ModelSpec` 选择 backbone：
+  - `Looped/Uniform + KvOnly + Gqa` → `HostBackbone::Dense`（Nanbeige 路径，复用 `NbLayerWeights`/`nb_layer_step`）
+  - `Hybrid + Gdn` → `HostBackbone::GdnHybrid`（qwen35 路径，复用 `ssm_step`/`attention_step`/`StackState`）
+- 调度遍历统一：
+  - `Looped` 按 `physical_layers × loops`、每 `(loop, layer)` 独立 KV slot；
+  - `Hybrid` 按 `ScheduleSpec.layer_kinds` 分派 Recurrent/FullAttention；
+  - prefill 采用层外层顺序（每个 `(loop, layer)` 权重加载一次应用到全部 prompt token）；
+  - norm 规则：`Looped.norm_per_loop=true` 每圈后 norm；其余所有模型在末尾做一次 `output_norm`。
+- 旧入口 `full` / `nbfull` / `q4full` / `hyfull` / `gfull` 与现有数值 kernel 全部保留；Phase 2 仅新增并行统一入口。
+
+双跑结果（maxdiff 为全部 logits 最大绝对差）：
+
+| 模型 | 新 runner top10 | 旧路径 top10 | logits maxdiff | 结果 |
+|---|---|---|---|---:|
+| nanbeige tiny (`[1,2,3]` prefill + step) | 与旧一致 | 与旧一致 | **0** | PASS |
+| qwen08b snapshot token 1 | `[220,198,95772,264,16,561,760,17,357,5328]` | 相同 | **0** | PASS |
+
+测试：新增 `L42 unified runner: nanbeige tiny matches legacy NbRunner`，总测试 **156/156**；
+`moon check --deny-warn` / `moon build` 通过；qwen4exp/hy-mt3 selfcheck PASS。
+
+下一阶段（Phase 3）：把统一 `ExecutionPlan`/`ExecPolicy` 与 `WeightStore` 接入设备快速路径
+（qwen4exp / hy_v3 / gemma4），先以 adapter 切换并保持 `q4full`/`hyfull`/`gfull` 数值基线与环境开关。

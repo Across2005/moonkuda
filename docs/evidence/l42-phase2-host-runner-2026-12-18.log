@@ -1,0 +1,23 @@
+L42 Phase 2 unified Host Runner evidence (2026-12-18)
+
+$ runmodel tests/fixtures/nanbeige_tiny.bin 1 2
+=== MoonKUDA unified Host Runner (L42 Phase 2) ===
+TREE: decoder/uniform/dense/looped/nanbeige
+STEP: pos=0 hidden_rms=0.9999949 logits_rms=0.10155528 finite=true top10_ids=[17, 27, 14, 57, 40, 35, 19, 22, 20, 63]
+STEP: pos=1 hidden_rms=0.9999949 logits_rms=0.10486459 finite=true top10_ids=[31, 33, 63, 3, 38, 11, 62, 60, 57, 12]
+UNIFIED FORWARD: tokens=[17, 31] ms=31
+
+$ runnercheck tests/fixtures/nanbeige_tiny.bin 1
+=== MoonKUDA unified runner dual-run check ===
+ARCH: nanbeige new_top10=[17, 27, 14, 57, 40, 35, 19, 22, 20, 63] old_top10=[17, 27, 14, 57, 40, 35, 19, 22, 20, 63]
+LOGITS: n=64 maxdiff=0 top10_match=true
+RUNNER CHECK: PASS
+
+$ runnercheck docs/evidence/moonkuda/weights/qwen08b-full.bin 1
+exit=0
+=== MoonKUDA unified runner dual-run check ===
+ARCH: qwen35 new_top10=[220, 198, 95772, 264, 16, 561, 760, 17, 357, 5328] old_top10=[220, 198, 95772, 264, 16, 561, 760, 17, 357, 5328]
+LOGITS: n=248320 maxdiff=0 top10_match=true
+RUNNER CHECK: PASS
+
+PHASE2: PASS

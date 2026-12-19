@@ -439,6 +439,27 @@ fn main {
     }
     return
   }
+  if cmd == "runmodel" {
+    let path = if args.length() > 2 { args[2] } else { "" }
+    let tok = if args.length() > 3 { parse_int_arg(args[3]) } else { 1 }
+    let steps = if args.length() > 4 { parse_int_arg(args[4]) } else { 2 }
+    if path.length() == 0 {
+      println("RUNMODEL: usage: moonkuda runmodel <snapshot.bin> [token_id] [steps]")
+    } else {
+      ignore(run_unified_forward(path, tok, steps))
+    }
+    return
+  }
+  if cmd == "runnercheck" {
+    let path = if args.length() > 2 { args[2] } else { "" }
+    let tok = if args.length() > 3 { parse_int_arg(args[3]) } else { 1 }
+    if path.length() == 0 {
+      println("RUNNERCHECK: usage: moonkuda runnercheck <snapshot.bin> [token_id]")
+    } else {
+      ignore(run_runner_check(path, tok))
+    }
+    return
+  }
   if cmd == "ginfo" {
     let a = if args.length() > 2 { args[2] } else { "" }
     let ok = inspect_gidx(a)

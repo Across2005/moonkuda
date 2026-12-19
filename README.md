@@ -550,6 +550,7 @@ bash tools/run_batch_tests.sh \
 | L40 P1/P2 证据 | `docs/evidence/l40-p1-p2-2026-12-17.log` |
 | L40 P2b/P3 证据 | `docs/evidence/l40-p3-2026-12-17.log` |
 | 下一步规划（P3 之后） | `docs/blueprints/L41-next-steps-after-p3.md` |
+| 树状兼容引擎设计规划（L42） | `docs/blueprints/L42-tree-engine-design.md` |
 | ModelScope 候选模型调研（2026-12-18） | `docs/evidence/modelscope-candidates-2026-12-18.md` |
 | Nanbeige4.3-3B 架构与前向 | `docs/evidence/nanbeige-research-2026-12-18.md` |
 | 验收日志 | `docs/evidence/selfcheck.log`、`docs/evidence/batch-hy-mt3.log` |

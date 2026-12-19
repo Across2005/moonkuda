@@ -1,0 +1,454 @@
+# L42 — MoonKUDA 树状兼容引擎设计规划
+
+日期：2026-12-18
+状态：**规划设计**（本文件只定架构与迁移路线，不改动现有数值前向路径）
+基线：`5556021`（Nanbeige4.3-3B 接入完成；150/150 测试；qwen4exp/hy-mt3 selfcheck PASS）
+
+---
+
+## 0. 目标与结论先行
+
+问题：MoonKUDA 现在已经能跑 qwen35、gemma4、hy_v3、qwen4exp、nanbeige，
+但每接一个模型都会往公共结构体/CLI/自检里加一组专属字段或分支：
+
+- `LazySnapshot` 同时塞了 SSM、MoE、RoPE sections、PLE、HC、indexer、PLE n-gram 等所有架构字段；
+- `ModelEntry` / `GgufInfo` / `ModelConfig` 也是“全架构扁平字段”；
+- `main.mbt` 一条架构一个子命令（`full` / `q4full` / `hyfull` / `gfull` / `nbfull`）；
+- 前向实现分别是 `stack.mbt`、`gemma4.mbt`、`hy_v3.mbt`、`qwen4_forward.mbt`、`nanbeige.mbt`，
+  每套自己实现层循环、KV/状态、LM head 和文本入口；
+- tokenizer 也已经出现两族（GPT-2 byte-unicode BPE 与 SentencePiece 风格 BPE），当前按命令选择；
+- 新架构配置靠 model_key 前缀/硬编码（例如 `nb_config_for` 用 `has_prefix("nanbeige")` 固定
+  `loops=2 / theta=1.2e8 / skip_final_norm=false`）。
+
+这样的问题是：架构能力不是“可组合的树”，而是“在一条主干上不断打补丁”；新模型成本 =
+改公共结构体 + 加 CLI + 复制层循环 + 加自检分支，最后配置与模型互相污染。
+
+**目标设计：三层正交 + 一棵特征兼容树**
+
+```
+                    ┌──────────────────────────────┐
+                    │  Engine Core（与模型无关）      │
+                    │  scheduler / KV / sampler /   │
+                    │  service / session / metrics  │
+                    └──────────────┬───────────────┘
+                                   │ ModelSpec（声明式）
+             ┌─────────────────────┼─────────────────────┐
+             ▼                     ▼                     ▼
+   ┌──────────────────┐  ┌──────────────────┐  ┌──────────────────┐
+   │ Architecture Tree│  │ WeightStore      │  │ Tokenizer Family │
+   │ Feature Nodes    │  │ MKW1 / GIDX /…   │  │ BPE-GPT2 / SP /… │
+   └────────┬─────────┘  └──────────────────┘  └──────────────────┘
+            │
+            ▼
+   ┌──────────────────┐
+   │ ExecutionPlan    │  target / kernel / residency policy
+   └──────────────────┘
+```
+
+核心约束：
+
+1. **架构树**只描述计算语义（层调度、注意力、FFN、归一化、位置编码、残差、状态、额外头）；
+2. **权重存储**（MKW1 快照 / GIDX 直连 GGUF / 未来 BF16/量化快照）与架构解耦，统一 `WeightStore`；
+3. **执行策略**（CPU/GPU、Tier0、逐层流式、预取、专家缓存、量化内核）与架构解耦，统一 `ExecutionPlan`；
+4. **tokenizer** 也是独立的小树，不再由模型命令决定；
+5. 引擎核心、调度、服务、自检、工作台里**禁止出现 `arch == "..."` 或 model_key 前缀判断**；
+   所有差异要么在 `ModelSpec` 数据里，要么在对应特征节点实现里；
+6. 新模型 = 在架构树上选/加**特征叶节点** + 转换器产出 `ModelSpec` + 权重 + fixture，
+   **不新增一套层循环、不新增公共结构体字段、不新增 CLI 子命令**。
+
+---
+
+## 1. 现状盘点（为什么必须现在重构）
+
+| 维度 | 当前实现 | 问题 |
+|---|---|---|
+| 架构元数据 | `LazySnapshot` 30+ 字段混合；`ModelEntry`/`GgufInfo` 扁平字段；`model_configs.mbt` 固定两模型 | 每加模型改公共 struct；字段含义靠猜测；旧新格式不一致 |
+| 模型身份 | `model_key` 前缀、`arch` 字符串、命令行名三套并行 | 无法统一校验；workbench 只能给 `forward-pending` 模糊结论 |
+| 前向 | `stack.mbt`（qwen35）、`gemma4.mbt`、`hy_v3.mbt`、`qwen4_forward.mbt`、`nanbeige.mbt` 各自实现循环 | 层循环/KV/状态/LM head 重复；优化只覆盖单模型 |
+| 权重格式 | `load_lazy`（MKW1 v2/v3）与 `load_gguf_direct`（GIDX v1–v3）字段不统一 | 模型前向直接读 `snap.xxx` 形成格式耦合 |
+| 执行策略 | `q4_forward_ensure_gpu`、Tier0、epref、prefetch、batch env 开关直接写在 qwen4 前向里 | 策略与架构耦合，换模型/换卡难复用 |
+| tokenizer | `tokenizer.mbt`（GPT-2）与 `tokenizer_sp.mbt`（SentencePiece），调用点手选 | 新 tokenizer 类型继续复制函数 |
+| 自检 | `selfcheck.mbt` 按 `arch` 写 C1–C5 分支 | 新模型要改自检；未支持架构只能整项 SKIPPED |
+| CLI/服务 | `main.mbt` 按子命令走不同入口；`service.mbt` 分 `bind_entry`/`bind_gidx_entry` | 功能面（文本、bench、HTTP）无法统一复用 |
+
+已有的正确基础（要保留而不是推倒）：
+
+- `engine/arch_spec.mbt` 已经验证“架构差异尽量数据化，层循环按 spec 执行”的方向；
+- 设备层 kernel / transport / slice_reader / disk cache 已经可复用；
+- MKW1 `.idx` 与 GIDX 的按需读/反量化接口清晰；
+- 现有 CLI 与 selfcheck 是迁移期的回归锚点。
+
+---
+
+## 2. 架构树：根是 Decoder，节点是可组合特征
+
+### 2.1 树形语义
+
+树不是“每个模型一个叶子类”，而是**共享根 → 能力分支 → 叶节点参数**。
+同一条路径上的父节点提供通用执行骨架，子节点只覆盖自己的特征实现。
+
+```
+DecoderRoot（所有自回归 decoder 共享：embedding → block stack → final norm → lm_head → sampling）
+├── Schedule
+│   ├── Uniform          所有层同一种 block
+│   ├── Hybrid           按 layer_ids 指定 full-attn / recurrent 层型（qwen35、qwen4exp）
+│   └── Looped           物理层复用 N 圈；每圈独立 KV；可配置每圈后 norm（nanbeige）
+├── Attention
+│   ├── Gqa                causal GQA，标准 separate q/k/v/o
+│   ├── GqaFusedQkvGate   融合 q+gate / 融合 qkv（qwen35、gemma）
+│   └── GqaQsa            QSA indexer / 稀疏窗口（qwen4exp，后续长上下文）
+├── AttentionExtras（正交小节点）
+│   ├── qk_norm / q_norm+k_norm / v_norm
+│   ├── QKV layout：separate / fused_qkv / fused_qkv_gate / per-head interleave
+│   ├── RoPE：full / partial(n_rot) / sectioned(sections) / rope_freqs 表 / none
+│   └── attention_gate / bias / softcap
+├── State（正交）
+│   ├── KvCache          每逻辑层 K/V；Looped 下按 (loop, physical_layer) 分片
+│   ├── GdnState         conv1d ring + delta 状态（qwen35）
+│   └── DeltaSsmState    delta 状态（qwen4exp，可写回设备）
+├── Ffn
+│   ├── Dense            SiLU / GELU / GEGLU；gated/non-gated；独立/融合 gate_up
+│   └── Moe              router（softmax/sigmoid/grouped） + topk + norm/scale +
+│                        routed experts + optional shared expert +
+│                        expert 布局与权重格式（由 WeightStore/ExecutionPlan 决定）
+├── Residual
+│   ├── Standard         x + f(x)
+│   └── HyperConnection  HC 宽度/低秩/mix/inject（qwen4exp）
+├── EmbeddingHead
+│   ├── tied / untied lm_head
+│   ├── PLE             per-layer token embedding + n-gram（qwen4exp）
+│   └── 特殊 head        decision/marker 等（未来 Sage-Decision）
+└── Extras
+    ├── rope_freqs 外部表（gemma4）
+    ├── LoopNorm        per-loop final norm
+    └── block exclusions（如 qwen4exp 排除 blk.40 MTP）
+```
+
+现有模型在树上的位置（由 `ModelSpec` 的特征组合表达，不靠名字分支）：
+
+| 模型 | 路径/组合 | 相对父节点的增量 |
+|---|---|---|
+| `qwen35`（0.8B/2B） | Decoder → Hybrid(GDN+GQA) → Dense(SwiGLU) | 融合 qkv_gate、qk_norm、partial RoPE(64)、GDN 状态、tied head |
+| `nanbeige`（4.3-3B） | Decoder → Uniform(GQA) → Dense(SwiGLU) → **Looped(22×2)** | full RoPE(1.2e8)、独立 lm_head、per-loop final norm、每圈 KV 索引 |
+| `gemma4` | Decoder → Uniform(GQA+rope_freqs+V norm) → Dense/MoE(shared, GEGLU) | rope_freqs 表、V norm、per-expert scale、共享专家 |
+| `hy_v3` | Decoder → Uniform(GQA) → MoE(sigmoid-normalized) | sigmoid 路由、`expert_weights_norm`、scale、qk_norm |
+| `qwen4exp` | Decoder → Hybrid(attention/DeltaSSM) → MoE(IQ1_S, shared) + **HC + PLE + QSA** | HC 宽残差、PLE n-gram、QSA indexer、Tier0/epref（后者属于执行策略而非架构） |
+
+### 2.2 节点实现规则
+
+- 每个节点只写自己的算子/状态逻辑，不遍历整个模型；
+- 父节点（`DecoderRoot`）统一负责：
+  - 层调度（Uniform/Hybrid/Looped 的迭代器）；
+  - 残差/归一化顺序；
+  - KV/状态槽位分配与释放；
+  - LM head / sampling 接口；
+- 特征节点通过 `Spec` 参数化（例如 `AttnSpec` / `FfnSpec`），
+  同一特征实现可供多个模型复用；
+- 只有当某个模型出现**新的计算语义**时才新增特征节点，
+  纯参数差异（层数、heads、eps、theta、vocab）只改 `ModelSpec` 数据。
+
+---
+
+## 3. 统一数据模型（MoonBit 侧建议）
+
+> 下面是接口形态规划，不要求一次落地；实现时应继续保持
+> `moon check --deny-warn` 与既有数值路径不变。
+
+### 3.1 声明式 `ModelSpec`
+
+把当前分散在 `LazySnapshot` / `ModelEntry` / `GgufInfo` / `nb_config_for` 中的架构差异
+集中为一个可序列化、带版本号的 `ModelSpec`：
+
+```moonbit
+pub struct ModelSpec {
+  schema_version : Int
+  arch_id : String            // "qwen4exp" / "nanbeige" / ...
+  tree_path : Array[String]   // ["decoder","hybrid","moe","qwen4exp"] 用于日志/能力查询
+  common : CommonSpec         // dim/ffn/vocab/layers/head_dim/eps/ctx/tied_lm_head
+  attention : AttentionSpec   // layout, qk_norm, gqa, rope, qsa, ...
+  schedule : ScheduleSpec     // Uniform | Hybrid(layer_kinds) | Looped{physical,loops,...}
+  state : StateSpec           // kv/gdn/delta 参数
+  ffn : FfnSpec               // Dense(...) | Moe(...)
+  residual : ResidualSpec     // Standard | HyperConnection(...)
+  embedding : EmbeddingSpec   // standard / ple / untied head
+  extras : ExtrasSpec         // rope_freqs, block_exclusions, ...
+  tensor_roles : Array[RoleBinding] // canonical role -> 该模型张量名模式
+}
+```
+
+`ModelSpec` 的关键规则：
+
+1. **只含语义，不含驻留/后端策略**：
+   不包含 `Tier0`、`epref`、`gpu`、`prefetch`、`F32/BF16 快照` 等执行决定；
+2. **验证在加载时完成**：
+   维度乘积、层型列表与层数一致、MoE expert count/ffn_exp、Looped physical×loops、
+   tensor role 完整性都变成可定位错误（`SpecError{path, reason}`）；
+3. **可追溯**：
+   转换器写入、日志打印、catalog/工作台缓存保存 `tree_path + schema_version`；
+4. **旧格式兼容**：
+   旧 MKW1/MKW1 v3/GIDX v3 没有完整 `ModelSpec` 时，用**显式 Legacy 解析表**按
+   `format + model_key/arch` 构造 spec（保留当前行为），读到新字段格式优先用新字段；
+   legacy 表是迁移期兼容层，不再往公共 struct 加字段。
+
+### 3.2 架构节点分派（避免递归类型复杂化）
+
+实现上采用“**扁平 spec + 枚举节点**”即可，不需要递归 AST：
+
+```moonbit
+pub enum ScheduleSpec {
+  Uniform
+  Hybrid(HybridSchedule)
+  Looped(LoopSpec)
+}
+pub enum FfnSpec {
+  Dense(DenseFfn)
+  Moe(MoeFfn)
+}
+pub enum ResidualSpec { Standard; HyperConnection(HcSpec) }
+```
+
+层执行器按枚举分派到对应特征模块；需要扩展时新增枚举分支和节点实现，
+不改层循环骨架。若某节点需要专属 kernel，在 `ExecutionPlan` 的 `OpImpl` 里选择，
+而不是在层循环里写 `if arch == ...`。
+
+### 3.3 `TensorRole` 与转换器契约
+
+统一一组 canonical tensor role（与 GGUF/当前 `blk.N.*` 命名接近，但不等于任何单一框架）：
+
+```
+token_embd, output_norm, lm_head,
+blk.N.attn_norm, blk.N.attn_q/k/v/o, blk.N.post_attn_norm,
+blk.N.ffn_gate/up/down, blk.N.ffn_gate_inp, blk.N.ffn_*_exps, ...
+blk.N.ssm_in/qkv/gate/out/conv1d/...
+```
+
+- 每个模型叶节点提供 `TensorMap`（canonical role → 原权重名/布局/dtype）；
+- GIDX/MKW1 的 loader 只负责按名字/偏移/类型提供张量，不认识架构；
+- 转换器（`export_nanbeige_snapshot.py`、`export_gguf_weights.py`、GIDX 生成工具等）
+  在转换时校验 role 完整性和维度，写出 `ModelSpec`（建议 `<snapshot>.spec.json` 或
+  MKW1/MKW1-v4 header 扩展；GIDX 用 v4 metadata 段；二者共用同一 JSON schema）。
+
+### 3.4 `WeightStore` 抽象（与格式解耦）
+
+当前前向直接依赖 `LazySnapshot` 的 `path / is_direct / gg_type / data_off`；
+规划为统一存储接口：
+
+```moonbit
+pub enum WeightStore {
+  Mkw1(Mkw1Store)
+  Gidx(GidxStore)
+}
+
+fn ws_meta(store, name) -> TensorMeta?
+fn ws_read_f32(store, name) -> FixedArray[Float]?
+fn ws_read_rows(store, name, row_start, rows, out) -> Bool
+fn ws_read_expert(store, name, expert, out) -> Bool
+fn ws_resolve_role(store, role) -> String?  // 通过 ModelSpec.tensor_roles
+```
+
+- 模型执行层只要求“按 role 读 float/rows/expert”，不知道是 MKW1 F32 还是 GIDX 量化；
+- 当前 `lazy_tensor` / `lazy_expert_slice` / `moonku_gguf_dequant` 保留为实现细节；
+- 驻留策略（Tier0/缓存/预取/GPU 上传）属于 `ExecutionPlan`，可按 role 配置。
+
+### 3.5 `ExecutionPlan`（架构 × 目标 × 资源 的产物）
+
+```moonbit
+pub struct ExecPolicy {
+  target : Target            // CpuHost | Sim | Gpu{Ptx}
+  vocab_chunk : Int
+  residency : ResidencyPolicy // StreamLayer | Resident | Tiered{...} | ExpertLru{...}
+  prefetch : PrefetchPolicy
+  quant_kernels : KernelPolicy
+}
+
+pub struct ExecutionPlan {
+  spec : ModelSpec
+  policy : ExecPolicy
+  layers : Array[LayerPlan]  // 归一化后的可执行层计划
+  state_layout : StateLayout // KV/GDN/Delta 槽位、每层/每圈偏移
+  ops : Array[OpPlan]        // 每个算子选 Host/PTX/融合实现
+}
+```
+
+这样：
+
+- `q4full` 的 Tier0/epref/融合内核、`hyfull` 的设备层、`nanbeige` 的主机逐层流式，
+  都只是同一 `ExecutionPlan` 的不同 policy/op impl；
+- 8 GB/16 GB/32 GB 主机只改 `ExecPolicy` 预算，不改模型代码；
+- 环境开关可映射为 policy 字段，继续保留 A/B 回退。
+
+### 3.6 `ModelRunner` 统一接口
+
+```moonbit
+pub struct ModelRunner { spec; store; plan; state; }
+
+pub fn runner_new(store, spec, policy) -> ModelRunner?
+pub fn runner_prefill(runner, tokens) -> Result[PrefillResult, String]
+pub fn runner_step(runner, token) -> Result[StepResult, String]
+pub fn runner_logits(runner, hidden, top_k) -> Result[Array[(Int, Float)], String]
+pub fn runner_free(runner) -> Unit
+```
+
+- 文本生成、bench、HTTP 服务、selfcheck 都只调用 `ModelRunner`；
+- 现有 `run_full_forward` / `run_nanbeige_forward` / `run_q4_full_forward`
+  迁移期保留为薄命令包装；
+- host reference 与设备优化路径共享同一接口，便于 diff 对拍。
+
+### 3.7 Tokenizer 小树
+
+```moonbit
+pub enum TokenizerKind {
+  Gpt2ByteBpe                // qwen GGUF 导出 MKT1
+  SentencePieceBpe{          // nanbeige 等
+    metaspace : Bool,
+    byte_fallback : Bool,
+    add_bos : Bool,
+    add_eos : Bool,
+  }
+}
+```
+
+- MKT1 文件携带 `kind`（或 `ModelSpec.tokenizer.kind` 指定），`load_tokenizer` 返回统一 `Tokenizer`，
+  `encode/decode` 内部按族分派；
+- 模型文本入口只接受 `Tokenizer` 接口，不再出现“nanbeige 走 encode_sp、qwen 走 encode”。
+
+### 3.8 自检与能力查询
+
+把 selfcheck 改为由 spec 生成检查计划：
+
+- C1-META：通用字段 + 当前树路径节点的必填能力校验（如 Looped 检查 physical/loops、
+  MoE 检查 expert_count/used/ffn_exp、Hybrid 检查 layer_kinds 长度）；
+- C2-DIMS：按 `TensorRole` 检查所有必需 role 的维度/布局；
+- C3-REPLAY：按 `WeightStore` 的反量化/读取能力检查（无量化则 F32 读取）；
+- C4-ROUTE：仅 `FfnSpec::Moe` 执行，否则输出 `SKIP (无 MoE 节点)`；
+- C5-FORWARD：由 `ModelRunner` 通用跑 token A/B，检查 finite / RMS / 区分度。
+
+工作台/服务/CLI 统一查询：
+
+```moonbit
+fn engine_support(store) -> Result[ModelSpec, SupportReport]
+// 失败时返回缺失的树路径/能力，如 ["decoder","hybrid","moe","qwen4exp","qsa"] 或
+// "unsupported attention.layout=rotary_interleaved"
+```
+
+不再有模糊的 `forward-pending`；而是明确“缺哪个节点/哪个参数不支持”。
+
+---
+
+## 4. 迁移路线（保持现有数值与门禁，不推倒重来）
+
+原则：**先加抽象壳层与双跑对拍，再逐模型迁移，最后删旧重复实现**。
+每个阶段都可独立回退（保留旧入口/环境开关），不改变已有基线。
+
+### Phase 0 — 基线与契约冻结（本轮规划后第一步）
+
+- 固化当前基线证据：`q4full token 1/2` top10/RMS、`hyfull`、`gfull`、
+  `full` qwen08b/qwen2b、`nbfull` token1 2 步、`selfcheck` 双模型、150 测试；
+- 定义 `ModelSpec` schema v1（JSON）+ `TensorRole` enum + `SpecError`；
+- 写一个只读的 `spec dump` 工具/命令：对现有 GIDX/MKW1 生成 spec 并打印树路径，
+  不接入执行层；
+- 判据：无任何数值路径变化；输出与现有归档基线一致。
+
+### Phase 1 — 元数据统一（数据迁移，不动计算）
+
+- 转换器输出 `ModelSpec` 边车/头部扩展：
+  - Nanbeige：把 `nb_config_for` 的 `loops=2/theta=1.2e8/skip_final_norm=false`
+    移入 converter 产出的 spec，删除 runtime 的 key 前缀判断；
+  - qwen35：`ModelConfig` 从导出配置迁移为 spec 生成；
+  - qwen4exp/hy_v3/gemma4：GIDX 头部字段迁入同一 schema，旧 GIDX 走 legacy resolver；
+- `LazySnapshot` 只保留存储字段（path/tensors/format），架构字段通过 `ModelSpec` 访问；
+- 判据：`ginfo`/`SNAPSHOT`/日志输出与旧值一致；150 测试 + 双 selfcheck 全过。
+
+### Phase 2 — 统一 Host Runner（先覆盖 dense + looped + qwen35）
+
+- 实现 `DecoderRoot` 通用层遍历与 `ScheduleSpec`（Uniform/Hybrid/Looped）；
+- 把现有 `stack.mbt` 的 attention/ssm、`nanbeige.mbt` 的 attention/MLP/RoPE 包装成
+  特征节点实现（先作为 adapter 调用旧函数）；
+- 新增统一命令（暂定 `model run/generate`），旧 `full/nbfull/qwen08b/2b` 保留为 alias；
+- 双跑对拍：old runner vs new runner 的 hidden/logits Rms/top10；
+- 判据：nanbeige tiny fixture 与官方 PyTorch 对拍保持；qwen35/bench/文本输出不变；
+  测试数不减少，selfcheck 不变。
+
+### Phase 3 — 设备执行与驻留策略统一（qwen4exp / hy_v3 / gemma4）
+
+- 定义 `ExecPolicy`/`ExecutionPlan`，把 `MOONKUDA_Q4_*` 映射为 policy 字段；
+- qwen4exp 的快速路径（Tier0、epref、融合 GEMV、GPU 小算子）作为
+  `OpImpl`/`ResidencyPolicy` 替换现有 `q4_forward.mbt` 中硬编码策略；
+- hy_v3/gemma4 的设备层 similarly 接入 `OpPlan`；先双路径对拍，再切换默认；
+- 判据：q4full token 1/2 top10 一致、RMS 相对差保持现有容差；hyfull/gfull 基线不变；
+  selfcheck C1–C5 全 PASS；旧环境开关继续可用。
+
+### Phase 4 — 服务/工作台/tokenizer/自检收敛
+
+- `service.mbt` 去掉 `bind_entry` vs `bind_gidx_entry` 的架构分支，统一 `ModelRunner`；
+- `catalog`/`workbench` 保存 `tree_path`、能力报告、缺失节点，支持新架构自动识别；
+- tokenizer 树合并 `tokenizer.mbt` / `tokenizer_sp.mbt` 到统一入口；
+- `selfcheck.mbt` 由 spec 生成 C1–C5；新增架构只补节点校验；
+- 判据：HTTP 生成不回归；workbench 对未知架构给出具体缺失节点；测试与 selfcheck 全过。
+
+### Phase 5 — 清理与防回归
+
+- 删除/降级不再使用的旧 per-arch 层循环、重复配置结构、CLI 专属分支；
+- 增加静态检查规则（CI / review checklist）：
+  - 引擎核心、调度、服务、selfcheck 不允许出现 `arch ==`、`model_key` 前缀判断；
+  - 新模型必须提交 `ModelSpec` + converter 校验 + fixture/对拍证据；
+  - 公共结构体禁止新增架构专属字段（只允许 `ModelSpec` 扩展节点）；
+- 文档：新增《如何新增一个架构》流程：选树路径 → 复用/新增特征节点 →
+  converter 产 spec → fixture 对拍 → 自检能力校验 → 旧基线回归。
+
+---
+
+## 5. 关键接口边界与命名约定
+
+| 层 | 输入 | 输出 | 不允许知道 |
+|---|---|---|---|
+| Converter | 原始权重 + config | `WeightStore` 文件 + `ModelSpec` + `.idx/.mcfg` | 目标 GPU/主存大小 |
+| Spec/Registry | 元数据 | `ModelSpec` + 树路径 + 校验错误 | 调度/采样/HTTP |
+| Planner | `ModelSpec` + `ExecPolicy` | `ExecutionPlan`（层计划/op impl/驻留） | 具体模型名 |
+| Runner | `ExecutionPlan` + `WeightStore` | hidden/logits | tokenizer/服务 |
+| Tokenizer | MKT1/spec | tokens/text | 权重格式/架构执行 |
+| Service/Scheduler | ModelRunner + Sequence | HTTP/流式响应 | 任何模型内部差异 |
+| SelfCheck | spec + store + runner | C1–C5 报告 | 架构硬编码分支 |
+
+命名建议：
+
+- canonical role 用 `blk.N.attn_q`、`blk.N.ffn_gate` 等已有 GGUF 风格名；
+  新模型转换器负责把原生态命名（如 HuggingFace `self_attn.q_proj`）映射到 role；
+- 树路径字符串稳定（如 `decoder/hybrid/moe/qwen4exp`），用于工作台和日志，
+  不用于执行期字符串比较分支（执行看 `ModelSpec` 枚举）。
+
+---
+
+## 6. 验收与回退
+
+每阶段必须同时满足：
+
+1. `moon check --target native --deny-warn` 0 error；
+2. `moon build --target native` 成功；
+3. `moon test --target native` 全过（当前基线 150/150，只允许增加）；
+4. `selfcheck qwen4-exp.gidx`、`selfcheck hy-mt3.gidx` C1–C5 PASS；
+5. 各模型基线逐项 diff：
+   - `q4full ... 1/2` top10 与 RMS 容差；
+   - `hyfull`/`gfull`/`nbfull`/`full` qwen08b/2b 输出与日志基线；
+   - `nanbeige` tiny fixture 官方 PyTorch 对拍与真实权重 Python 参考对拍；
+6. 每阶段保留旧入口或环境开关（如 `MOONKUDA_ENGINE_LEGACY=1`）至少一个迭代周期。
+
+风险与对策：
+
+| 风险 | 对策 |
+|---|---|
+| 重构影响 qwen4exp 高度优化路径 | 先以 adapter 双跑，按 stage 对比 top10/RMS；优化内核原样保留在 OpImpl |
+| 递归/复杂类型影响 MoonBit 编译与可读性 | 用扁平 spec + 枚举组合，不引入动态对象系统/深递归 |
+| 旧快照无 arch 元数据 | Legacy resolver 显式表（仅迁移期），新转换器必须产 spec |
+| 配置/格式版本分叉 | Schema version + 转换器校验 + `spec dump` 检查 |
+| 工作量失控 | 按 Phase 提交，每个 Phase 独立可回退、可验收；先跑通 dense/looped/qwen35 再迁 MoE 设备路径 |
+
+---
+
+## 7. 下一步（本规划落地顺序）
+
+1. 先落 **L42 文档 + `ModelSpec`/`TensorRole` schema 草案**（可先放 `src/engine/spec.mbt` 类型定义与纯校验单测）；
+2. 做 `spec dump`（不改执行），给现有 5 个模型生成 spec，确认每个树路径都能完整表达现有语义；
+3. 从 **Nanbeige + Qwen35** 开始迁统一 Host Runner（路径最短、无量化设备策略干扰）；
+4. 再迁 qwen4exp/hy_v3/gemma4 到 `ExecutionPlan`/`OpImpl`，保持 q4full/hyfull/gfull 基线；
+5. 最后收敛 service/catalog/workbench/selfcheck/tokenizer 并加防回归检查。

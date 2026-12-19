@@ -12,6 +12,7 @@ pub struct LazyTensor {
 
 pub struct LazySnapshot {
   path : String
+  source_path : String
   model_key : String
   dim : Int
   ffn : Int
@@ -153,7 +154,8 @@ pub fn load_lazy(snap_path : String) -> LazySnapshot? {
     tensors.push({ name, dims, data_off: off, n_elems: n, gg_type: 0 })
   }
   Some({
-    path: snap_path, model_key: key, dim, ffn, head_dim, n_heads, n_kv, eps,
+    path: snap_path, source_path: snap_path,
+    model_key: key, dim, ffn, head_dim, n_heads, n_kv, eps,
     layers, ssm_state, ssm_group, ssm_dt_rank, ssm_inner, ssm_conv,
     expert_count, expert_used, ffn_exp, is_moe, version,
     tensors, is_direct: false, vocab: 0, arch: "", moe_ext: [],
@@ -393,7 +395,8 @@ pub fn load_gguf_direct(gidx_path : String) -> LazySnapshot? {
     tensors.push({ name, dims, data_off: off, n_elems: n, gg_type: gt })
   }
   Some({
-    path: gguf, model_key: if arch == "" { "gemma4moe-direct" } else { arch }, dim, ffn, head_dim, n_heads, n_kv, eps,
+    path: gguf, source_path: gidx_path,
+    model_key: if arch == "" { "gemma4moe-direct" } else { arch }, dim, ffn, head_dim, n_heads, n_kv, eps,
     layers, ssm_state: v_ssm_state, ssm_group: v_ssm_group, ssm_dt_rank: v_ssm_dt_rank,
     ssm_inner: v_ssm_inner, ssm_conv: v_ssm_conv,
     expert_count, expert_used, ffn_exp, is_moe, version,

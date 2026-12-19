@@ -1,0 +1,79 @@
+L43 Phase 0 spec sidecar migration evidence (2026-12-19)
+
+$ moon check --target native --deny-warn  -> exit 0
+$ moon build --target native              -> exit 0
+$ moon test --target native --no-parallelize -> Total tests: 162, passed: 162, failed: 0.
+$ python tools/check_l42_rules.py         -> scanned 92 source files / 28359 lines, violations=0; PASS
+  new test: L43 spec sidecar: snapshot source_path lookup and fallback
+  changes: LazySnapshot.source_path; read_spec_sidecar_for_snapshot /
+           snapshot_spec_sidecar_path; build_model_spec/specdump prefer source_path sidecar;
+           specwrite CLI writes <path>.spec.json schema v1.
+  sidecars generated for tracked GIDX: qwen4-exp.gidx / hy-mt3.gidx / gemma4moe.gidx
+  specdump now reports META: source=<...>.spec.json for all three (no legacy resolver).
+
+Command outputs:
+
+$ moonkuda specdump docs/evidence/moonkuda/weights/qwen4-exp.gidx
+=== MoonKUDA spec dump (read-only, schema v1) ===
+SOURCE: path=docs/evidence/moonkuda/weights/qwen4-exp.gidx format=GIDX model_key=qwen4exp arch=qwen4exp
+META: source=docs/evidence/moonkuda/weights/qwen4-exp.gidx.spec.json
+TREE: decoder/hybrid/moe/qwen4exp
+SPEC: schema=1 arch=qwen4exp tree=decoder/hybrid/moe/qwen4exp dim=2048 layers=40(declared=41,logical=40) schedule=hybrid(attn=10,recurrent=30) attention=gqa_qsa/qkvo/rope=sectioned(64) state=delta_ssm ffn=moe(e=256/8,ffn=512,router=softmax,shared=true) residual=hc(4/256) tied_lm_head=false tokenizer=gpt2_bpe roles=36
+SPECDUMP: PASS
+exit=0
+
+$ moonkuda specdump docs/evidence/moonkuda/weights/hy-mt3.gidx
+=== MoonKUDA spec dump (read-only, schema v1) ===
+SOURCE: path=docs/evidence/moonkuda/weights/hy-mt3.gidx format=GIDX model_key=hy_v3 arch=hy_v3
+META: source=docs/evidence/moonkuda/weights/hy-mt3.gidx.spec.json
+TREE: decoder/uniform/moe/hy_v3
+SPEC: schema=1 arch=hy_v3 tree=decoder/uniform/moe/hy_v3 dim=2048 layers=48(declared=48,logical=48) schedule=uniform attention=gqa/qkvo/rope=full(128) state=kv ffn=moe(e=128/8,ffn=768,router=sigmoid,shared=true) residual=standard tied_lm_head=false tokenizer=gpt2_bpe roles=19
+SPECDUMP: PASS
+exit=0
+
+$ moonkuda specdump docs/evidence/moonkuda/weights/gemma4moe.gidx
+=== MoonKUDA spec dump (read-only, schema v1) ===
+SOURCE: path=docs/evidence/moonkuda/weights/gemma4moe.gidx format=GIDX model_key=gemma4moe-direct arch=
+META: source=docs/evidence/moonkuda/weights/gemma4moe.gidx.spec.json
+TREE: decoder/uniform/moe/gemma4
+SPEC: schema=1 arch=gemma4 tree=decoder/uniform/moe/gemma4 dim=2816 layers=30(declared=30,logical=30) schedule=uniform attention=gqa/qkvo/rope=freq_table(256) state=kv ffn=moe(e=128/8,ffn=704,router=softmax,shared=true) residual=standard tied_lm_head=true tokenizer=gpt2_bpe roles=20
+SPECDUMP: PASS
+exit=0
+
+$ moonkuda selfcheck docs/evidence/moonkuda/weights/qwen4-exp.gidx
+=== MoonKUDA self-consistency contract ===
+SC SPEC: PASS | tree=decoder/hybrid/moe/qwen4exp arch=qwen4exp tokenizer=gpt2_bpe
+SC C1-META: PASS | arch=qwen4exp layers=41 dim=2048 heads=16/2 vocab=248320 experts=256/8
+SC C1-HCPLE: PASS | hc=4/256 ple_layer=1 ngram=3 k=4 heads=16 offs=16 mult=3
+SC C2-DIMS: PASS | emb=true attn3=true exps=true rope=true(32*2=64/head256) idx=true ssm=true ple=true
+SC C3-REPLAY: PASS | elems=1048576 bit_identical=true finite=true nonzero=1048576
+SC C4-ROUTE: PASS | top-8 finite=true distinct=true sumA=1 sumB=1 expertsA=[32, 210, 54, 99, 241, 102, 141, 246]
+SC C5-FORWARD: PASS | tokenA finite=true rms=1.8035543 tokenB finite=true rms=1.855236 split=true
+SELF-CONTRACT: PASS
+SELFCHECK: PASS
+exit=0
+
+$ moonkuda selfcheck docs/evidence/moonkuda/weights/hy-mt3.gidx
+=== MoonKUDA self-consistency contract ===
+SC SPEC: PASS | tree=decoder/uniform/moe/hy_v3 arch=hy_v3 tokenizer=gpt2_bpe
+SC C1-META: PASS | arch=hy_v3 layers=48 dim=2048 heads=32/4 vocab=120832 experts=128/8
+SC C1-TENSORS: PASS | hy_v3 required tensors missing=0
+SC C2-DIMS: PASS | emb=[dim,vocab] q/k inner=dim gate_exps=[dim,ffn_exp,E] checked
+SC C3-REPLAY: PASS | elems=1572864 bit_identical=true finite=true nonzero=1572816
+SC C4-ROUTE: PASS | top-8 finite=true distinct=true expertsA=[34, 65, 73, 10, 82, 23, 112, 42]
+SC C5-FORWARD: PASS | tokenA finite=true rms=25.456217 tokenB finite=true rms=22.298428 split=true
+SELF-CONTRACT: PASS
+SELFCHECK: PASS
+exit=0
+
+$ moonkuda q4full docs/evidence/moonkuda/weights/qwen4-exp.gidx 1
+=== MoonKUDA qwen4 full forward (FP32, 40 trunk layers) ===
+MODEL: arch=qwen4exp trunk=40 dim=2048 experts=256/8 vocab=248320 ple=1 kpool=4 gpu=true
+PLAN: arch=qwen4exp tree=decoder/hybrid/moe/qwen4exp layers=40 kv_slots=10 recurrent_slots=30 loops=1 state_delta_gpu=true ops=gpu_ptx target=gpu_ptx residency=tiered batch=true aux=true prefetch=true tier0=true delta_gpu=true vocab_chunk=8192
+Q4 PROFILE: calls=1435 fused=1395 syncs=725 bytes=13234077696 ms_fused=194 ms_raw=0 ms_dequant=0 ms_copy=42 ms_launch=21 ms_read=8 ms_sync=90 ms_unpack=30 tier0_mb=1464 t0_hits=475 pref_hits=0 pref_misses=0 exp_hits=960 exp_misses=0 ms_wait=257
+Q4 PHASES: embed=0 ple=9 hc=114 attn=23 ssm=105 moe=541 lm=21
+Q4 LAYER-RMS: l0=0.052430432 l4=0.075311825 l8=0.1228606 l12=0.27394354 l16=0.30349144 l20=0.30676827 l24=0.35452902 l28=0.45594215 l32=0.5758168 l36=1.0736771 l39=1.2254219
+Q4 HIDDEN: finite=true rms=1.8035543 top10=[1, 220, 13, 63, 332, 487, 83, 294, 2, 510]
+Q4 FULL: PASS ms=813
+exit=0
+PHASE0: PASS

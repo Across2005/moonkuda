@@ -372,12 +372,51 @@ pub fn read_spec_sidecar(path : String) -> Result[@engine.ModelSpec, String]? {
   Some(parse_model_spec_json(text))
 }
 
+///| Sidecar lookup for a loaded snapshot. The caller-visible source path
+///| (GIDX `.gidx` / MKW1 `.bin`) takes priority over the weight read path
+///| (`snap.path`, which for GIDX points at the original GGUF).
+pub fn snapshot_spec_sidecar_path(snap : LazySnapshot) -> String? {
+  let src = snap.source_path + ".spec.json"
+  if lw_read_all(src, 2 * 1024 * 1024) is Some(_) { return Some(src) }
+  if snap.path != snap.source_path {
+    let dst = snap.path + ".spec.json"
+    if lw_read_all(dst, 2 * 1024 * 1024) is Some(_) { return Some(dst) }
+  }
+  None
+}
+
+pub fn read_spec_sidecar_for_snapshot(snap : LazySnapshot)
+  -> Result[@engine.ModelSpec, String]? {
+  match read_spec_sidecar(snap.source_path) {
+    Some(r) => Some(r)
+    None =>
+      if snap.path != snap.source_path {
+        read_spec_sidecar(snap.path)
+      } else {
+        None
+      }
+  }
+}
+
 ///| Human-readable source label for specdump (sidecar path or "legacy").
 pub fn spec_meta_source(path : String, snap : LazySnapshot) -> String {
   match lw_read_all(path + ".spec.json", 2 * 1024 * 1024) {
     Some(_) => path + ".spec.json"
     None =>
-      if snap.path != path {
+      if snap.source_path != path {
+        match lw_read_all(snap.source_path + ".spec.json", 2 * 1024 * 1024) {
+          Some(_) => snap.source_path + ".spec.json"
+          None =>
+            if snap.path != path {
+              match lw_read_all(snap.path + ".spec.json", 2 * 1024 * 1024) {
+                Some(_) => snap.path + ".spec.json"
+                None => "legacy resolver"
+              }
+            } else {
+              "legacy resolver"
+            }
+        }
+      } else if snap.path != path {
         match lw_read_all(snap.path + ".spec.json", 2 * 1024 * 1024) {
           Some(_) => snap.path + ".spec.json"
           None => "legacy resolver"
@@ -416,4 +455,25 @@ test "L42 spec JSON: parse roundtrip and sidecar uses converter metadata" {
   // has context=0. Seeing 64 proves the sidecar path was used.
   assert_eq(spec.common.context, 64)
   assert_eq(read_spec_sidecar("tests/fixtures/nanbeige_tiny.bin") is Some(Ok(_)), true)
+}
+
+test "L43 spec sidecar: snapshot source_path lookup and fallback" {
+  guard load_lazy("tests/fixtures/nanbeige_tiny.bin") is Some(snap) else {
+    assert_eq("load tiny snapshot", "failed")
+    return
+  }
+  assert_eq(snapshot_spec_sidecar_path(snap) is Some(_), true)
+  let src_hit = {
+    ..snap,
+    source_path: "tests/fixtures/nanbeige_tiny.bin",
+    path: "tests/fixtures/__missing_weight__.bin",
+  }
+  assert_eq(read_spec_sidecar_for_snapshot(src_hit) is Some(Ok(_)), true)
+  assert_eq(snapshot_spec_sidecar_path(src_hit) is Some(_), true)
+  let fallback = {
+    ..snap,
+    source_path: "tests/fixtures/__missing_source__.gidx",
+  }
+  assert_eq(read_spec_sidecar_for_snapshot(fallback) is Some(Ok(_)), true)
+  assert_eq(snapshot_spec_sidecar_path(fallback) is Some(_), true)
 }

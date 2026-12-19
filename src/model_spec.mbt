@@ -612,9 +612,55 @@ fn spec_result_from_sidecar(r : Result[@engine.ModelSpec, String])
 ///| fall back to the Phase 0 legacy resolver when no sidecar exists.
 pub fn build_model_spec(snap : LazySnapshot)
   -> Result[@engine.ModelSpec, Array[@engine.SpecError]] {
-  match read_spec_sidecar(snap.path) {
+  match read_spec_sidecar_for_snapshot(snap) {
     Some(r) => spec_result_from_sidecar(r)
     None => build_legacy_spec(snap)
+  }
+}
+
+fn spec_write_file(path : String, text : String) -> Bool {
+  let p = lw_path_bytes(path)
+  let buf = FixedArray::make(text.length() + 1, b'\x00')
+  for i in 0..<text.length() {
+    buf[i] = (text[i].to_uint() & 0xFF).to_byte()
+  }
+  @ffi.moonku_write_file(p, path.length(), buf, text.length()) == text.length()
+}
+
+///| L43 Phase 0: write a schema v1 `.spec.json` sidecar from a snapshot/GIDX.
+///| Default output is `<path>.spec.json`; an extra argument writes elsewhere.
+pub fn run_spec_write(path : String, out_arg : String) -> Bool {
+  println("=== MoonKUDA spec write (schema v1) ===")
+  let snap_opt = load_full_snapshot(path)
+  guard snap_opt is Some(snap) else {
+    println("SPECWRITE: FAIL (cannot load metadata from " + path + ")")
+    return false
+  }
+  let spec_res = match read_spec_sidecar_for_snapshot(snap) {
+    Some(r) => spec_result_from_sidecar(r)
+    None => build_legacy_spec(snap)
+  }
+  match spec_res {
+    Ok(spec) => {
+      let out = if out_arg.length() > 0 { out_arg } else { path + ".spec.json" }
+      let json = @engine.spec_to_json(spec)
+      if !spec_write_file(out, json) {
+        println("SPECWRITE: FAIL (cannot write " + out + ")")
+        return false
+      }
+      println("SPECWRITE: out=" + out + " bytes=" + json.length().to_string() +
+              " schema=" + spec.schema_version.to_string())
+      println("TREE: " + @engine.spec_tree_path(spec))
+      println("SPECWRITE: PASS")
+      true
+    }
+    Err(errs) => {
+      for e in errs {
+        println("SPEC ERR " + e.path + ": " + e.message)
+      }
+      println("SPECWRITE: FAIL")
+      false
+    }
   }
 }
 
@@ -636,27 +682,22 @@ pub fn run_spec_dump(path : String, json_mode : Bool) -> Bool {
   let fmt = if snap.is_direct { "GIDX" } else { "MKW1" }
   println("SOURCE: path=" + path + " format=" + fmt +
     " model_key=" + snap.model_key + " arch=" + snap.arch)
-  let spec_res = match read_spec_sidecar(path) {
-    Some(r) => {
-      println("META: source=" + path + ".spec.json")
-      spec_result_from_sidecar(r)
-    }
-    None =>
-      if snap.path != path {
-        match read_spec_sidecar(snap.path) {
-          Some(r) => {
-            println("META: source=" + snap.path + ".spec.json")
-            spec_result_from_sidecar(r)
-          }
-          None => {
-            println("META: source=legacy resolver")
-            build_legacy_spec(snap)
-          }
+  let spec_res = match snapshot_spec_sidecar_path(snap) {
+    Some(src) =>
+      match read_spec_sidecar_for_snapshot(snap) {
+        Some(r) => {
+          println("META: source=" + src)
+          spec_result_from_sidecar(r)
         }
-      } else {
-        println("META: source=legacy resolver")
-        build_legacy_spec(snap)
+        None => {
+          println("META: source=legacy resolver")
+          build_legacy_spec(snap)
+        }
       }
+    None => {
+      println("META: source=legacy resolver")
+      build_legacy_spec(snap)
+    }
   }
   match spec_res {
     Ok(spec) => {

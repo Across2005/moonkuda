@@ -439,6 +439,16 @@ fn main {
     }
     return
   }
+  if cmd == "specwrite" {
+    let path = if args.length() > 2 { args[2] } else { "" }
+    let out = if args.length() > 3 { args[3] } else { "" }
+    if path.length() == 0 {
+      println("SPECWRITE: usage: moonkuda specwrite <snapshot.bin|model.gidx> [out.spec.json]")
+    } else {
+      ignore(run_spec_write(path, out))
+    }
+    return
+  }
   if cmd == "runmodel" {
     let path = if args.length() > 2 { args[2] } else { "" }
     let tok = if args.length() > 3 { parse_int_arg(args[3]) } else { 1 }

@@ -15,7 +15,7 @@ MoonKUDA 是 MoonBit 原生的本地大语言模型推理引擎核心。配置�
 | 反量化 | F32、Q4_0、Q8_0、Q4_K、Q6_K、BF16、IQ1_S；专家切片按需读取 |
 | 设备算子 | 基础 PTX 算子 + 量化融合 GEMV 核（Q4_K/Q8_0/Q5_K/Q6_K/BF16/IQ1_S/IQ2_XXS/IQ2_XS/IQ1_M，设备查表）+ qwen4exp SSM delta GPU 核；量化融合核与 CPU/ggml 对拍一致 |
 | 模型覆盖 | Qwen dense / SSM 完整层；Nanbeige4.3-3B Looped Transformer 22×2 层主机 F32 完整前向；gemma4 MoE 30 层；hy_v3 MoE 48 层；qwen4exp 40 层 GPU 加速前向（Q4_K/Q8_0/Q5_K/IQ/BF16 融合内核 + MoE/共享专家批处理 + Tier0 权重常驻显存 + SSM delta/HC/SSM 小算子 GPU，约 0.30–0.47 s/token，短窗口 pos<4） |
-| 验收 | `selfcheck` 五项自洽性契约（qwen4exp / hy_v3 等全 PASS，并由 ModelSpec 输出 `SC SPEC`）；161 项测试全过；`tools/check_l42_rules.py` 防回归检查 PASS；证据日志留在 `docs/evidence/` |
+| 验收 | `selfcheck` 五项自洽性契约（qwen4exp / hy_v3 等全 PASS，并由 ModelSpec 输出 `SC SPEC`）；162 项测试全过；`tools/check_l42_rules.py` 防回归检查 PASS；证据日志留在 `docs/evidence/` |
 | 许可 | MIT；仅参考 KUDA 设计思想，不包含其源码 |
 
 ## 开发环境、性能边界与性能充沛主机档位（2026-12-17）
@@ -165,7 +165,7 @@ tests/      MKW1 加载器单测夹具
 ```bash
 # 类型检查 / 单测（不需要 GPU）
 moon check --target native
-moon test --target native          # 161/161
+moon test --target native          # 162/162
 
 # CPU sim 端到端
 moon build --target native
@@ -326,7 +326,7 @@ GPU 档与强制 CPU 档同速说明生产前向尚未接入设备算子：0.8B 
 ```bash
 moon check --target native --deny-warn
 moon build --target native
-moon test --target native          # 161/161；包含 GPU 算子、qwen35 0.8B 设备路径、qwen4 配置/router、Nanbeige tiny fixture、统一 tokenizer 分派、L42 ModelSpec/specdump、统一 Host Runner、ExecPolicy/ExecutionPlan、SpecCapability/workbench 缺失节点与 L42 防回归测试
+moon test --target native          # 162/162；包含 GPU 算子、qwen35 0.8B 设备路径、qwen4 配置/router、Nanbeige tiny fixture、统一 tokenizer 分派、L42 ModelSpec/specdump、统一 Host Runner、ExecPolicy/ExecutionPlan、SpecCapability/workbench 缺失节点、L42 防回归与 L43 source_path sidecar 测试
 ```
 
 `moon test` 默认并行执行测试可执行文件（需要 GPU 的测试在 RTX 5060 8 GB 上已可通过；
@@ -447,6 +447,7 @@ debug 约 0.145 tok/s），与引擎测试中的纯 GPU 设备层循环（93 tok
 | `runmodel <snapshot.bin> [token_id] [steps]` | L42 Phase 2 统一 Host Runner 前向（ModelSpec 调度：Uniform/Hybrid/Looped） |
 | `runnercheck <snapshot.bin> [token_id]` | 统一 Host Runner vs 旧路径双跑对拍（nanbeige / qwen35） |
 | `specdump <snapshot.bin\|model.gidx> [--json]` | L42 Phase 0 只读 ModelSpec schema v1 dump（树路径/能力校验/JSON，不改前向） |
+| `specwrite <snapshot.bin\|model.gidx> [out.spec.json]` | L43 Phase 0 写出 schema v1 `.spec.json` 边车（默认 `<path>.spec.json`） |
 | `ginfo <gidx>` | 解析 GIDX v1 / v2 的架构元数据与 MoE 扩展字段 |
 | `dvec` | 反量化向量与 Python 参考实现对拍 |
 | `hyv3 <gidx>` | hy_v3 sigmoid 路由与专家 FFN probe |
@@ -479,9 +480,10 @@ SKIPPED 表示该架构的对应契约尚未定义；引擎不对其下结论，
 
 | 检查项 | 结果 | 证据 |
 | --- | --- | --- |
-| `moon check` / `moon test` | 0 error；161/161 通过 | 本地构建输出 |
+| `moon check` / `moon test` | 0 error；162/162 通过 | 本地构建输出 |
 | L42 Phase 4 收敛 | tokenizer 统一分派、service bind/completion 收敛、catalog/workbench 保存 tree_path/capability/missing_nodes、selfcheck 由 spec 生成 `SC SPEC`；qwen4exp/hy_v3/gemma4 selfcheck PASS | `docs/evidence/l42-phase4-service-tokenizer-selfcheck-2026-12-18.log` |
 | L42 Phase 5 清理与防回归 | `tools/check_l42_rules.py` 扫 92 个源文件/10 个收敛结构文件 0 违规；fixture 必须带 `.spec.json`；旧 legacy 分支降级并留说明；`runnercheck`/`selfcheck` 回归 PASS | `docs/evidence/l42-phase5-cleanup-guard-2026-12-18.log` |
+| L43 Phase 0 sidecar 迁移 | `LazySnapshot.source_path` + `specwrite`；qwen4-exp/hy-mt3/gemma4moe GIDX 全部 `META: source=*.spec.json`；162/162，selfcheck/q4full 基线不变 | `docs/evidence/l43-phase0-spec-sidecar-2026-12-19.log` |
 | 量化融合 GEMV 设备核 | 4 核与 CPU 孪生、ggml 权威实现三方逐位一致（真实 GGUF 块） | `docs/evidence/r1-02-q4k-fix-2026-12-11.log` |
 | 设备带宽基准 | D2D 147.4/137.9 GB/s；pinned H2D 26.4 GB/s（CUDA event 计时） | `docs/evidence/p1-0-reconcile-2026-12-12.log` |
 | 0.8B 权重驻留显存 | 284 张量 800,881,920 B，逐字节回读 0 差异 | `docs/evidence/p1-2-weight-residency-2026-12-12.log` |
@@ -561,6 +563,8 @@ bash tools/run_batch_tests.sh \
 | L42 Phase 4 服务/tokenizer/自检收敛证据 | `docs/evidence/l42-phase4-service-tokenizer-selfcheck-2026-12-18.log` |
 | L42 Phase 5 清理与防回归证据 | `docs/evidence/l42-phase5-cleanup-guard-2026-12-18.log` |
 | 新增架构流程指南（L42） | `docs/blueprints/L42-adding-an-architecture.md` |
+| 统一运行时闭环蓝图（L43） | `docs/blueprints/L43-runtime-closure.md` |
+| L43 Phase 0 sidecar 迁移证据 | `docs/evidence/l43-phase0-spec-sidecar-2026-12-19.log` |
 | ModelScope 候选模型调研（2026-12-18） | `docs/evidence/modelscope-candidates-2026-12-18.md` |
 | Nanbeige4.3-3B 架构与前向 | `docs/evidence/nanbeige-research-2026-12-18.md` |
 | 验收日志 | `docs/evidence/selfcheck.log`、`docs/evidence/batch-hy-mt3.log` |

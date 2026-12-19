@@ -1,13 +1,14 @@
 # L42 — MoonKUDA 树状兼容引擎设计规划
 
 日期：2026-12-18
-状态：**Phase 4 已落地**（Part 0/1：ModelSpec schema v1 + sidecar + WeightStore 壳层；
+状态：**Phase 5 已落地**（Part 0/1：ModelSpec schema v1 + sidecar + WeightStore 壳层；
 Part 2：统一 Host Runner 覆盖 Uniform/Hybrid/Looped 调度并通过 nanbeige/qwen35 双跑对拍；
 Part 3：ExecPolicy/ExecutionPlan 壳层接入 qwen4exp/hy_v3/gemma4，环境开关迁入 policy；
-Part 4：tokenizer 统一分派、service/catalog/workbench/selfcheck 收敛到 ModelSpec 能力树，
+Part 4：tokenizer 统一分派、service/catalog/workbench/selfcheck 收敛到 ModelSpec 能力树；
+Part 5：清理剩余 per-arch 分支、加入静态防回归检查与新增架构流程，
 旧 per-arch 入口与设备内核保留为兼容路径）
 基线：`5556021` → `91cff4b` → `b0ef99f` → `7d91112` → `9906ffc`（接入 → 规划 → Phase 0/1/2）；
-Phase 3 记录见 §11，Phase 4 记录见 §12；当前 160/160 测试
+Phase 3 记录见 §11，Phase 4 记录见 §12，Phase 5 记录见 §13；当前 161/161 测试
 
 ---
 
@@ -593,3 +594,23 @@ schema 校验成功/失败路径）；总测试 153/153。下一阶段（Phase 1
 - 兼容说明：本次通过 service 层统一 GIDX 的 forward-ready 判定与生成调用，`hyv3_generate`/`hyv3_top_tokens` 等既有内核保持不变；HTTP 生成路径对已验证的 hy_v3 特征组合与旧实现调用同一函数、同一 scope。
 
 下一阶段（Phase 5）：清理/降级旧 per-arch 循环与配置结构，增加静态防回归检查（核心/服务/自检禁止 `arch ==`、model_key 前缀判断），补《如何新增一个架构》流程文档。
+
+---
+
+## 13. Phase 5 落地记录（2026-12-18）
+
+| 交付 | 位置 |
+|---|---|
+| 静态防回归脚本：扫描 `src/**.mbt` 禁止 `arch ==` / `arch_id ==` / `model_key` 前缀分支（显式 allowlist 仅 `model_spec.mbt` legacy resolver 与 `qwen4_forward.mbt` feature leaf）；扫描 10 个收敛模块的公共结构体禁止架构专属字段；fixture 必须带 `.spec.json` | `tools/check_l42_rules.py`、`tools/verify_all.ps1` |
+| `moon test` 内建防回归测试（核心/服务/自检文件分支扫描） | `src/l42_rules.mbt` |
+| 清理：`host_runner` legacy adapter 按 `ScheduleSpec`/`StateKind`/`FfnSpec` 特征选择（去掉 `arch_id ==`）；`nanbeige` config 按 Looped+Dense 特征判断；`service.bind_model` 合并 snapshot/GIDX 公共路径；workbench 复用 snapshot 报告并单次查找 prep；engine profile 元数据 schema 改为 match 表（扫描 0 违规） | `src/host_runner.mbt`、`src/nanbeige.mbt`、`src/service.mbt`、`src/workbench.mbt`、`src/engine/profile.mbt` |
+| 降级旧路径：`model_configs.mbt` 标注为 legacy qwen35 engine-loop fixture；`bind_gidx_entry` 标注为兼容 alias | `src/model_configs.mbt`、`src/service.mbt` |
+| 新增架构流程指南（选树路径 → 复用/新增特征节点 → converter 产 spec → fixture 对拍 → 自检能力 → 基线回归 + review checklist） | `docs/blueprints/L42-adding-an-architecture.md` |
+| 证据日志（规则扫描 PASS、runnercheck 双模型、selfcheck 双模型、161/161 测试） | `docs/evidence/l42-phase5-cleanup-guard-2026-12-18.log` |
+
+要点：
+
+- `python tools/check_l42_rules.py`：`scanned 92 source files / 28245 lines, field-guard files=10, violations=0` → `L42 RULES: PASS`。
+- 旧基线保持：`runnercheck nanbeige_tiny` 与 `runnercheck qwen08b-full.bin` 均 `maxdiff=0, top10_match=true`；`selfcheck qwen4-exp.gidx` / `hy-mt3.gidx` 均 PASS。
+- 测试：新增 `L42 anti-regression: core/service/selfcheck have no arch or model_key branches`，总测试 **161/161**；`moon check --deny-warn` / `moon build` 通过。
+- 备注：`engine/profile.mbt` 的 GGUF metadata schema 允许表仍是显式表（用 match 表达）；若未来新增 profile 支持的 metadata schema，需要同步维护该表和对应测试，但不得在 core/service/selfcheck 增加架构字符串分支。

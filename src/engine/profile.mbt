@@ -90,9 +90,13 @@ pub fn profile_is_moe(p : EngineProfile, i : Int) -> Bool {
   }
 }
 
-///| Architectures whose metadata layout profile_from_gguf understands.
+///| GGUF metadata schema names the legacy streaming profile understands.
+///| Kept as a match table; forward/serving decisions use ModelSpec features.
 pub fn profile_arch_supported(arch : String) -> Bool {
-  arch == "qwen35" || arch == "hy_v3" || arch == "qwen4exp"
+  match arch {
+    "qwen35" | "hy_v3" | "qwen4exp" => true
+    _ => false
+  }
 }
 
 pub fn profile_from_gguf(m : GgufMeta) -> Result[EngineProfile, String] {

@@ -368,27 +368,43 @@ pub fn run_runner_check(snap_path : String, tok : Int) -> Bool {
   }
   let snap = store.snapshot()
   let mut old_logits : Array[Float] = []
-  if spec.arch_id == "nanbeige" {
+  let looped_dense = match spec.schedule {
+    @engine.ScheduleSpec::Looped(_) =>
+      match spec.ffn {
+        @engine.FfnSpec::Dense(_) => true
+        _ => false
+      }
+    _ => false
+  }
+  let hybrid_gdn = match spec.schedule {
+    @engine.ScheduleSpec::Hybrid(_) =>
+      match spec.state.kind {
+        @engine.StateKind::Gdn => true
+        _ => false
+      }
+    _ => false
+  }
+  if looped_dense {
     let old_runner = match nb_runner_new(snap_path, 8) {
       Some(r) => r
       None => {
-        println("RUNNER CHECK: FAIL (old nanbeige runner)")
+        println("RUNNER CHECK: FAIL (old looped dense runner)")
         return false
       }
     }
     let old_h = match old_runner.prefill([tok]) {
       Some(h) => h
       None => {
-        println("RUNNER CHECK: FAIL (old nanbeige prefill)")
+        println("RUNNER CHECK: FAIL (old looped dense prefill)")
         return false
       }
     }
     old_logits = nb_lm_head(snap, old_h)
-  } else if spec.arch_id == "qwen35" {
+  } else if hybrid_gdn {
     let e = match emb_token(snap, tok) {
       Some(v) => v
       None => {
-        println("RUNNER CHECK: FAIL (old qwen35 embedding)")
+        println("RUNNER CHECK: FAIL (old hybrid GDN embedding)")
         return false
       }
     }
@@ -396,7 +412,8 @@ pub fn run_runner_check(snap_path : String, tok : Int) -> Bool {
     let old_h = forward_token(snap, old_state, e, 0, 8)
     old_logits = full_lm_head(snap, old_h)
   } else {
-    println("RUNNER CHECK: SKIP (no legacy adapter for arch=" + spec.arch_id + ")")
+    println("RUNNER CHECK: SKIP (no legacy adapter for tree=" +
+            @engine.spec_tree_path(spec) + ")")
     return false
   }
   let new_top = runner_topk_ids(new_logits, 10)

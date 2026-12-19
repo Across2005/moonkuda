@@ -330,6 +330,33 @@ pub fn wb_find_prep(preps : Array[Prep], path : String) -> Prep? {
   None
 }
 
+///| Feature-driven report from an already opened snapshot.
+fn wb_gidx_report_snapshot(s : LazySnapshot) -> WbGidxReport {
+  let cap = spec_capability_from_snapshot(s)
+  let missing : Array[String] = []
+  for n in cap.missing_nodes { missing.push(n) }
+  let seen_bad : Array[Int] = []
+  for t in s.tensors {
+    if !wb_type_supported(t.gg_type) {
+      let mut seen = false
+      for x in seen_bad {
+        if x == t.gg_type { seen = true }
+      }
+      if !seen {
+        seen_bad.push(t.gg_type)
+        missing.push("quant: ggml_type=" + t.gg_type.to_string())
+      }
+    }
+  }
+  let ok = cap.ok && missing.length() == 0
+  {
+    verdict: if ok { "ready" } else { "forward-pending" },
+    tree_path: cap.tree_path,
+    capability: cap.capability,
+    missing_nodes: missing,
+  }
+}
+
 ///| Feature-driven GIDX report: verdict, tree path, capability summary and
 ///| concrete missing feature/quant nodes. No architecture-name branches.
 fn wb_gidx_report(gidx_path : String) -> WbGidxReport {
@@ -340,32 +367,7 @@ fn wb_gidx_report(gidx_path : String) -> WbGidxReport {
       capability: "unloadable",
       missing_nodes: ["weights: load failed"],
     }
-    Some(store) => {
-      let s = store.snapshot()
-      let cap = spec_capability_from_snapshot(s)
-      let missing : Array[String] = []
-      for n in cap.missing_nodes { missing.push(n) }
-      let seen_bad : Array[Int] = []
-      for t in s.tensors {
-        if !wb_type_supported(t.gg_type) {
-          let mut seen = false
-          for x in seen_bad {
-            if x == t.gg_type { seen = true }
-          }
-          if !seen {
-            seen_bad.push(t.gg_type)
-            missing.push("quant: ggml_type=" + t.gg_type.to_string())
-          }
-        }
-      }
-      let ok = cap.ok && missing.length() == 0
-      {
-        verdict: if ok { "ready" } else { "forward-pending" },
-        tree_path: cap.tree_path,
-        capability: cap.capability,
-        missing_nodes: missing,
-      }
-    }
+    Some(store) => wb_gidx_report_snapshot(store.snapshot())
   }
 }
 
@@ -413,17 +415,14 @@ pub fn wb_groups_json(groups : Array[ModelGroup], preps : Array[Prep]) -> String
   for i in 0..<groups.length() {
     if i > 0 { out = out + "," }
     let g = groups[i]
-    let tree = match wb_find_prep(preps, g.path) {
-      Some(p) => if p.tree_path.length() > 0 { p.tree_path } else { g.tree_path }
-      None => g.tree_path
-    }
-    let capability = match wb_find_prep(preps, g.path) {
-      Some(p) => if p.capability.length() > 0 { p.capability } else { g.capability }
-      None => g.capability
-    }
-    let missing = match wb_find_prep(preps, g.path) {
-      Some(p) => if p.missing_nodes.length() > 0 { p.missing_nodes } else { g.missing_nodes }
-      None => g.missing_nodes
+    let prep = wb_find_prep(preps, g.path)
+    let (tree, capability, missing) = match prep {
+      Some(p) => (
+        if p.tree_path.length() > 0 { p.tree_path } else { g.tree_path },
+        if p.capability.length() > 0 { p.capability } else { g.capability },
+        if p.missing_nodes.length() > 0 { p.missing_nodes } else { g.missing_nodes },
+      )
+      None => (g.tree_path, g.capability, g.missing_nodes)
     }
     out = out + "{\"group\":\"" + wb_json_escape(g.group) +
       "\",\"path\":\"" + wb_json_escape(g.path) +
@@ -758,7 +757,7 @@ pub fn wb_build_preps(models : Array[ModelEntry], gidx_dir : String) -> Array[Pr
       None => ()
       Some(s) => {
         let gguf = s.path
-        let report = wb_gidx_report(f)
+        let report = wb_gidx_report_snapshot(s)
         let mut found = false
         for i in 0..<out.length() {
           if wb_norm_path(out[i].gguf) == wb_norm_path(gguf) {

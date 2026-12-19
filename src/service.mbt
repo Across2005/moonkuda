@@ -38,55 +38,53 @@ pub fn find_entry(models : Array[ModelEntry], key : String) -> ModelEntry? {
 fn bind_model(e : ModelEntry, force_gidx : Bool) -> BoundModel? {
   let use_gidx = force_gidx ||
     (e.gidx.length() > 0 && (!e.snapshot_ready || e.snapshot.length() == 0))
+  if use_gidx && e.gidx.length() == 0 { return None }
+  if !use_gidx && (!e.snapshot_ready || e.snapshot.length() == 0) { return None }
+  let weights_path = if use_gidx { e.gidx } else { e.snapshot }
   if use_gidx {
-    if e.gidx.length() == 0 { return None }
     @env.set_env_var("MOONKUDA_GIDX", e.gidx)
-    @env.set_env_var("MOONKUDA_MODEL", e.key)
-    reset_active_snapshot()
-    let cfg = make_config(e.key, e.label, e.arch, e.dim, e.ffn,
-      e.n_heads, e.n_kv_heads, e.head_dim, e.layers, e.full_attn, 0.000001)
-    let runtime = service_runtime(32, 12345UL)
-    // Sidecar tokenizer next to the GGUF (tools/export_tokenizer.py); empty when
-    // absent, which keeps prompt_tokens-only usage working as before.
-    let tk_path = if e.gguf.length() > 5 {
+  } else {
+    @env.set_env_var("MOONKUDA_WEIGHTS", e.snapshot)
+  }
+  @env.set_env_var("MOONKUDA_MODEL", e.key)
+  reset_active_snapshot()
+  let cfg = make_config(e.key, e.label, e.arch, e.dim, e.ffn,
+    e.n_heads, e.n_kv_heads, e.head_dim, e.layers, e.full_attn, 0.000001)
+  let runtime = service_runtime(32, 12345UL)
+  // Tokenizer sidecar sits next to the GIDX source GGUF or the MKW1 snapshot.
+  let tk_path = if use_gidx {
+    if e.gguf.length() > 5 {
       substring_compat(e.gguf, 0, e.gguf.length() - 5) + ".mkt1"
     } else { "" }
-    let tokenizer = load_tokenizer(tk_path, 400000000)
-    let cap = spec_capability_for_path(e.gidx)
-    let forward_ready = cap.ok && cap.missing_nodes.length() == 0
+  } else if e.snapshot.length() > 4 {
+    substring_compat(e.snapshot, 0, e.snapshot.length() - 4) + ".mkt1"
+  } else { "" }
+  let tokenizer = load_tokenizer(tk_path, 400000000)
+  let cap = spec_capability_for_path(weights_path)
+  let forward_ready = if use_gidx {
+    cap.ok && cap.missing_nodes.length() == 0
+  } else {
+    true
+  }
+  let gidx = if use_gidx { e.gidx } else { "" }
+  let full_stack = !use_gidx
+  if use_gidx {
     println("MODEL: wake key=\{e.key} gidx=\{e.gidx} layers=\{e.layers} " +
             "tree=\{cap.tree_path} tokenizer.kind=\{tokenizer_kind_name(tokenizer.kind)} " +
             "tokenizer.ok=\{tokenizer.ok} forward_ready=\{forward_ready}")
     if !forward_ready {
       for n in cap.missing_nodes { println("PLAN: missing " + n) }
     }
-    Some({
-      entry: e, cfg, runtime, tokenizer, gidx: e.gidx, full_stack: false,
-      forward_ready, tree_path: cap.tree_path, capability: cap.capability,
-      missing_nodes: cap.missing_nodes,
-    })
   } else {
-    if !e.snapshot_ready || e.snapshot.length() == 0 { return None }
-    @env.set_env_var("MOONKUDA_WEIGHTS", e.snapshot)
-    @env.set_env_var("MOONKUDA_MODEL", e.key)
-    reset_active_snapshot()
-    let cfg = make_config(e.key, e.label, e.arch, e.dim, e.ffn,
-      e.n_heads, e.n_kv_heads, e.head_dim, e.layers, e.full_attn, 0.000001)
-    let runtime = service_runtime(32, 12345UL)
-    let tk_path = if e.snapshot.length() > 4 {
-      substring_compat(e.snapshot, 0, e.snapshot.length() - 4) + ".mkt1"
-    } else { "" }
-    let tokenizer = load_tokenizer(tk_path, 400000000)
-    let cap = spec_capability_for_path(e.snapshot)
     println("MODEL: wake key=\{e.key} snapshot=\{e.snapshot} " +
             "tree=\{cap.tree_path} tokenizer.kind=\{tokenizer_kind_name(tokenizer.kind)} " +
             "tokenizer.ok=\{tokenizer.ok}")
-    Some({
-      entry: e, cfg, runtime, tokenizer, gidx: "", full_stack: true,
-      forward_ready: true, tree_path: cap.tree_path,
-      capability: cap.capability, missing_nodes: cap.missing_nodes,
-    })
   }
+  Some({
+    entry: e, cfg, runtime, tokenizer, gidx, full_stack,
+    forward_ready, tree_path: cap.tree_path, capability: cap.capability,
+    missing_nodes: cap.missing_nodes,
+  })
 }
 
 ///| Wake one ready catalog entry. Called on demand by the HTTP layer,
@@ -95,8 +93,8 @@ pub fn bind_entry(e : ModelEntry) -> BoundModel? {
   bind_model(e, false)
 }
 
-///| Compatibility alias: force the GIDX-backed path for entries carrying an
-///| index even when a snapshot is also present.
+///| Compatibility alias (legacy callers only): force the GIDX-backed path for
+///| entries carrying an index even when a snapshot is also present.
 pub fn bind_gidx_entry(e : ModelEntry) -> BoundModel? {
   if e.gidx.length() == 0 { return None }
   bind_model(e, true)

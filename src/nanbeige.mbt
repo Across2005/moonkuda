@@ -17,7 +17,11 @@ pub struct NbConfig {
 ///| prefix checks remain in the runtime path.
 pub fn nb_config_for(snap : LazySnapshot) -> NbConfig? {
   guard build_model_spec(snap) is Ok(spec) else { return None }
-  if spec.arch_id != "nanbeige" { return None }
+  let dense_ffn = match spec.ffn {
+    @engine.FfnSpec::Dense(_) => true
+    _ => false
+  }
+  if !dense_ffn { return None }
   match spec.schedule {
     @engine.ScheduleSpec::Looped(l) =>
       Some({

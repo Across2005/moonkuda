@@ -9,6 +9,17 @@ Set-Location $Root
 function Section($n) { ""; "=== $n ===" }
 $failed = 0
 
+Section "stage 0: L42 static rules"
+$py = Get-Command python -ErrorAction SilentlyContinue
+if ($py) {
+  & python (Join-Path $PSScriptRoot 'check_l42_rules.py')
+  if ($LASTEXITCODE -ne 0) { "STAGE-FAIL: L42 rules exit=$LASTEXITCODE"; $failed++ }
+  else { "STAGE-OK: L42 rules" }
+} else {
+  "STAGE-FAIL: python not found (required for L42 static rules)"
+  $failed++
+}
+
 Section "stage 1/4: warning gate (check --deny-warn + tests)"
 & pwsh (Join-Path $PSScriptRoot 'verify_warnings.ps1') -SkipSelfTest:$SkipSelfTest
 if ($LASTEXITCODE -ne 0) { "STAGE-FAIL: warning gate exit=$LASTEXITCODE"; $failed++ }

@@ -1,11 +1,12 @@
 # L42 — MoonKUDA 树状兼容引擎设计规划
 
 日期：2026-12-18
-状态：**Phase 2 已落地**（Part 0/1：ModelSpec schema v1 + sidecar + WeightStore 壳层；
+状态：**Phase 3 已落地**（Part 0/1：ModelSpec schema v1 + sidecar + WeightStore 壳层；
 Part 2：统一 Host Runner 覆盖 Uniform/Hybrid/Looped 调度并通过 nanbeige/qwen35 双跑对拍；
-旧 per-arch host 入口保留为兼容 alias，设备优化路径不变）
-基线：`5556021` → `91cff4b` → `b0ef99f` → `7d91112`（接入 → 规划 → Phase 0/1/2；
-当前 156/156 测试）
+Part 3：ExecPolicy/ExecutionPlan 壳层接入 qwen4exp/hy_v3/gemma4，环境开关迁入 policy，
+旧 per-arch 入口与设备内核保留为兼容路径）
+基线：`5556021` → `91cff4b` → `b0ef99f` → `7d91112` → `9906ffc`（接入 → 规划 → Phase 0/1/2）；
+Phase 3 记录见 §11；当前 158/158 测试
 
 ---
 
@@ -547,3 +548,23 @@ schema 校验成功/失败路径）；总测试 153/153。下一阶段（Phase 1
 
 下一阶段（Phase 3）：把统一 `ExecutionPlan`/`ExecPolicy` 与 `WeightStore` 接入设备快速路径
 （qwen4exp / hy_v3 / gemma4），先以 adapter 切换并保持 `q4full`/`hyfull`/`gfull` 数值基线与环境开关。
+
+---
+
+## 11. Phase 3 落地记录（2026-12-18）
+
+| 交付 | 位置 |
+|---|---|
+| `ExecPolicy`（target/residency/batch/aux/prefetch/tier0/delta_gpu/vocab_chunk）、`ExecutionPlan`/`LayerPlan`/`StateLayout`/`OpImpl`；`exec_policy_from_env` / `execution_plan_build` / `execution_plan_summary` | `src/exec_policy.mbt` |
+| qwen4exp 快速路径环境开关迁入 `ExecPolicy`：`q4_forward_build_with_policy`，`q4_forward_build` 保留为 env 包装；`q4_gpu_init(f.policy)`、`q4_forward_ensure_gpu`、delta GPU 判定读取 policy | `src/qwen4_forward.mbt` |
+| hy_v3 / gemma4 CLI 入口改用 `WeightStore` 打开 GIDX 并打印 `PLAN:`（纯壳层，不改变数值/内核） | `src/hy_v3.mbt`、`src/full_forward.mbt` |
+| 证据日志（含 `PLAN:` 行、q4full/hyfull/gfull 基线与双 selfcheck） | `docs/evidence/l42-phase3-exec-policy-2026-12-18.log` |
+
+要点：
+
+- 默认 `ExecPolicy`（env 未设置）保持原 qwen4 快速路径语义：batch/aux/prefetch/tier0/delta_gpu 全开，residency=tiered；`MOONKUDA_Q4_*=0` 映射到对应 false（tier0=false 时 residency=stream_layer）。
+- `execution_plan_build` 仅把 ModelSpec+policy 投影为 `LayerPlan`（Uniform/Hybrid/Looped 展开、physical_layer/loop_idx/slot）与 `StateLayout`（kv_slots/recurrent_slots/loops/delta_gpu）；当前阶段不分配设备内存、不切换内核。
+- 基线一致：qwen4exp token1 `rms=1.8035543 top10=[1,220,13,63,332,487,83,294,2,510]`，token2 `rms=1.855236`；hy_v3 token1 top10 `[34,32,42,50,44,628,35,51,37,54]`；gemma4 token1 top10 `[146672,12023,87578,91966,28943,45379,150994,12799,123202,104751]`。
+- 测试：新增 `L42 ExecPolicy` 与 `L42 ExecutionPlan` 两项，总测试 **158/158**；`moon check --deny-warn` / `moon build` 通过；qwen4exp/hy-mt3 selfcheck PASS。
+
+下一阶段（Phase 4）：service/catalog/workbench/selfcheck/tokenizer 收敛到统一 ModelRunner/WeightStore/Tokenizer；Phase 5 清理 per-arch 循环并加防回归检查（核心层禁止 `arch ==` / model_key 前缀）。

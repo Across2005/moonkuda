@@ -629,11 +629,16 @@ pub fn run_hyv3_layerdump(gidx_path : String, tok : Int) -> Bool {
 ///| Full 48-layer hy_v3 forward on raw GGUF weights, then top-k logits.
 pub fn run_hyv3_full_forward(gidx_path : String, tok : Int) -> Bool {
   println("=== MoonKUDA hy_v3 full forward (direct GGUF, 48 layers) ===")
-  let so = load_gguf_direct(gidx_path)
-  guard so is Some(snap) else { println("HYFULL: cannot load GIDX"); return false }
+  let store_opt = weight_store_new(gidx_path)
+  guard store_opt is Some(store) else { println("HYFULL: cannot load GIDX"); return false }
+  let snap = store.snapshot()
   println("MODEL: arch=\{snap.arch} layers=\{snap.layers} dim=\{snap.dim} " +
           "heads=\{snap.n_heads}/\{snap.n_kv} hd=\{snap.head_dim} " +
           "experts=\{snap.expert_count}/\{snap.expert_used} vocab=\{snap.vocab}")
+  if !exec_plan_print_for_snapshot(snap, exec_policy_host()) {
+    println("HYFULL: FAIL (exec plan)")
+    return false
+  }
 
   let t0 = @ffi.moonku_time_ms()
   let fo = hyv3_forward(snap, tok)

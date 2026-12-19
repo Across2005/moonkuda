@@ -352,10 +352,15 @@ pub fn gguf_lm_head(snap : LazySnapshot, hidden : Array[Float], top_n : Int) -> 
 ///| Full 30-layer gemma4 forward on raw GGUF weights, then top-k logits.
 pub fn run_gguf_full_forward(gidx_path : String, tok : Int) -> Bool {
   println("=== MoonKUDA gemma4 full forward (direct GGUF, 30 layers) ===")
-  let snap_opt = load_gguf_direct(gidx_path)
-  guard snap_opt is Some(snap) else { println("FULL: cannot load GIDX"); return false }
+  let store_opt = weight_store_new(gidx_path)
+  guard store_opt is Some(store) else { println("FULL: cannot load GIDX"); return false }
+  let snap = store.snapshot()
   println("MODEL: dim=\{snap.dim} layers=\{snap.layers} heads=\{snap.n_heads}/\{snap.n_kv} " +
           "hd=\{snap.head_dim} experts=\{snap.expert_count}/\{snap.expert_used} vocab=\{snap.vocab}")
+  if !exec_plan_print_for_snapshot(snap, exec_policy_host()) {
+    println("FULL: FAIL (exec plan)")
+    return false
+  }
 
   let h_opt = gguf_emb_token(snap, tok)
   guard h_opt is Some(h0) else { println("FULL: cannot read embedding"); return false }

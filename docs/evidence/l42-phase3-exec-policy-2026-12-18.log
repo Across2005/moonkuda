@@ -1,0 +1,111 @@
+L42 Phase 3 execution policy / plan shell evidence (2026-12-18)
+
+$ moon check --target native --deny-warn  -> exit 0
+$ moon build --target native              -> exit 0
+$ moon test --target native               -> Total tests: 158, passed: 158, failed: 0.
+  new tests: L42 ExecPolicy: env switches map to policy fields;
+             L42 ExecutionPlan: tiny nanbeige plan expands looped slots
+  baseline cache: qwen4exp/hy_v3/gemma4 env reads removed from forward code;
+                  policy flags now come from ExecPolicy via q4_forward_build_with_policy.
+
+Baseline / selfcheck outputs (q4full vs prior baseline: token1 rms=1.8035543,
+top10=[1,220,13,63,332,487,83,294,2,510]; token2 rms=1.855236):
+
+$ moonkuda q4full docs/evidence/moonkuda/weights/qwen4-exp.gidx 1
+=== MoonKUDA qwen4 full forward (FP32, 40 trunk layers) ===
+MODEL: arch=qwen4exp trunk=40 dim=2048 experts=256/8 vocab=248320 ple=1 kpool=4 gpu=true
+PLAN: arch=qwen4exp tree=decoder/hybrid/moe/qwen4exp layers=40 kv_slots=10 recurrent_slots=30 loops=1 state_delta_gpu=true ops=gpu_ptx target=gpu_ptx residency=tiered batch=true aux=true prefetch=true tier0=true delta_gpu=true vocab_chunk=8192
+Q4 PROFILE: calls=1435 fused=1395 syncs=725 bytes=13234077696 ms_fused=184 ms_raw=0 ms_dequant=0 ms_copy=55 ms_launch=26 ms_read=8 ms_sync=64 ms_unpack=30 tier0_mb=1464 t0_hits=475 pref_hits=0 pref_misses=0 exp_hits=960 exp_misses=0 ms_wait=151
+Q4 PHASES: embed=4 ple=46 hc=137 attn=21 ssm=114 moe=509 lm=15
+Q4 LAYER-RMS: l0=0.052430432 l4=0.075311825 l8=0.1228606 l12=0.27394354 l16=0.30349144 l20=0.30676827 l24=0.35452902 l28=0.45594215 l32=0.5758168 l36=1.0736771 l39=1.2254219
+Q4 HIDDEN: finite=true rms=1.8035543 top10=[1, 220, 13, 63, 332, 487, 83, 294, 2, 510]
+Q4 FULL: PASS ms=844
+
+exit=0
+$ moonkuda q4full docs/evidence/moonkuda/weights/qwen4-exp.gidx 2
+=== MoonKUDA qwen4 full forward (FP32, 40 trunk layers) ===
+MODEL: arch=qwen4exp trunk=40 dim=2048 experts=256/8 vocab=248320 ple=1 kpool=4 gpu=true
+PLAN: arch=qwen4exp tree=decoder/hybrid/moe/qwen4exp layers=40 kv_slots=10 recurrent_slots=30 loops=1 state_delta_gpu=true ops=gpu_ptx target=gpu_ptx residency=tiered batch=true aux=true prefetch=true tier0=true delta_gpu=true vocab_chunk=8192
+Q4 PROFILE: calls=1435 fused=1395 syncs=725 bytes=13234077696 ms_fused=187 ms_raw=0 ms_dequant=0 ms_copy=51 ms_launch=29 ms_read=10 ms_sync=64 ms_unpack=32 tier0_mb=1464 t0_hits=475 pref_hits=0 pref_misses=0 exp_hits=960 exp_misses=0 ms_wait=77
+Q4 PHASES: embed=0 ple=5 hc=95 attn=27 ssm=101 moe=379 lm=19
+Q4 LAYER-RMS: l0=0.08118501 l4=0.2737782 l8=0.31758615 l12=0.48087877 l16=0.50362647 l20=0.5123482 l24=0.5431954 l28=0.5958394 l32=3.0519347 l36=2.9112444 l39=3.0297608
+Q4 HIDDEN: finite=true rms=1.855236 top10=[12, 198, 6, 2, 11668, 504, 19, 24, 41982, 46701]
+Q4 FULL: PASS ms=641
+
+exit=0
+$ moonkuda hyfull docs/evidence/moonkuda/weights/hy-mt3.gidx 1
+=== MoonKUDA hy_v3 full forward (direct GGUF, 48 layers) ===
+MODEL: arch=hy_v3 layers=48 dim=2048 heads=32/4 hd=128 experts=128/8 vocab=120832
+PLAN: arch=hy_v3 tree=decoder/uniform/moe/hy_v3 layers=48 kv_slots=48 recurrent_slots=0 loops=1 state_delta_gpu=false ops=host target=cpu_host residency=stream_layer batch=false aux=false prefetch=false tier0=false delta_gpu=false vocab_chunk=8192
+LAYER RMS (every 6): [
+  0.048837468,
+  11.079064,
+  11.301964,
+  11.771877,
+  12.475838,
+  13.33272,
+  13.356835,
+  13.311717,
+  25.456217,
+]
+LAYERS: 48 done in 49141 ms
+FINAL HIDDEN: dim=2048 min=-18.344585 max=21.228745 finite=true
+TOP-10 TOKENS: [34, 32, 42, 50, 44, 628, 35, 51, 37, 54]
+LM HEAD: 15562 ms
+
+exit=0
+$ moonkuda gfull docs/evidence/moonkuda/weights/gemma4moe.gidx 1
+=== MoonKUDA gemma4 full forward (direct GGUF, 30 layers) ===
+MODEL: dim=2816 layers=30 heads=16/8 hd=256 experts=128/8 vocab=262144
+PLAN: arch=gemma4 tree=decoder/uniform/moe/gemma4 layers=30 kv_slots=30 recurrent_slots=0 loops=1 state_delta_gpu=false ops=host target=cpu_host residency=stream_layer batch=false aux=false prefetch=false tier0=false delta_gpu=false vocab_chunk=8192
+LAYER RMS (every 5): [
+  0.98142684,
+  2.2272236,
+  3.0740077,
+  3.581886,
+  4.1058517,
+  4.5885134,
+  4.853697,
+]
+LAYERS: 30 done in 28610 ms
+FINAL HIDDEN: dim=2816 min=-1046.038 max=1095.8816 finite=true
+TOP-10 TOKENS: [
+  146672,
+  12023,
+  87578,
+  91966,
+  28943,
+  45379,
+  150994,
+  12799,
+  123202,
+  104751,
+]
+LM HEAD: 9531 ms
+
+exit=0
+$ moonkuda selfcheck docs/evidence/moonkuda/weights/qwen4-exp.gidx
+=== MoonKUDA self-consistency contract ===
+SC C1-META: PASS | arch=qwen4exp layers=41 dim=2048 heads=16/2 vocab=248320 experts=256/8
+SC C1-HCPLE: PASS | hc=4/256 ple_layer=1 ngram=3 k=4 heads=16 offs=16 mult=3
+SC C2-DIMS: PASS | emb=true attn3=true exps=true rope=true(32*2=64/head256) idx=true ssm=true ple=true
+SC C3-REPLAY: PASS | elems=1048576 bit_identical=true finite=true nonzero=1048576
+SC C4-ROUTE: PASS | top-8 finite=true distinct=true sumA=1 sumB=1 expertsA=[32, 210, 54, 99, 241, 102, 141, 246]
+SC C5-FORWARD: PASS | tokenA finite=true rms=1.8035543 tokenB finite=true rms=1.855236 split=true
+SELF-CONTRACT: PASS
+SELFCHECK: PASS
+
+exit=0
+$ moonkuda selfcheck docs/evidence/moonkuda/weights/hy-mt3.gidx
+=== MoonKUDA self-consistency contract ===
+SC C1-META: PASS | arch=hy_v3 layers=48 dim=2048 heads=32/4 vocab=120832 experts=128/8
+SC C1-TENSORS: PASS | hy_v3 required tensors missing=0
+SC C2-DIMS: PASS | emb=[dim,vocab] q/k inner=dim gate_exps=[dim,ffn_exp,E] checked
+SC C3-REPLAY: PASS | elems=1572864 bit_identical=true finite=true nonzero=1572816
+SC C4-ROUTE: PASS | top-8 finite=true distinct=true expertsA=[34, 65, 73, 10, 82, 23, 112, 42]
+SC C5-FORWARD: PASS | tokenA finite=true rms=25.456217 tokenB finite=true rms=22.298428 split=true
+SELF-CONTRACT: PASS
+SELFCHECK: PASS
+
+exit=0
+PHASE3: PASS

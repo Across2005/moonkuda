@@ -21,6 +21,7 @@ pub struct Q4Forward {
   kpool : Int
   batch : Bool
   aux : Bool
+  policy : ExecPolicy
   mut gpu : Q4Gpu?
 }
 
@@ -122,7 +123,7 @@ struct Q4Gpu {
   mut t0_hits : Int
 }
 
-fn q4_gpu_init() -> Q4Gpu? {
+fn q4_gpu_init(policy : ExecPolicy) -> Q4Gpu? {
   match @engine.transport_init() {
     Err(_) => return None
     Ok(_) => ()
@@ -279,13 +280,13 @@ fn q4_gpu_init() -> Q4Gpu? {
     ignore(@engine.dev_free(y_dev)); ignore(@engine.dev_free(tab_dev))
     return None
   }
-  let delta_k = match @env.get_env_var("MOONKUDA_Q4_DELTA_GPU") {
-    Some("0") => None
-    _ =>
-      match @engine.load_kernel(@engine.PTX_Q4_DELTA_STEP, "q4_delta_step") {
-        Ok(k) => Some(k)
-        Err(_) => None
-      }
+  let delta_k = if policy.delta_gpu {
+    match @engine.load_kernel(@engine.PTX_Q4_DELTA_STEP, "q4_delta_step") {
+      Ok(k) => Some(k)
+      Err(_) => None
+    }
+  } else {
+    None
   }
   let hc_mix_k = match @engine.load_kernel(@engine.PTX_Q4_HC_MIX, "q4_hc_mix") {
     Ok(k) => Some(k)
@@ -1564,8 +1565,9 @@ fn q4_ple_table_for(snap : LazySnapshot) -> Q4PleTable? {
 
 // ---- config / state ----
 
-pub fn q4_forward_build(gidx_path : String, ctx_cap : Int)
-                        -> Result[Q4Forward, String] {
+pub fn q4_forward_build_with_policy(gidx_path : String, ctx_cap : Int,
+                                    policy : ExecPolicy)
+                                    -> Result[Q4Forward, String] {
   if ctx_cap < 1 { return Err("Q4: ctx_cap must be >= 1") }
   let snap = match load_gguf_direct(gidx_path) {
     Some(s) => s
@@ -1608,14 +1610,6 @@ pub fn q4_forward_build(gidx_path : String, ctx_cap : Int)
   } else {
     None
   }
-  let batch_on = match @env.get_env_var("MOONKUDA_Q4_BATCH") {
-    Some("0") => false
-    _ => true
-  }
-  let aux_on = match @env.get_env_var("MOONKUDA_Q4_AUX") {
-    Some("0") => false
-    _ => true
-  }
   // GPU context and Tier0/prefetch attachment are lazy (on first state/token)
   // so config/router tests and metadata-only callers do not allocate ~1.5 GB
   // of device memory.
@@ -1625,23 +1619,23 @@ pub fn q4_forward_build(gidx_path : String, ctx_cap : Int)
     trunk_layers: trunk,
     attn_layers,
     kpool: 4,
-    batch: batch_on,
-    aux: aux_on,
+    batch: policy.batch,
+    aux: policy.aux,
+    policy,
     gpu: None,
   })
 }
 
+pub fn q4_forward_build(gidx_path : String, ctx_cap : Int)
+                        -> Result[Q4Forward, String] {
+  q4_forward_build_with_policy(gidx_path, ctx_cap, exec_policy_from_env())
+}
+
 fn q4_forward_ensure_gpu(f : Q4Forward) -> Unit {
   if f.gpu is Some(_) { return }
-  let gpu = q4_gpu_init()
-  let pref_on = match @env.get_env_var("MOONKUDA_Q4_PREFETCH") {
-    Some("0") => false
-    _ => true
-  }
-  let tier0_on = match @env.get_env_var("MOONKUDA_Q4_TIER0") {
-    Some("0") => false
-    _ => true
-  }
+  let gpu = q4_gpu_init(f.policy)
+  let pref_on = f.policy.prefetch
+  let tier0_on = f.policy.tier0
   if pref_on || tier0_on {
     match gpu {
       Some(g) => {
@@ -1678,16 +1672,20 @@ pub fn q4_state_new(f : Q4Forward, ctx_cap : Int) -> Q4State {
   let delta_dev : Array[UInt64] = []
   // L39 T4: device-resident delta state when the GPU delta kernel is loaded
   // and the geometry matches its transposed [head][i][j] layout.
-  let delta_gpu_geom = match f.gpu {
-    Some(g) =>
-      g.delta_k is Some(_) &&
-      sdim > 0 && sdim <= 1024 &&
-      hv > 0 && snap.ssm_inner % hv == 0 &&
-      snap.ssm_inner / hv == sdim &&
-      2 * hk * sdim + snap.ssm_inner <= g.max_x &&
-      256 + snap.ssm_inner <= g.max_y &&
-      2 * hv + 1 <= 256
-    None => false
+  let delta_gpu_geom = if !f.policy.delta_gpu {
+    false
+  } else {
+    match f.gpu {
+      Some(g) =>
+        g.delta_k is Some(_) &&
+        sdim > 0 && sdim <= 1024 &&
+        hv > 0 && snap.ssm_inner % hv == 0 &&
+        snap.ssm_inner / hv == sdim &&
+        2 * hk * sdim + snap.ssm_inner <= g.max_x &&
+        256 + snap.ssm_inner <= g.max_y &&
+        2 * hv + 1 <= 256
+      None => false
+    }
   }
   let mut delta_gpu = delta_gpu_geom
   let delta_bytes = (hv * sdim * sdim * 4).to_int64()
@@ -2633,6 +2631,11 @@ pub fn run_q4_full_forward(gidx_path : String, tok : Int) -> Bool {
   println("MODEL: arch=\{f.snap.arch} trunk=\{f.trunk_layers} dim=\{f.snap.dim} " +
           "experts=\{f.snap.expert_count}/\{f.snap.expert_used} vocab=\{f.snap.vocab} " +
           "ple=\{f.snap.ple_layer} kpool=\{f.kpool} gpu=\{f.gpu is Some(_)}")
+  if !exec_plan_print_for_snapshot(f.snap, f.policy) {
+    println("Q4 FULL: FAIL (exec plan)")
+    q4_forward_free(f)
+    return false
+  }
   let st = q4_state_new(f, 8)
   let t0 = @ffi.moonku_time_ms()
   let res = match q4_forward_token(f, st, tok) {

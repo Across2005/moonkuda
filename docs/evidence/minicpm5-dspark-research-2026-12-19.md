@@ -110,10 +110,15 @@ BF16 矩阵逐元素走通用反量化函数。
   Draft 块约 10–15 s）。
 - GPU 路径（2026-12-19 新增）：`src/engine/minicpm5_dev.mbt` + `src/engine/dspark_dev.mbt`
   实现 target Tier0 常驻 + WeightPlane 专家流式，draft 5 层/上下文 KV/7-token 块/
-  Markov 链设备执行，CLI 为 `m5gpu` / `m5dsparkgpu`；RTX 5060 8 GB 上 8-token
-  `m5dsparkgpu` 生成 8.9 s，逐 cycle 与主机日志一致（证据
-  `docs/evidence/l44-minicpm5-dspark-gpu-2026-12-19.log`）。仍无批量验证、服务接入
-  或置信度调度器。
+  Markov 链设备执行，CLI 为 `m5gpu` / `m5dsparkgpu`；初版 8-token 生成 8.9 s，
+  逐 cycle 与主机日志一致。随后加入 early-stop 验证（首个 draft 不匹配即停止验证、
+  尾部直接 target 前向、draft 上传后重算 target Tier1 预算以适配 8 GB 显存）与 CLI
+  可选 `p_min`；32-token 与纯 target 都是 36 次 target forward、输出逐 token 一致，
+  gen 11.70–11.94 s vs 纯 target 11.20–11.33 s（仅慢约 3–5%，未净加速）。
+  证据见 `docs/evidence/l44-minicpm5-dspark-gpu-2026-12-19.log` 与
+  `docs/evidence/l44-minicpm5-dspark-gpu-early-stop-2026-12-19.log`。仍无批量验证、
+  服务接入或置信度调度器；顺序单 token 验证上限为 1 token/forward，
+  净加速需要批量验证。
 - `sample_from_anchor=false`（SpecForge 奖励锚点槽）格式尚未处理；MiniCPM5
   检查点为 `sample_from_anchor=true`。
 - 数值跨实现（对 llama.cpp/DeepSpec）逐张量对拍尚未做；本轮验证为：

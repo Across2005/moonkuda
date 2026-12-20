@@ -252,6 +252,17 @@ pub fn m5_dspark_gpu_build(target_path : String, draft_path : String,
   let vf = match m5_alloc_zero((block_size + 1) * feat_dim, stream) {
     Ok(x)=>x; Err(e)=>return Err(e)
   }
+  // Draft weights are Tier-0 resident (~858 MB). Recompute the target expert
+  // cache budget from the free VRAM left after draft + draft scratch uploads
+  // so the target tier-1 cache never overcommits the 8 GB device.
+  let gf = FixedArray::make(1, 0UL)
+  let gt = FixedArray::make(1, 0UL)
+  if mem_get_info(gf, gt) == 0 {
+    let free64 = gf[0].reinterpret_as_int64()
+    let avail = if free64 > 536870912L { free64 - 536870912L } else { 0L }
+    let pool = if avail > 4200000000L { 4200000000L } else { avail }
+    plane_set_tier1_budget(target.plane, pool)
+  }
   Ok({
     target: target, draft_m: draft_m, draft_path: draft_path,
     fc: fcu.0, enc_norm: enc_norm.0, out_norm: out_norm.0,
@@ -568,18 +579,9 @@ pub fn m5_dspark_gpu_generate(f : M5DSparkGpu, prompt : Array[Int],
   let mut accepted_total = 0
   while out.length() < max_new {
     let remaining = max_new - out.length()
-    let max_drafts = if remaining < f.block_size { remaining } else { f.block_size }
-    let prop = match m5_dspark_gpu_propose(f, start, anchor, max_drafts, p_min) {
-      Ok(p) => p
-      Err(e) => return Err(e)
-    }
-    let n_draft = prop.tokens.length()
-    let verify_len = n_draft + 1
-    let next_ids : Array[Int] = []
-    for i in 0..<verify_len {
-      let tok = if i == 0 { anchor } else { prop.tokens[i - 1] }
-      let fslot = ptr_off(f.vf, i * f.feat_dim)
-      match m5_target_forward(target, tok, start + i, fslot) {
+    // Last remaining token: no draft block; a single target forward suffices.
+    if remaining == 1 {
+      match m5_target_forward(target, anchor, start, f.vf) {
         Ok(_) => ()
         Err(e) => return Err(e)
       }
@@ -588,16 +590,65 @@ pub fn m5_dspark_gpu_generate(f : M5DSparkGpu, prompt : Array[Int],
         Ok(t) => t
         Err(e) => return Err(e)
       }
-      next_ids.push(nt)
+      out.push(nt)
+      break
     }
+    // Reserve one slot for the target correction/reward token so a fully
+    // accepted block cannot overshoot max_new.
+    let budget = remaining - 1
+    let max_drafts = if budget < f.block_size { budget } else { f.block_size }
+    let prop = match m5_dspark_gpu_propose(f, start, anchor, max_drafts, p_min) {
+      Ok(p) => p
+      Err(e) => return Err(e)
+    }
+    let n_draft = prop.tokens.length()
+    // Early-stop verification: run target forwards until the first draft
+    // mismatch. Only the matched prefix and the correction token position
+    // are executed; rejected tails are never forwarded.
     let mut k = 0
-    while k < n_draft && next_ids[k] == prop.tokens[k] { k += 1 }
+    let mut next_token = 0
+    let mut matched = true
+    while k < n_draft && matched {
+      let tok = if k == 0 { anchor } else { prop.tokens[k - 1] }
+      let fslot = ptr_off(f.vf, k * f.feat_dim)
+      match m5_target_forward(target, tok, start + k, fslot) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+      target_forwards += 1
+      let nt = match m5_target_lmhead_argmax(target) {
+        Ok(t) => t
+        Err(e) => return Err(e)
+      }
+      if nt == prop.tokens[k] {
+        k += 1
+      } else {
+        next_token = nt
+        matched = false
+      }
+    }
+    if matched {
+      // All drafts accepted (or zero drafts): one bonus target forward yields
+      // the next anchor token at position start + k.
+      let bonus_tok = if k == 0 { anchor } else { prop.tokens[k - 1] }
+      let fslot = ptr_off(f.vf, k * f.feat_dim)
+      match m5_target_forward(target, bonus_tok, start + k, fslot) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+      target_forwards += 1
+      next_token = match m5_target_lmhead_argmax(target) {
+        Ok(t) => t
+        Err(e) => return Err(e)
+      }
+    }
     accepted_total += k
     for i in 0..<k { out.push(prop.tokens[i]) }
-    let next_token = next_ids[k]
     out.push(next_token)
     proposals += 1
     log.push(m5_dspark_cycle_log(proposals, start, prop.tokens, k, next_token))
+    // Features for positions start .. start+k were produced by the forwards
+    // above (anchor + accepted drafts); inject them into the draft context KV.
     for i in 0..<=k {
       let fslot = ptr_off(f.vf, i * f.feat_dim)
       match m5_draft_encode_inject_at(f, fslot, start + i) {

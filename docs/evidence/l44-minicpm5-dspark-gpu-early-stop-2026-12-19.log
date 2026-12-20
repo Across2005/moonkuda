@@ -1,0 +1,104 @@
+# L44 GPU DSpark early-stop verification optimization evidence (2026-12-19)
+
+Environment: Windows / i7-14650HX / RAM 15.7 GB / RTX 5060 Laptop 8 GB /
+E: NVMe, native debug build (`_build/native/debug/build/src/src.exe`),
+prompt ids `608,4894,304,6918,357` ("The capital of France is").
+
+Baseline prior state (initial GPU DSpark path):
+`docs/evidence/l44-minicpm5-dspark-gpu-2026-12-19.log`.
+That version always verified the full draft block: 8-token run used 28 target
+forwards (gen 8,609 ms), 32-token run used 76 target forwards (gen 20,031 ms),
+about 2.2-2.4x slower than target-only `m5gpu`.
+
+## Changes
+
+1. `src/engine/dspark_dev.mbt::m5_dspark_gpu_generate`
+   - Early-stop verification: stop target verification at the first draft
+     mismatch; rejected draft tails are never forwarded and their features are
+     never injected.
+   - Tail handling: when only one token remains, run one direct target forward
+     instead of a draft block; reserve one slot for the correction/reward token
+     (`max_drafts = min(remaining - 1, block_size)`) so an all-accepted block
+     cannot overshoot `max_new`.
+   - Target expert cache budget: after Tier-0 draft weights (~858 MB) and draft
+     scratch are uploaded, recompute the target WeightPlane Tier-1 budget from
+     the remaining free VRAM (free - 512 MiB, capped 4.2 GB) so the 8 GB device
+     does not overcommit target expert cache.
+2. `src/main.mbt`
+   - `parse_float_arg` and optional `p_min` CLI argument for `m5dspark` and
+     `m5dsparkgpu`:
+     `m5dsparkgpu <target.gidx> <draft.gidx> <ids> [max_new_tokens] [p_min]`.
+3. Host DSpark CLI (`m5dspark`) also accepts the optional `p_min`.
+
+## Correctness
+
+- 8-token tokens `[8181, 350, 220, 608, 4894, 304, 5505, 357]` identical to
+  target-only `m5gpu`.
+- 32-token sequence identical token-for-token to target-only `m5gpu`.
+- `p_min=0.5` and `p_min=0.8` produce the same 32-token sequence.
+
+## Benchmark after early stop
+
+Repeated alternating runs (each line is one process; build excluded from gen):
+
+  target-only m5gpu 8:   gen 4,047 ms / 3,828 ms  (12 target forwards)
+  m5dsparkgpu 8 pmin=0:  gen 4,234 ms / 4,109 ms  (12 target forwards, 3 proposals, 3 accepted)
+  target-only m5gpu 32:  gen 9,453 / 11,125 / 11,203 / 11,328 ms (36 forwards)
+  m5dsparkgpu 32 pmin=0: gen 12,172 / 12,031 / 11,938 / 11,703 ms (36 forwards, 9 proposals, 22 accepted)
+
+After Tier-1 budget recomputation, 32-token DSpark is ~3-5% slower than
+target-only (`11,703-11,938 ms` vs `11,203-11,328 ms` in the same session),
+versus 2.2x slower before early stop. Target forward count is now exactly the
+same as target-only: prompt 5 + (max_new - 1) = 36 for 32 tokens; 12 for 8
+tokens.
+
+### p_min observation (32 tokens, early stop)
+
+| p_min | proposals | accepted draft | target forwards | tokens | gen ms |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 0.0 | 9 | 22 | 36 | 32 (identical) | 11,594 |
+| 0.5 | 10 | 21 | 36 | 32 (identical) | 11,266 |
+| 0.8 | 14 | 17 | 36 | 32 (identical) | 11,438 |
+
+With sequential early-stop verification, `p_min` cannot reduce target forwards
+below one per committed token; it only changes cycle/proposal count and is
+therefore not a throughput lever by itself. It becomes useful together with
+batched verification, where shorter proposals reduce batch size.
+
+## Why DSpark is still not faster than target-only
+
+Current verification is sequential single-token target forward: every
+committed token still requires one full target forward, so the hard ceiling is
+1 token/forward = target-only throughput. Early stop removed the wasted
+forwarding of rejected tails and reached this ceiling; remaining 3-5% is draft
+block + encode/inject + cache-pressure overhead.
+
+## Batch verification evaluation (next phase)
+
+Per-token target active weight bytes are ~1.63 GB: routed MoE experts
+~882 MB (54%), static attention/dense/MoE-static/lmhead/embedding ~748 MB
+(46%). A batched target forward over B verify positions can read the static
+part once and pay routed-expert bytes per position:
+`cost_batch ≈ static + B * experts`.
+
+Measured acceptance on the 32-token prompt: 9 cycles, 62 drafts proposed,
+22 accepted; average committed tokens per cycle 3.44; B=8 at p_min=0.
+With expert fraction e≈0.54 and static fraction s≈0.46, cost_batch ≈ 4.78
+single-forward units for 3.44 committed tokens — still slower than sequential
+baseline (3.44 units). With `p_min=0.5`, average proposed length is ~2.7
+(B≈3.7) for 3.1 committed tokens: cost ≈ 0.46 + 3.7×0.54 ≈ 2.46 units, i.e.
+a potential ~1.2x speedup if static batching and expert union costs hold.
+Expert-route overlap across adjacent tokens can only improve this forecast.
+
+Required implementation:
+1. Batched/module-wide fused GEMV for Q4_K/Q6_K/BF16 (share weight reads across
+   B activation rows) for attention q/k/v/gate/output, layer-0 dense, MoE
+   router/shared expert, and LM head.
+2. Batched causal attention for B consecutive verify positions on target KV.
+3. Batched MoE routing: route B tokens, take union of selected experts per
+   layer, fetch each unique expert slice once, apply to every token that
+   selected it with that token's router weight and hidden state.
+4. Wire into DSpark verification with confidence-truncated proposal length
+   (p_min) and keep sequential early-stop as fallback for B=1 / small batches.
+
+This is a larger engine change; no batched path is implemented in this commit.

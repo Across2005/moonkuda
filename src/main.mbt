@@ -16,6 +16,29 @@ fn parse_int_arg(s : String) -> Int {
   if neg { -v } else { v }
 }
 
+///| Parse a non-negative decimal float argument such as p_min ("0.6").
+fn parse_float_arg(s : String) -> Float {
+  let mut whole : Float = 0.0
+  let mut frac : Float = 0.0
+  let mut div : Float = 1.0
+  let mut dot = false
+  for i in 0..<s.length() {
+    let c = s[i].to_int()
+    if c >= 48 && c <= 57 {
+      let d : Float = Float::from_int(c - 48)
+      if dot {
+        div = div * 10.0
+        frac = frac + d / div
+      } else {
+        whole = whole * 10.0 + d
+      }
+    } else if c == 46 {
+      dot = true
+    }
+  }
+  whole + frac
+}
+
 fn check(label : String, rc : Int) -> Unit {
   println("\{label}: rc=\{rc}")
 }
@@ -502,10 +525,11 @@ fn main {
     let dg = if args.length() > 3 { args[3] } else { "" }
     let ids = if args.length() > 4 { m5_parse_ids(args[4]) } else { [] }
     let maxnew = if args.length() > 5 { parse_int_arg(args[5]) } else { 4 }
+    let pmin = if args.length() > 6 { parse_float_arg(args[6]) } else { 0.0 }
     if tg.length() == 0 || dg.length() == 0 || ids.length() == 0 {
-      println("M5DSPARK: usage: moonkuda m5dspark <target.gidx> <draft.gidx> <id1,id2,...> [max_new_tokens]")
+      println("M5DSPARK: usage: moonkuda m5dspark <target.gidx> <draft.gidx> <id1,id2,...> [max_new_tokens] [p_min]")
     } else {
-      ignore(run_minicpm5_dspark(tg, dg, ids, maxnew, 0.0))
+      ignore(run_minicpm5_dspark(tg, dg, ids, maxnew, pmin))
     }
     return
   }
@@ -514,10 +538,11 @@ fn main {
     let dg = if args.length() > 3 { args[3] } else { "" }
     let ids = if args.length() > 4 { m5_parse_ids(args[4]) } else { [] }
     let maxnew = if args.length() > 5 { parse_int_arg(args[5]) } else { 8 }
+    let pmin = if args.length() > 6 { parse_float_arg(args[6]) } else { 0.0 }
     if tg.length() == 0 || dg.length() == 0 || ids.length() == 0 {
-      println("M5DSPARKGPU: usage: moonkuda m5dsparkgpu <target.gidx> <draft.gidx> <id1,id2,...> [max_new_tokens]")
+      println("M5DSPARKGPU: usage: moonkuda m5dsparkgpu <target.gidx> <draft.gidx> <id1,id2,...> [max_new_tokens] [p_min]")
     } else {
-      ignore(run_minicpm5_dspark_gpu(tg, dg, ids, maxnew, 0.0))
+      ignore(run_minicpm5_dspark_gpu(tg, dg, ids, maxnew, pmin))
     }
     return
   }

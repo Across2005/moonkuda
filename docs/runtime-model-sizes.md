@@ -339,11 +339,16 @@ fc+enc norm → draft 上下文 KV 注入 → 7-token 非因果块 → Markov �
 输出 [8181,350,220,608] 与无 draft 的 `m5prompt` 完全一致。
 GPU 原生路径 `m5gpu` / `m5dsparkgpu`（RTX 5060 Laptop 8 GB）：target
 Tier0 常驻 + WeightPlane 专家流式，draft 5 层/上下文 KV/Markov 链设备执行；
-`m5gpu` 4-token 首测 build 859 ms + gen 2,875 ms（复测 1,515 + 5,594 ms，随机器热态波动）；`m5dsparkgpu` 8-token
+`m5gpu` 4-token 首测 build 859 ms + gen 2,875 ms（复测 1,515 + 5,594 ms，随机器热态波动）；初版 `m5dsparkgpu` 8-token
 `" Paris.\n\nThe capital of Japan is"`，4 proposals / 4 accepted draft /
 28 target forwards，build 1,594 ms + gen 8,906 ms，逐 cycle draft 候选与主机
-日志完全一致。当前仍仅贪心验证（无概率拒绝采样/置信度调度器/服务接入）。详见
+日志完全一致。early-stop 验证 + 尾部优化 + draft 上传后重算 target Tier1 预算后，
+32-token 纯 target 与 DSpark 都是 36 次 target forward、输出完全一致，
+gen 11.20–11.33 s vs 11.70–11.94 s（DSpark 仅慢约 3–5%，尚未净加速；顺序单
+ token 验证上限为 1 token/forward，净加速需后续批量验证）。当前仍仅贪心验证
+（无概率拒绝采样/置信度调度器/服务接入）。详见
 `docs/evidence/l44-minicpm5-dspark-deploy-2026-12-19.log`、
-`docs/evidence/l44-minicpm5-dspark-spec-2026-12-19.log` 与
-`docs/evidence/l44-minicpm5-dspark-gpu-2026-12-19.log`；
+`docs/evidence/l44-minicpm5-dspark-spec-2026-12-19.log`、
+`docs/evidence/l44-minicpm5-dspark-gpu-2026-12-19.log` 与
+`docs/evidence/l44-minicpm5-dspark-gpu-early-stop-2026-12-19.log`；
 研究对齐记录见 `docs/evidence/minicpm5-dspark-research-2026-12-19.md`。

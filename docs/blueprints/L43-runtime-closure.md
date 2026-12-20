@@ -3,7 +3,7 @@
 日期：2026-12-19
 前置：L42 Phase 0–5（ModelSpec schema v1、WeightStore、Host Runner、ExecPolicy/ExecutionPlan、
 tokenizer 树、capability/workbench/selfcheck 收敛、静态防回归）
-状态：**Phase 0–1b 已落地**（ModelRunner 接入 hy_v3 device backend；Phase 2 待继续）
+状态：**Phase 0–2 已落地**（ModelRunner 接入 hy_v3 device backend；节点化自检完成；Phase 3 待继续）
 
 ---
 
@@ -231,3 +231,24 @@ Phase 1b（待继续）：为非 HostDecoder 后端补状态化 session（若需
 - `python tools/check_l42_rules.py` 0 违规。
 
 剩余 Phase 1b：通用状态化 session 对 SigmoidMoe/Qwen4Gpu 的 `prefill/step` 暴露，以及 bench/workbench 改用 ModelRunner。
+
+---
+
+## 10. Phase 2 落地记录（2026-12-19）
+
+| 交付 | 位置 |
+|---|---|
+| 节点化自检模块：`sc_roles_presence`（required role pattern 解析到实际张量）、`sc_role_dims`（emb/attn 内维、MoE 专家维（含 fused gate_up `[dim,2*ffn_exp,E]` 与转置 down `[ffn_exp,dim,E]`）、sectioned RoPE、indexer/ssm/ple 角色存在性）、`sc_node_hcple`、`sc_node_replay`、`sc_node_route` | `src/selfcheck_nodes.mbt` |
+| `selfcheck.mbt` 去模块分支：C1-C4 全部委托节点；C5 按 spec 特征选择 SigmoidMoe host 前向 / Q4Forward / skipped | `src/selfcheck.mbt` |
+| legacy resolver 角色修正：HyperConnection 用 `output_hc_norm.weight` 作为 OutputNorm 且不要求独立 `attn_norm`；融合 gate+up 专家用 `blk.*.ffn_gate_up_exps.weight` 且不再要求 `ffn_up_exps` | `src/model_spec.mbt` |
+| 重新生成并提交 `qwen4-exp.gidx.spec.json`、`gemma4moe.gidx.spec.json`（`hy-mt3.gidx.spec.json` 不变），三个 `specdump` 仍 `META: source=...spec.json` / PASS | `docs/evidence/moonkuda/weights/` |
+| 测试 `L43 selfcheck nodes: dense tiny fixture roles, dims, and node coverage`；证据日志 | `src/selfcheck_nodes.mbt`、`docs/evidence/l43-phase2-selfcheck-nodes-2026-12-19.log` |
+
+验收结果：
+
+- `moon check --target native --deny-warn` / `moon build --target native` 通过；`moon clean && moon test --target native --no-parallelize` **167/167**；
+- `selfcheck` 三个跟踪 GIDX 全部 `SELFCHECK: PASS`：qwen4exp `roles=27 missing=0` / `C1-HCPLE PASS` / `C4 delta_ssm` / `C5 split=true`；hy_v3 `roles=13 missing=0` / `C4 sigmoid`；gemma4 `roles=15 missing=0` / `C3 tensor=blk.0.ffn_gate_up_exps.weight`；
+- `python tools/check_l42_rules.py`：94 files / 29174 lines / field-guard 12 / 0 violations；
+- `selfcheck_nodes.mbt` 加入 field-guard，节点实现中无架构字符串分支。
+
+下一阶段（Phase 3）：冻结 legacy resolver 输入范围并清理 `model_configs.mbt` / per-arch CLI 别名，最终收敛为统一 `runmodel`/`run`。

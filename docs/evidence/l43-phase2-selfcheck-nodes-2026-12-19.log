@@ -1,0 +1,97 @@
+L43 Phase 2 node-based selfcheck evidence (2026-12-19)
+
+Scope:
+- src/selfcheck_nodes.mbt (new): spec-driven nodes
+  * sc_roles_presence: required RoleBinding patterns resolve to actual tensors
+  * sc_role_dims: token_embd/attn inner dims, MoE expert dims (including
+    fused gate_up [dim, 2*ffn_exp, E] and transposed down [ffn_exp, dim, E]),
+    sectioned RoPE, indexer/ssm/ple role presence
+  * sc_node_hcple: HyperConnection + PLE metadata/role node
+  * sc_node_replay: first MoE gate/up-gate expert slice read twice, bit-identical
+  * sc_node_route: DeltaSsm router (q4_route_layer) or sigmoid-MoE router
+    (hv_route); dense/other routers skipped
+- src/selfcheck.mbt: C1-C4 delegate to node helpers; no arch/model_key branches
+- src/model_spec.mbt legacy resolver role fixes:
+  * HyperConnection: OutputNorm pattern -> output_hc_norm.weight; omit the
+    standalone AttnNorm role (hc_attn_norm owns the pre-attn norm)
+  * fused MoE gate+up: FfnGateExps pattern -> blk.*.ffn_gate_up_exps.weight,
+    no FfnUpExps requirement
+  * regenerated qwen4-exp.gidx.spec.json and gemma4moe.gidx.spec.json
+    (hy-mt3.gidx.spec.json unchanged); all three specdump still PASS
+- new whitebox test: L43 selfcheck nodes: dense tiny fixture roles, dims, and node coverage
+
+Command outputs:
+
+$ moon check --target native --deny-warn
+exit=0
+
+$ moon build --target native
+exit=0
+
+$ moon clean && moon test --target native --no-parallelize
+L43 SELFCHECK NODES TINY: roles=12 missing=0 | emb=true qkv=true exps=true rope=true idx=true ssm=true ple=true
+Total tests: 167, passed: 167, failed: 0.
+exit=0
+
+$ python tools/check_l42_rules.py
+L42 RULES: scanned 94 source files / 29174 lines, field-guard files=12, violations=0
+L42 RULES: PASS
+exit=0
+
+$ specdump docs/evidence/moonkuda/weights/qwen4-exp.gidx
+META: source=docs/evidence/moonkuda/weights/qwen4-exp.gidx.spec.json
+TREE: decoder/hybrid/moe/qwen4exp
+SPEC: ... roles=35
+SPECDUMP: PASS
+
+$ specdump docs/evidence/moonkuda/weights/hy-mt3.gidx
+META: source=docs/evidence/moonkuda/weights/hy-mt3.gidx.spec.json
+TREE: decoder/uniform/moe/hy_v3
+SPEC: ... roles=19
+SPECDUMP: PASS
+
+$ specdump docs/evidence/moonkuda/weights/gemma4moe.gidx
+META: source=docs/evidence/moonkuda/weights/gemma4moe.gidx.spec.json
+TREE: decoder/uniform/moe/gemma4
+SPEC: ... roles=19
+SPECDUMP: PASS
+
+$ src.exe selfcheck docs/evidence/moonkuda/weights/qwen4-exp.gidx
+=== MoonKUDA self-consistency contract ===
+SC SPEC: PASS | tree=decoder/hybrid/moe/qwen4exp arch=qwen4exp tokenizer=gpt2_bpe
+SC C1-META: PASS | arch=qwen4exp layers=41 dim=2048 heads=16/2 vocab=248320 experts=256/8
+SC C1-TENSORS: PASS | roles=27 missing=0
+SC C1-HCPLE: PASS | hc=4/256 ple_layer=1 ngram=3 k=4 heads=16 offs=16 mult=3
+SC C2-DIMS: PASS | emb=true qkv=true exps=true rope=true idx=true ssm=true ple=true
+SC C3-REPLAY: PASS | tensor=blk.0.ffn_gate_exps.weight elems=1048576 bit_identical=true finite=true nonzero=1048576
+SC C4-ROUTE: PASS | router=delta_ssm top-8 finite=true distinct=true sumA=1 sumB=1 expertsA=[32, 210, 54, 99, 241, 102, 141, 246]
+SC C5-FORWARD: PASS | tokenA finite=true rms=1.8035543 tokenB finite=true rms=1.855236 split=true
+SELF-CONTRACT: PASS
+SELFCHECK: PASS
+exit=0
+
+$ src.exe selfcheck docs/evidence/moonkuda/weights/hy-mt3.gidx
+=== MoonKUDA self-consistency contract ===
+SC SPEC: PASS | tree=decoder/uniform/moe/hy_v3 arch=hy_v3 tokenizer=gpt2_bpe
+SC C1-META: PASS | arch=hy_v3 layers=48 dim=2048 heads=32/4 vocab=120832 experts=128/8
+SC C1-TENSORS: PASS | roles=13 missing=0
+SC C2-DIMS: PASS | emb=true qkv=true exps=true rope=true idx=true ssm=true ple=true
+SC C3-REPLAY: PASS | tensor=blk.1.ffn_gate_exps.weight elems=1572864 bit_identical=true finite=true nonzero=1572816
+SC C4-ROUTE: PASS | router=sigmoid top-8 finite=true distinct=true expertsA=[34, 65, 73, 10, 82, 23, 112, 42]
+SC C5-FORWARD: PASS | tokenA finite=true rms=25.456217 tokenB finite=true rms=22.298428 split=true
+SELF-CONTRACT: PASS
+SELFCHECK: PASS
+exit=0
+
+$ src.exe selfcheck docs/evidence/moonkuda/weights/gemma4moe.gidx
+=== MoonKUDA self-consistency contract ===
+SC SPEC: PASS | tree=decoder/uniform/moe/gemma4 arch=gemma4 tokenizer=gpt2_bpe
+SC C1-META: PASS | arch= layers=30 dim=2816 heads=16/8 vocab=262144 experts=128/8
+SC C1-TENSORS: PASS | roles=15 missing=0
+SC C2-DIMS: PASS | emb=true qkv=true exps=true rope=true idx=true ssm=true ple=true
+SC C3-REPLAY: PASS | tensor=blk.0.ffn_gate_up_exps.weight elems=3964928 bit_identical=true finite=true nonzero=3374397
+SC C4-ROUTE: PASS | skipped (router style not sigmoid-top-k)
+SC C5-FORWARD: PASS | skipped (arch forward not covered by selfcheck)
+SELF-CONTRACT: PASS
+SELFCHECK: PASS
+exit=0

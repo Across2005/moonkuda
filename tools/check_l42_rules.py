@@ -38,6 +38,7 @@ FIELD_GUARD_FILES = [
     "service.mbt",
     "server.mbt",
     "selfcheck.mbt",
+    "selfcheck_nodes.mbt",
     "spec_capability.mbt",
     "exec_policy.mbt",
     "host_runner.mbt",

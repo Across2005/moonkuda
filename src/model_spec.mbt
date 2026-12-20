@@ -99,7 +99,12 @@ fn spec_build_roles(snap : LazySnapshot, arch : String,
                     extras : @engine.ExtrasSpec, qkv : @engine.QkvLayout) -> Array[@engine.RoleBinding] {
   let roles : Array[@engine.RoleBinding] = []
   spec_role_add(roles, @engine.TokenEmbedding, "token_embd.weight", true)
-  spec_role_add(roles, @engine.OutputNorm, "output_norm.weight", true)
+  let output_norm_pattern = if spec_tensor_exists(snap, "output_hc_norm.weight") {
+    "output_hc_norm.weight"
+  } else {
+    "output_norm.weight"
+  }
+  spec_role_add(roles, @engine.OutputNorm, output_norm_pattern, true)
   if emb.has_lm_head_tensor {
     let lm_name = if spec_tensor_exists(snap, "lm_head.weight") {
       "lm_head.weight"
@@ -111,8 +116,16 @@ fn spec_build_roles(snap : LazySnapshot, arch : String,
   if extras.rope_freqs {
     spec_role_add(roles, @engine.RopeFreqs, "rope_freqs.weight", true)
   }
-  // Common attention / dense FFN roles.
-  spec_role_add(roles, @engine.AttnNorm, spec_layer_pattern("attn_norm.weight"), true)
+  // Common attention / dense FFN roles. HyperConnection architectures apply
+  // their pre-attention norm through hc_attn_norm (own role) instead of a
+  // standalone attn_norm tensor.
+  let has_hc = match residual {
+    @engine.ResidualSpec::HyperConnection(_) => true
+    _ => false
+  }
+  if !has_hc {
+    spec_role_add(roles, @engine.AttnNorm, spec_layer_pattern("attn_norm.weight"), true)
+  }
   if arch != "qwen35" && arch != "qwen4exp" {
     spec_role_add(roles, @engine.AttnQ, spec_layer_pattern("attn_q.weight"), true)
     spec_role_add(roles, @engine.AttnK, spec_layer_pattern("attn_k.weight"), true)
@@ -152,10 +165,16 @@ fn spec_build_roles(snap : LazySnapshot, arch : String,
         spec_role_add(roles, @engine.FfnGateInpShexp,
           spec_layer_pattern("ffn_gate_inp_shexp.weight"), false)
       }
-      spec_role_add(roles, @engine.FfnGateExps,
-        spec_layer_pattern("ffn_gate_exps.weight"), true)
-      spec_role_add(roles, @engine.FfnUpExps,
-        spec_layer_pattern("ffn_up_exps.weight"), true)
+      if spec_any_tensor_suffix(snap, "ffn_gate_up_exps.weight") {
+        // Fused gate+up expert projection (gemma4).
+        spec_role_add(roles, @engine.FfnGateExps,
+          spec_layer_pattern("ffn_gate_up_exps.weight"), true)
+      } else {
+        spec_role_add(roles, @engine.FfnGateExps,
+          spec_layer_pattern("ffn_gate_exps.weight"), true)
+        spec_role_add(roles, @engine.FfnUpExps,
+          spec_layer_pattern("ffn_up_exps.weight"), true)
+      }
       spec_role_add(roles, @engine.FfnDownExps,
         spec_layer_pattern("ffn_down_exps.weight"), true)
       if spec_any_tensor_suffix(snap, "ffn_gate_shexp.weight") {

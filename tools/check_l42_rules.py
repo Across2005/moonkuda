@@ -41,6 +41,7 @@ FIELD_GUARD_FILES = [
     "spec_capability.mbt",
     "exec_policy.mbt",
     "host_runner.mbt",
+    "model_runner.mbt",
     "catalog.mbt",
     "catalog_load.mbt",
     "workbench.mbt",

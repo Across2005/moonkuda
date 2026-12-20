@@ -3,7 +3,7 @@
 日期：2026-12-19
 前置：L42 Phase 0–5（ModelSpec schema v1、WeightStore、Host Runner、ExecPolicy/ExecutionPlan、
 tokenizer 树、capability/workbench/selfcheck 收敛、静态防回归）
-状态：**蓝图完成，Phase 0 已落地**（Phase 1 待开始）
+状态：**Phase 0–1a 已落地**（统一 ModelRunner facade 接入 service；Phase 1b/2 待继续）
 
 ---
 
@@ -190,3 +190,24 @@ source path (gidx/gguf/snapshot.bin)
 - `q4full qwen4-exp.gidx 1` 保持 `rms=1.8035543 top10=[1,220,13,63,332,487,83,294,2,510]`。
 
 下一阶段（Phase 1）：新增统一 `ModelRunner` facade 与 `RunnerBackend` 特征选择，先把 service 的 GIDX/snapshot 生成路径收敛到同一 runner API。
+
+---
+
+## 8. Phase 1a 落地记录（2026-12-19）
+
+| 交付 | 位置 |
+|---|---|
+| `ModelRunner` facade：`RunnerBackendKind::{HostDecoder, SigmoidMoe, Qwen4Gpu, Unsupported}`；特征选择、`generate_greedy`、HostDecoder `prefill/step/logits`、`service_ready`、`scope_name`、`missing_nodes` | `src/model_runner.mbt` |
+| 特征映射：HostDecoder = Dense + (Hybrid GDN 或 Uniform/Looped KvOnly)；SigmoidMoe = Uniform KvOnly Gqa Separate Standard Moe(router=sigmoid) 无 PLE；Qwen4Gpu = DeltaSsm + HyperConnection + Moe + PLE | `src/model_runner.mbt` |
+| service 收敛：`BoundModel` 持有 `ModelRunner`；`bind_model` 通过 `WeightStore + build_model_spec + model_runner_new` 构造；`run_completion_timed` 生成改为 `runner.generate_greedy`，不再直接分派 `full_generate_ids` / `hyv3_generate` | `src/service.mbt` |
+| 测试：HostDecoder tiny `[17,31]` + prefill/step/logits；hy_v3/gemma4 后端选择；qwen4exp 一 token greedy `[1]` | `src/model_runner.mbt` |
+| 证据日志（165/165、规则扫描、selfcheck/runnercheck 基线） | `docs/evidence/l43-phase1-model-runner-2026-12-19.log` |
+
+验收结果：
+
+- `moon check --deny-warn` / `moon build` 通过；`moon clean && moon test --target native --no-parallelize` **165/165**；
+- `python tools/check_l42_rules.py`：93 files / 28839 lines / field-guard 11 / 0 violations；
+- `selfcheck qwen4-exp.gidx` / `hy-mt3.gidx` PASS；`runnercheck nanbeige_tiny` / `qwen08b-full.bin` `maxdiff=0`；
+- qwen4exp 通过 ModelRunner Qwen4Gpu 后端完成 `[1] -> [1]` 一 token greedy（受 kpool=4 限制，service_ready=false）。
+
+Phase 1b（待继续）：为非 HostDecoder 后端补状态化 session（若需要交互式 prefill/step）、基于请求上下文的 qwen4exp service 准入，以及 bench/workbench 全部改用 ModelRunner。

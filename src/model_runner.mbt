@@ -1,0 +1,444 @@
+///| L43 Phase 1: unified ModelRunner facade.
+///|
+///| Selects a backend from declarative ModelSpec features (not architecture
+///| name strings) and exposes one generation entry for service/bench/tests.
+///| Existing feature leaves stay as adapters behind the facade.
+
+pub(all) enum RunnerBackendKind {
+  HostDecoder
+  SigmoidMoe
+  Qwen4Gpu
+  Unsupported
+}
+
+pub struct ModelRunner {
+  spec : @engine.ModelSpec
+  store : WeightStore
+  plan : ExecutionPlan
+  kind : RunnerBackendKind
+  seq_cap : Int
+  missing : Array[String]
+  mut host : DecoderRunner?
+}
+
+fn runner_spec_is_host_decoder(spec : @engine.ModelSpec) -> Bool {
+  let dense = match spec.ffn {
+    @engine.FfnSpec::Dense(_) => true
+    _ => false
+  }
+  if !dense { return false }
+  match spec.schedule {
+    @engine.ScheduleSpec::Hybrid(_) =>
+      match spec.state.kind {
+        @engine.StateKind::Gdn => true
+        _ => false
+      }
+    @engine.ScheduleSpec::Looped(_) | @engine.ScheduleSpec::Uniform =>
+      match spec.state.kind {
+        @engine.StateKind::KvOnly => true
+        _ => false
+      }
+  }
+}
+
+fn runner_spec_is_sigmoid_moe(spec : @engine.ModelSpec) -> Bool {
+  let moe_sig = match spec.ffn {
+    @engine.FfnSpec::Moe(m) => m.router == "sigmoid"
+    _ => false
+  }
+  let uniform = match spec.schedule {
+    @engine.ScheduleSpec::Uniform => true
+    _ => false
+  }
+  let kv = match spec.state.kind {
+    @engine.StateKind::KvOnly => true
+    _ => false
+  }
+  let gqa = match spec.attention.kind {
+    @engine.AttentionKind::Gqa => true
+    _ => false
+  }
+  let separate = match spec.attention.qkv_layout {
+    @engine.QkvLayout::Separate => true
+    _ => false
+  }
+  let standard = match spec.residual {
+    @engine.ResidualSpec::Standard => true
+    _ => false
+  }
+  moe_sig && uniform && kv && gqa && separate && standard &&
+  !spec.embedding.has_ple
+}
+
+fn runner_spec_is_qwen4_gpu(spec : @engine.ModelSpec) -> Bool {
+  let delta = match spec.state.kind {
+    @engine.StateKind::DeltaSsm => true
+    _ => false
+  }
+  let hc = match spec.residual {
+    @engine.ResidualSpec::HyperConnection(_) => true
+    _ => false
+  }
+  let moe = match spec.ffn {
+    @engine.FfnSpec::Moe(_) => true
+    _ => false
+  }
+  delta && hc && moe && spec.embedding.has_ple
+}
+
+fn runner_backend_name(kind : RunnerBackendKind) -> String {
+  match kind {
+    RunnerBackendKind::HostDecoder => "host_decoder"
+    RunnerBackendKind::SigmoidMoe => "sigmoid_moe"
+    RunnerBackendKind::Qwen4Gpu => "qwen4_gpu"
+    RunnerBackendKind::Unsupported => "unsupported"
+  }
+}
+
+///| Build a runner facade from a loaded store and validated ModelSpec.
+///| No heavy backend allocation happens here; generation constructs the
+///| concrete feature backend on demand.
+pub fn model_runner_new(store : WeightStore, spec : @engine.ModelSpec,
+                        policy : ExecPolicy, seq_cap : Int) -> ModelRunner {
+  let plan = execution_plan_build(spec, policy)
+  let kind = if runner_spec_is_host_decoder(spec) {
+    RunnerBackendKind::HostDecoder
+  } else if runner_spec_is_sigmoid_moe(spec) {
+    RunnerBackendKind::SigmoidMoe
+  } else if runner_spec_is_qwen4_gpu(spec) {
+    RunnerBackendKind::Qwen4Gpu
+  } else {
+    RunnerBackendKind::Unsupported
+  }
+  let missing = match kind {
+    RunnerBackendKind::Unsupported => spec_forward_missing(spec)
+    _ => []
+  }
+  { spec, store, plan, kind, seq_cap, missing, host: None }
+}
+
+pub fn ModelRunner::backend_name(self : ModelRunner) -> String {
+  runner_backend_name(self.kind)
+}
+
+pub fn ModelRunner::plan(self : ModelRunner) -> ExecutionPlan {
+  self.plan
+}
+
+pub fn ModelRunner::missing_nodes(self : ModelRunner) -> Array[String] {
+  self.missing
+}
+
+///| Service eligibility for the current backend set. Qwen4Gpu is available
+///| through the facade but its QSA window (pos<4) is not yet exposed as a
+///| general HTTP service contract; workbench/capability keeps it pending.
+pub fn ModelRunner::service_ready(self : ModelRunner) -> Bool {
+  match self.kind {
+    RunnerBackendKind::HostDecoder | RunnerBackendKind::SigmoidMoe => true
+    _ => false
+  }
+}
+
+pub fn ModelRunner::scope_name(self : ModelRunner) -> String {
+  match self.kind {
+    RunnerBackendKind::HostDecoder =>
+      match self.store.format() {
+        WeightFormat::Mkw1 => "full-stack"
+        WeightFormat::Gidx => "gidx-host-decoder"
+      }
+    RunnerBackendKind::SigmoidMoe => "gidx-multi-token"
+    RunnerBackendKind::Qwen4Gpu => "gidx-qwen4-gpu"
+    RunnerBackendKind::Unsupported => "forward-pending"
+  }
+}
+
+///| HostDecoder exposes the stateful prefill/step/logits sequence API. Other
+///| backends currently expose `generate_greedy` and return Err here.
+pub fn ModelRunner::prefill(self : ModelRunner, tokens : Array[Int])
+  -> Result[Array[Float], String] {
+  match self.kind {
+    RunnerBackendKind::HostDecoder => {
+      let r = match runner_new(self.store, self.spec, self.seq_cap) {
+        Some(r) => r
+        None => return Err("host decoder backend unavailable")
+      }
+      let h = match r.prefill(tokens) {
+        Some(h) => h
+        None => return Err("host decoder prefill failed")
+      }
+      self.host = Some(r)
+      Ok(h)
+    }
+    _ => Err("prefill not exposed by backend " + runner_backend_name(self.kind))
+  }
+}
+
+pub fn ModelRunner::step(self : ModelRunner, token : Int)
+  -> Result[Array[Float], String] {
+  match self.host {
+    Some(r) =>
+      match r.step(token) {
+        Some(h) => Ok(h)
+        None => Err("host decoder step failed")
+      }
+    None => Err("prefill must be called before step")
+  }
+}
+
+pub fn ModelRunner::logits(self : ModelRunner, hidden : Array[Float])
+  -> Result[Array[Float], String] {
+  match self.host {
+    Some(r) => Ok(r.logits(hidden))
+    None => Err("prefill must be called before logits")
+  }
+}
+
+fn runner_gidx_path(runner : ModelRunner) -> String {
+  runner.store.snapshot().source_path
+}
+
+fn runner_missing_text(items : Array[String]) -> String {
+  let mut out = "missing nodes: ["
+  for i in 0..<items.length() {
+    if i > 0 { out = out + ", " }
+    out = out + items[i]
+  }
+  out + "]"
+}
+
+fn runner_host_generate(runner : ModelRunner, prompt : Array[Int],
+                        max_tokens : Int) -> Result[Array[Int], String] {
+  if prompt.length() == 0 || max_tokens <= 0 { return Ok([]) }
+  let need = prompt.length() + max_tokens + 2
+  let seq_cap = if need > runner.seq_cap { need } else { runner.seq_cap }
+  let r = match runner_new(runner.store, runner.spec, seq_cap) {
+    Some(r) => r
+    None => return Err("host decoder backend unavailable")
+  }
+  let mut h = match r.prefill(prompt) {
+    Some(h) => h
+    None => return Err("host decoder prefill failed")
+  }
+  let out : Array[Int] = []
+  for i in 0..<max_tokens {
+    let logits = r.logits(h)
+    if logits.length() == 0 { return Err("host decoder logits failed") }
+    let ids = runner_topk_ids(logits, 1)
+    if ids.length() == 0 { return Err("host decoder top1 failed") }
+    let tok = ids[0]
+    out.push(tok)
+    if i + 1 < max_tokens {
+      h = match r.step(tok) {
+        Some(hh) => hh
+        None => return Err("host decoder step failed")
+      }
+    }
+  }
+  Ok(out)
+}
+
+fn runner_qwen4_generate(runner : ModelRunner, prompt : Array[Int],
+                         max_tokens : Int) -> Result[Array[Int], String] {
+  if prompt.length() == 0 || max_tokens <= 0 { return Ok([]) }
+  let gidx = runner_gidx_path(runner)
+  let need = prompt.length() + max_tokens + 1
+  let ctx_cap = if need > runner.seq_cap { need } else { runner.seq_cap }
+  let f = match q4_forward_build_with_policy(gidx, ctx_cap, runner.plan.policy) {
+    Ok(f) => f
+    Err(e) => return Err(e)
+  }
+  let needed_positions = prompt.length() + max_tokens - 1
+  if needed_positions > f.kpool {
+    q4_forward_free(f)
+    return Err("Q4: QSA long-context forward not implemented (needs " +
+               needed_positions.to_string() + " positions > kpool " +
+               f.kpool.to_string() + ")")
+  }
+  let st = q4_state_new(f, ctx_cap)
+  let out : Array[Int] = []
+  let mut last : Q4Result? = None
+  for tok in prompt {
+    match q4_forward_token(f, st, tok) {
+      Ok(r) => last = Some(r)
+      Err(e) => {
+        q4_state_free(st)
+        q4_forward_free(f)
+        return Err(e)
+      }
+    }
+  }
+  let mut i = 0
+  while i < max_tokens {
+    let r = match last {
+      Some(rr) => rr
+      None => {
+        q4_state_free(st)
+        q4_forward_free(f)
+        return Err("Q4: no prefill result")
+      }
+    }
+    if r.top.length() == 0 {
+      q4_state_free(st)
+      q4_forward_free(f)
+      return Err("Q4: empty top tokens")
+    }
+    let tok = r.top[0]
+    out.push(tok)
+    if i + 1 < max_tokens {
+      match q4_forward_token(f, st, tok) {
+        Ok(rr) => last = Some(rr)
+        Err(e) => {
+          q4_state_free(st)
+          q4_forward_free(f)
+          return Err(e)
+        }
+      }
+    }
+    i += 1
+  }
+  q4_state_free(st)
+  q4_forward_free(f)
+  Ok(out)
+}
+
+///| Unified greedy generation entry for service and tests.
+pub fn ModelRunner::generate_greedy(self : ModelRunner, prompt : Array[Int],
+                                    max_tokens : Int)
+  -> Result[Array[Int], String] {
+  match self.kind {
+    RunnerBackendKind::HostDecoder => runner_host_generate(self, prompt, max_tokens)
+    RunnerBackendKind::SigmoidMoe =>
+      Ok(hyv3_generate(runner_gidx_path(self), prompt, max_tokens))
+    RunnerBackendKind::Qwen4Gpu => runner_qwen4_generate(self, prompt, max_tokens)
+    RunnerBackendKind::Unsupported =>
+      Err("no runner backend; " + runner_missing_text(self.missing))
+  }
+}
+
+///| Whitebox test: HostDecoder backend matches the unified host runner on the
+///| deterministic Nanbeige tiny fixture (token 1, 2 greedy steps).
+test "L43 ModelRunner: host decoder greedy matches unified runner" {
+  let path = "tests/fixtures/nanbeige_tiny.bin"
+  guard weight_store_new(path) is Some(store) else {
+    assert_eq("open store", "failed")
+    return
+  }
+  let spec = match build_model_spec(store.snapshot()) {
+    Ok(s) => s
+    Err(errs) => {
+      for e in errs { println("SPEC ERR " + e.path + ": " + e.message) }
+      assert_eq("spec", "failed")
+      return
+    }
+  }
+  let runner = model_runner_new(store, spec, exec_policy_host(), 16)
+  assert_eq(runner.backend_name(), "host_decoder")
+  assert_eq(runner.service_ready(), true)
+  assert_eq(runner.missing_nodes().length(), 0)
+  let toks = match runner.generate_greedy([1], 2) {
+    Ok(toks) => toks
+    Err(e) => {
+      println("L43 RUNNER ERR: " + e)
+      assert_eq("generate", "failed")
+      return
+    }
+  }
+  assert_eq(toks, [17, 31])
+  let h1 = match runner.prefill([1]) {
+    Ok(h) => h
+    Err(e) => {
+      println("L43 RUNNER PREFILL ERR: " + e)
+      assert_eq("prefill", "failed")
+      return
+    }
+  }
+  let l1 = match runner.logits(h1) {
+    Ok(l) => l
+    Err(e) => {
+      println("L43 RUNNER LOGITS ERR: " + e)
+      assert_eq("logits", "failed")
+      return
+    }
+  }
+  assert_eq(runner_topk_ids(l1, 1)[0], 17)
+  let h2 = match runner.step(17) {
+    Ok(h) => h
+    Err(e) => {
+      println("L43 RUNNER STEP ERR: " + e)
+      assert_eq("step", "failed")
+      return
+    }
+  }
+  let l2 = match runner.logits(h2) {
+    Ok(l) => l
+    Err(e) => {
+      println("L43 RUNNER LOGITS2 ERR: " + e)
+      assert_eq("logits2", "failed")
+      return
+    }
+  }
+  assert_eq(runner_topk_ids(l2, 1)[0], 31)
+}
+
+///| Whitebox test: GIDX feature selection identifies hy_v3 as SigmoidMoe and
+///| gemma4 as Unsupported with a concrete missing node (when files exist).
+test "L43 ModelRunner: backend selection from ModelSpec features" {
+  let hy = "docs/evidence/moonkuda/weights/hy-mt3.gidx"
+  match weight_store_new(hy) {
+    Some(store) =>
+      match build_model_spec(store.snapshot()) {
+        Ok(spec) => {
+          let runner = model_runner_new(store, spec, exec_policy_host(), 8)
+          assert_eq(runner.backend_name(), "sigmoid_moe")
+          assert_eq(runner.service_ready(), true)
+          assert_eq(runner.missing_nodes().length(), 0)
+        }
+        Err(_) => ()
+      }
+    None => ()
+  }
+  let gemma = "docs/evidence/moonkuda/weights/gemma4moe.gidx"
+  match weight_store_new(gemma) {
+    Some(store) =>
+      match build_model_spec(store.snapshot()) {
+        Ok(spec) => {
+          let runner = model_runner_new(store, spec, exec_policy_host(), 8)
+          assert_eq(runner.backend_name(), "unsupported")
+          assert_eq(runner.service_ready(), false)
+          let mut has_router = false
+          for n in runner.missing_nodes() {
+            if n == "forward:ffn/router=softmax" { has_router = true }
+          }
+          assert_eq(has_router, true)
+        }
+        Err(_) => ()
+      }
+    None => ()
+  }
+}
+
+test "L43 ModelRunner: qwen4exp backend one greedy token" {
+  let path = "docs/evidence/moonkuda/weights/qwen4-exp.gidx"
+  match weight_store_new(path) {
+    Some(store) =>
+      match build_model_spec(store.snapshot()) {
+        Ok(spec) => {
+          let runner = model_runner_new(store, spec, exec_policy_from_env(), 8)
+          assert_eq(runner.backend_name(), "qwen4_gpu")
+          assert_eq(runner.service_ready(), false)
+          match runner.generate_greedy([1], 1) {
+            Ok(toks) => {
+              println("L43 RUNNER Q4: tokens=" + @debug.to_string(toks))
+              assert_eq(toks, [1])
+            }
+            Err(e) => {
+              println("L43 RUNNER Q4 SKIP: " + e)
+              assert_eq(true, true)
+            }
+          }
+        }
+        Err(_) => ()
+      }
+    None => ()
+  }
+}

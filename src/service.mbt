@@ -12,6 +12,7 @@ pub struct BoundModel {
   tree_path : String
   capability : String
   missing_nodes : Array[String]
+  runner : ModelRunner?
 }
 
 ///| One generation with its timing and weight-traffic accounting.
@@ -60,30 +61,51 @@ fn bind_model(e : ModelEntry, force_gidx : Bool) -> BoundModel? {
     substring_compat(e.snapshot, 0, e.snapshot.length() - 4) + ".mkt1"
   } else { "" }
   let tokenizer = load_tokenizer(tk_path, 400000000)
+  let policy = if use_gidx { exec_policy_from_env() } else { exec_policy_host() }
+  let runner_opt : ModelRunner? = match weight_store_new(weights_path) {
+    Some(store) =>
+      match build_model_spec(store.snapshot()) {
+        Ok(spec) => Some(model_runner_new(store, spec, policy, 32))
+        Err(_) => None
+      }
+    None => None
+  }
   let cap = spec_capability_for_path(weights_path)
   let forward_ready = if use_gidx {
-    cap.ok && cap.missing_nodes.length() == 0
+    match runner_opt {
+      Some(r) => r.service_ready() && cap.ok && cap.missing_nodes.length() == 0
+      None => false
+    }
   } else {
-    true
+    match runner_opt {
+      Some(r) => r.service_ready()
+      None => false
+    }
+  }
+  let backend = match runner_opt {
+    Some(r) => r.backend_name()
+    None => "none"
   }
   let gidx = if use_gidx { e.gidx } else { "" }
   let full_stack = !use_gidx
   if use_gidx {
     println("MODEL: wake key=\{e.key} gidx=\{e.gidx} layers=\{e.layers} " +
-            "tree=\{cap.tree_path} tokenizer.kind=\{tokenizer_kind_name(tokenizer.kind)} " +
+            "tree=\{cap.tree_path} backend=\{backend} " +
+            "tokenizer.kind=\{tokenizer_kind_name(tokenizer.kind)} " +
             "tokenizer.ok=\{tokenizer.ok} forward_ready=\{forward_ready}")
     if !forward_ready {
       for n in cap.missing_nodes { println("PLAN: missing " + n) }
     }
   } else {
     println("MODEL: wake key=\{e.key} snapshot=\{e.snapshot} " +
-            "tree=\{cap.tree_path} tokenizer.kind=\{tokenizer_kind_name(tokenizer.kind)} " +
+            "tree=\{cap.tree_path} backend=\{backend} " +
+            "tokenizer.kind=\{tokenizer_kind_name(tokenizer.kind)} " +
             "tokenizer.ok=\{tokenizer.ok}")
   }
   Some({
     entry: e, cfg, runtime, tokenizer, gidx, full_stack,
     forward_ready, tree_path: cap.tree_path, capability: cap.capability,
-    missing_nodes: cap.missing_nodes,
+    missing_nodes: cap.missing_nodes, runner: runner_opt,
   })
 }
 
@@ -249,22 +271,35 @@ pub fn run_completion_timed(bound : BoundModel, prompt : Array[Int],
                            max_tokens : Int, temperature : Float,
                            top_p : Float, eos : Int) -> GenResult {
   let t0 = @ffi.moonku_time_ms()
+  // Sampling args stay in the service signature for API compatibility; the
+  // unified ModelRunner currently exposes greedy generation only.
+  ignore(temperature)
+  ignore(top_p)
+  ignore(eos)
   let mut tokens : Array[Int] = []
   let mut scope = "single-full-attention-layer"
   let mut bpt = 0L
-  if bound.gidx.length() > 0 {
-    if bound.forward_ready {
-      scope = "gidx-multi-token"
-      tokens = hyv3_generate(bound.gidx, prompt, max_tokens)
-    } else {
+  match bound.runner {
+    Some(runner) => {
+      if runner.service_ready() {
+        scope = runner.scope_name()
+        match runner.generate_greedy(prompt, max_tokens) {
+          Ok(toks) => tokens = toks
+          Err(e) => {
+            scope = "runner-error"
+            println("RUNNER: " + e)
+          }
+        }
+        if bound.full_stack && bound.entry.snapshot.length() > 0 {
+          bpt = @ffi.moonku_file_size(svc_path_bytes(bound.entry.snapshot), bound.entry.snapshot.length())
+        }
+      } else {
+        scope = "forward-pending"
+      }
+    }
+    None => {
       scope = "forward-pending"
     }
-  } else if bound.full_stack && bound.entry.snapshot.length() > 0 {
-    scope = "full-stack"
-    tokens = full_generate_ids(bound.entry.snapshot, prompt, max_tokens)
-    bpt = @ffi.moonku_file_size(svc_path_bytes(bound.entry.snapshot), bound.entry.snapshot.length())
-  } else {
-    tokens = run_completion(bound, prompt, max_tokens, temperature, top_p, eos)
   }
   let ms = @ffi.moonku_time_ms() - t0
   { tokens, ms, bytes_per_token: bpt, scope }

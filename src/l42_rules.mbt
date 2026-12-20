@@ -23,6 +23,7 @@ test "L42 anti-regression: core/service/selfcheck have no arch or model_key bran
     "src/spec_capability.mbt",
     "src/exec_policy.mbt",
     "src/host_runner.mbt",
+    "src/model_runner.mbt",
     "src/catalog.mbt",
     "src/catalog_load.mbt",
     "src/workbench.mbt",

@@ -554,6 +554,23 @@ bash tools/run_batch_tests.sh \
 | `nanbeige` Nanbeige4.3-3B | MKW1 F32 快照 `nanbeige43-3b-full.bin`：16,679,202,816 B（16.68 GB）= emb 2.042 GB + lm_head 2.042 GB + 22 层 × 572.55 MB；Q8_0 导出 `nanbeige43-3b-q8_0.gguf`：**4,430,832,320 B**（4.43 GB，GIDX 13,102 B） | F32 主机：每 token 两圈读约 25.19 GB 层权重 + 2.04 GB lm_head ≈27.23 GB；Q8_0 GPU（seq_cap=8）：层 span 152.10 MB，lm_head 0.542 GB；本机 auto **22/22 层常驻**（alloc 3,893,874,692 B，free_after_fixed 6.84 GB）；强制 17/22 常驻 + 5 层 NVMe 预取时 `bytes_read=3,042,017,280 B`/2 token；Q4_K/BF16 尚未导出（估算整模型 Q4_K 2.35 GB / BF16 8.34 GB） |
 | MKW1 F32 快照（本机验证） | `qwen08b-full.bin`：3,009,588,950 B（3.01 GB）；`qwen2b-full.bin`：7,527,319,259 B（7.53 GB）；Sage 2B：7,527,319,262 B（7.53 GB） | 不量化，推理按 F32 载荷读取 |
 
+## 实测参数与速度（Nanbeige Q8_0，2026-12-19）
+
+环境：Windows / i7-14650HX / RAM 15.7 GB / RTX 5060 Laptop 8 GB / E: NVMe；native debug 与 release；单流短序列 smoke（`prompt_len=1`，`seq_cap=8/11`，KV F32），重复运行时 GGUF 可能命中 Windows 页缓存。完整输出见 `docs/evidence/l44-nanbeige-q8-bench-2026-12-19.log`。
+
+| 模式 | 常驻 / 流式 | VRAM alloc | tokens | build_ms | gen_ms | ms/token | tok/s | NVMe 读取/token |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| GPU auto（debug） | 22 / 0 | 3,894,959,492 B | 8 | 1406–1453 | 891–938 | 111.4–117.3（中位 113.4） | 8.53–8.98 | 0（仅 emb 行 3,264 B） |
+| GPU auto（release） | 22 / 0 | 3,894,959,492 B | 8 | 1296–1344 | 922–954 | 115.3–119.3 | 8.39–8.68 | 0（仅 emb 行） |
+| GPU `resident=17`（debug） | 17 / 5 | 3,286,556,036 B | 8 | 1109–1203 | 3203–3250 | 400.4–406.3 | 2.46–2.50 | 1,521,008,640 B |
+| GPU `resident=17`（release） | 17 / 5 | 3,286,556,036 B | 8 | 1094–1125 | 3187–3188 | 398.4–398.5 | 2.51 | 1,521,008,640 B |
+| 主机 Q8_0 GIDX `nbfull` | host | — | 2 | — | 110,656 ms 总 | ~55.3 s | 0.018 | 4.43 GB×44 层反量化 |
+| 主机 F32 MKW1 `nbfull` | host | — | 2 | — | 84,328 ms 总 | ~42.2 s | 0.024 | 约 27 GB/token |
+
+- 关键实测参数：Q8_0 GGUF 4,430,832,320 B；层 span 152,100,864 B × 22；`lm_head` 542,294,016 B 常驻；`token_embd` 不入 VRAM（每 token 读/反量化一行 3,264 B → 12,288 B F32）；KV F32 360,448 B/token（seq_cap=8 总 2.88 MB，seq_cap=11 总 3.96 MB）。
+- `resident=17`：17 层 + `lm_head` + 1 个复用流式槽（152,100,864 B）+ 2 个 SliceReader pinned 槽（304,201,728 B host pinned）；8 token 共 `streamed_reads=80`、`bytes_read=12,168,069,120 B`。
+- auto 22/22 常驻实测中位 ~113 ms/token（~8.8 tok/s）；相对主机 Q8_0 ~55 s/token 约 **488×**、相对主机 F32 ~42 s/token 约 **370×**（短序列 smoke 口径）。debug 与 release 几乎一致，当前瓶颈为每 token 约 9k 次小 kernel launch（44 个逻辑层 × 48-head attention 循环等）；下一步是合并 launch、F16 KV 与批量 prefill。
+
 ## 文档索引
 
 | 主题 | 文档 |
@@ -586,6 +603,7 @@ bash tools/run_batch_tests.sh \
 | L43 Phase 1b hy_v3 GPU backend 证据 | `docs/evidence/l43-phase1b-hyv3-gpu-2026-12-19.log` |
 | L43 Phase 2 节点化自检证据 | `docs/evidence/l43-phase2-selfcheck-nodes-2026-12-19.log` |
 | L44 Nanbeige Q8_0 GPU / 层常驻 / NVMe 预取证据 | `docs/evidence/l44-nanbeige-q8-gpu-2026-12-19.log` |
+| L44 Nanbeige Q8_0 实测参数与速度 | `docs/evidence/l44-nanbeige-q8-bench-2026-12-19.log` |
 | ModelScope 候选模型调研（2026-12-18） | `docs/evidence/modelscope-candidates-2026-12-18.md` |
 | Nanbeige4.3-3B 架构与前向 | `docs/evidence/nanbeige-research-2026-12-18.md` |
 | 推理时模型实际尺寸与 Nanbeige 层常驻/NVMe 预取账本 | `docs/runtime-model-sizes.md` |

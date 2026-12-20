@@ -1,0 +1,114 @@
+L44 Nanbeige4.3-3B Q8_0 measured parameters and speed (2026-12-19)
+
+Environment:
+- Windows; i7-14650HX (16C/24T); RAM 15.7 GB;
+  GPU NVIDIA RTX 5060 Laptop 8 GB (8,518,369,280 B); data on E: internal NVMe.
+- Binary: _build/native/debug/build/src/src.exe (native debug build, unless noted).
+- Weights: local Q8_0 export (gitignored)
+  models/candidates/Nanbeige4.3-3B/nanbeige43-3b-q8_0.gguf
+  models/candidates/Nanbeige4.3-3B/nanbeige43-3b-q8_0.gidx
+
+Measured model / device parameters:
+- Architecture: Nanbeige4.3-3B looped dense GQA+SwiGLU, 22 physical layers x 2 loops
+  (44 logical layer passes), dim=3072, ffn=10752, n_heads=48, n_kv=8,
+  head_dim=128, vocab=166144, rope_theta=120000000, untied lm_head.
+- Q8_0 GGUF: 4,430,832,320 B (4.43 GB); GIDX: 13,102 B; spec sidecar ~2.8 KB.
+  * Q8_0 matrices, norms F32 (kept F32 for RMSNorm kernels).
+  * per-layer GGUF span: 152,100,864 B (152.10 MB); 22 layers = 3,346,219,008 B.
+  * lm_head.weight Q8_0: 542,294,016 B (resident).
+  * token_embd.weight Q8_0: 542,294,016 B (kept on disk; one row = 3,264 B Q8_0
+    read/dequantized to 3,072 F32 = 12,288 B per token).
+- GPU auto residency (seq_cap=8, prompt_len=1, max_new=2):
+  resident=22/22, streamed=0, alloc_bytes=3,893,874,692,
+  free_after_fixed=6,835,666,944 B, streamed_reads=0.
+- GPU auto residency (seq_cap=11, prompt_len=1, max_new=8):
+  resident=22/22, streamed=0, alloc_bytes=3,894,959,492,
+  free_after_fixed=6,833,569,792 B, streamed_reads=0, bytes_read=0.
+- GPU forced 17 resident (seq_cap=11, prompt_len=1, max_new=8):
+  resident=17/22, streamed=5, alloc_bytes=3,286,556,036,
+  stream_buf=152,100,864 B, SliceReader pinned slots=2 x 152,100,864 B
+  streamed_reads=80 (8 tokens x 2 loops x 5 layers),
+  bytes_read=12,168,069,120 B => 1,521,008,640 B/token (1.521 GB/token).
+- KV cache (F32): 2 loops x 22 layers x K/V x 8 kv_heads x 128 x 4 B
+  = 360,448 B/token across all 44 slots; seq_cap=8 => 2,883,584 B total;
+  seq_cap=11 => 3,964,928 B total (included in alloc_bytes above).
+- Output tokens: [13,13] for the 2-token anchor (same as F32 host reference);
+  all-resident and forced-17-resident both produce the same sequence.
+
+Measured speed (native debug build):
+
+A. Real Q8_0 weights, auto 22/22 resident (no per-token NVMe):
+- anchor 2 tokens: build_ms=2437 gen_ms=219 total_ms=2656
+  ms_per_token=109.5 tok_per_s=9.132
+- 8 tokens, run1: build_ms=1453 gen_ms=907 total_ms=2360
+  ms_per_token=113.375 tok_per_s=8.820
+- 8 tokens, run2: build_ms=1406 gen_ms=938 total_ms=2344
+  ms_per_token=117.25 tok_per_s=8.529
+- 8 tokens, run3: build_ms=1453 gen_ms=891 total_ms=2344
+  ms_per_token=111.375 tok_per_s=8.979
+  => median ~114 ms/token (~8.8 tok/s), range 109.5-117.25 ms/token;
+     build (upload 22 resident layers + lm_head to VRAM, warm OS cache)
+     ~1.4-2.4 s.
+
+B. Real Q8_0 weights, forced resident=17 / streamed=5 (NVMe prefetch path):
+- anchor 2 tokens: build_ms=1329 gen_ms=937 total_ms=2266
+  ms_per_token=468.5 tok_per_s=2.134; bytes_read=3,042,017,280 (2 tok)
+- 8 tokens run1: build_ms=1203 gen_ms=3250 total_ms=4453
+  ms_per_token=406.25 tok_per_s=2.462; bytes_read=12,168,069,120 (80 reads)
+- 8 tokens run2: build_ms=1109 gen_ms=3203 total_ms=4312
+  ms_per_token=400.375 tok_per_s=2.498; bytes_read=12,168,069,120 (80 reads)
+  => ~400-406 ms/token (~2.5 tok/s) with 5 streamed layers;
+     1.521 GB/token logical NVMe reads; effective logical read rate
+     ~3.8 GB/s (note: repeated runs may hit Windows OS page cache for the
+     4.43 GB GGUF; cold-disk number not claimed here).
+
+C. Host reference (same weights / earlier in this session):
+- nbfull Q8_0 GIDX ... 1 2: tokens=[13,13], total_ms=110,656 (~55.3 s/token)
+  (host per-layer GIDX dequantization each layer pass).
+- nbfull MKW1 F32 ... 1 2: tokens=[13,13], total_ms=84,328 (~42.2 s/token)
+  (docs/evidence/nanbeige43-3b-full-2026-12-18.log).
+- GPU all-resident ~114 ms/token is ~488x faster than host Q8_0 and
+  ~370x faster than host F32 on this machine (for the 2-step/short sequence
+  smoke workload, native debug build).
+
+D. Tiny Q8_0 fixture (tests/fixtures/nanbeige_tiny_q8_0.gidx, 2 layers):
+- auto 2/2 resident: tokens=[17,31], gen_ms=0 (<1 ms), build_ms=125
+- forced resident=1 streamed=1: tokens=[17,31], streamed_reads=4,
+  bytes_read=40,192 B (2 tok x 2 loops x 1 layer x 10,048 B), gen_ms=0
+
+Commands:
+  src.exe nbgpu models/candidates/Nanbeige4.3-3B/nanbeige43-3b-q8_0.gidx 1 2
+  src.exe nbgpu models/candidates/Nanbeige4.3-3B/nanbeige43-3b-q8_0.gidx 1 8
+  src.exe nbgpu models/candidates/Nanbeige4.3-3B/nanbeige43-3b-q8_0.gidx 1 8 17
+  src.exe nbgpu tests/fixtures/nanbeige_tiny_q8_0.gidx 1 2
+  src.exe nbgpu tests/fixtures/nanbeige_tiny_q8_0.gidx 1 2 1
+  src.exe nbfull models/candidates/Nanbeige4.3-3B/nanbeige43-3b-q8_0.gidx 1 2
+
+E. Release build (`moon build --target native --release`;
+   `_build/native/release/build/src/src.exe`):
+- auto 22/22 resident, 2 tokens: build_ms=1313 gen_ms=219 total_ms=1532
+  ms_per_token=109.5 tok_per_s=9.132
+- auto 22/22 resident, 8 tokens:
+  * run1: build_ms=1344 gen_ms=922 total_ms=2266
+    ms_per_token=115.25 tok_per_s=8.677
+  * run2: build_ms=1296 gen_ms=954 total_ms=2250
+    ms_per_token=119.25 tok_per_s=8.386
+  * run3: build_ms=1297 gen_ms=938 total_ms=2235
+    ms_per_token=117.25 tok_per_s=8.529
+- forced resident=17 / streamed=5, 2 tokens: build_ms=1141 gen_ms=859
+  total_ms=2000 ms_per_token=429.5 tok_per_s=2.328
+- forced resident=17 / streamed=5, 8 tokens:
+  * run1: build_ms=1125 gen_ms=3188 total_ms=4313
+    ms_per_token=398.5 tok_per_s=2.509
+  * run2: build_ms=1094 gen_ms=3187 total_ms=4281
+    ms_per_token=398.375 tok_per_s=2.510
+  => debug and release are nearly identical (~113-119 ms/token all-resident;
+     ~400 ms/token 17/22 resident): the per-token cost is dominated by the
+     ~9k small kernel launches (especially 48-head attention per-head loops
+     + 44 logical layer passes), not CPU scalar work; next optimization is
+     batching/reducing launches and F16 KV.
+
+Gate:
+  moon check --target native --deny-warn -> exit 0
+  moon test --target native --no-parallelize -> Total tests: 169, passed: 169, failed: 0.
+  python tools/check_l42_rules.py -> 96 source files / 30066 lines / 0 violations / PASS

@@ -40,6 +40,7 @@ pub fn nb_gpu_generate(path : String, prompt : Array[Int], max_new : Int,
   }
   let need = prompt.length() + max_new + 2
   let seq_cap = if need < 8 { 8 } else { need }
+  let t0 = @ffi.moonku_time_ms()
   let dev = match @engine.nb_dev_build(
     snap.path, spec.common.dim, spec.common.ffn, spec.attention.head_dim,
     spec.attention.n_heads, spec.attention.n_kv, spec.common.layers, loops,
@@ -49,11 +50,31 @@ pub fn nb_gpu_generate(path : String, prompt : Array[Int], max_new : Int,
     Ok(d) => d
     Err(e) => return Err(@engine.transport_error_string(e))
   }
+  let t1 = @ffi.moonku_time_ms()
   let res = match @engine.nb_dev_generate(dev, prompt, max_new) {
     Ok(toks) => Ok(toks)
     Err(e) => Err(@engine.transport_error_string(e))
   }
+  let t2 = @ffi.moonku_time_ms()
+  let build_ms = t1 - t0
+  let gen_ms = t2 - t1
+  let total_ms = t2 - t0
+  let n_tok = if max_new > 0 { max_new } else { 1 }
+  let ms_per_tok = Float::from_int(gen_ms.to_int()) / Float::from_int(n_tok)
+  let tok_per_s = if gen_ms > 0L {
+    Float::from_int(n_tok) * 1000.0 / Float::from_int(gen_ms.to_int())
+  } else {
+    0.0
+  }
   println("NBGPU INFO: " + @engine.nb_dev_info(dev))
+  println("NBGPU TIMING: seq_cap=" + seq_cap.to_string() +
+          " prompt_len=" + prompt.length().to_string() +
+          " max_new=" + max_new.to_string() +
+          " build_ms=" + build_ms.to_string() +
+          " gen_ms=" + gen_ms.to_string() +
+          " total_ms=" + total_ms.to_string() +
+          " ms_per_token=" + ms_per_tok.to_string() +
+          " tok_per_s=" + tok_per_s.to_string())
   @engine.nb_dev_free(dev)
   res
 }

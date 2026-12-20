@@ -253,3 +253,40 @@ loop 1: layer 0 → layer 1 → ... → layer 21  → 每圈后 RMSNorm
 层常驻 / NVMe 预取”，本机真实 3B 权重在 8 GB 卡上 auto 22/22 常驻、强制 17/22
 时验证了 5 层 NVMe 预取路径，所有模式 token 与 F32 锚点一致。下一步是补 Q4_K
 导出、F16 KV 与批量 prefill，再接服务面。
+
+---
+
+## 7. 实测参数与速度（2026-12-19，Nanbeige4.3-3B Q8_0）
+
+环境：Windows / i7-14650HX / RAM 15.7 GB / RTX 5060 Laptop 8 GB
+（8,518,369,280 B）/ E: NVMe；`nbgpu` native debug 与 release；单流短序列
+smoke（`prompt_len=1`，`seq_cap=8` 或 11，KV F32），重复运行时 GGUF 可能已进入
+Windows 页缓存，以下为实测值而非冷盘承诺。完整输出见
+`docs/evidence/l44-nanbeige-q8-bench-2026-12-19.log`。
+
+| 模式 | 常驻 / 流式 | VRAM alloc | tokens | build_ms | gen_ms | ms/token | tok/s | NVMe 读取/token |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| GPU auto（debug） | 22 / 0 | 3,894,959,492 B | 8 | 1406–1453 | 891–938 | 111.4–117.3（中位 113.4） | 8.53–8.98 | 0（仅 emb 行 3,264 B） |
+| GPU auto（release） | 22 / 0 | 3,894,959,492 B | 8 | 1296–1344 | 922–954 | 115.3–119.3 | 8.39–8.68 | 0（仅 emb 行） |
+| GPU `resident=17`（debug） | 17 / 5 | 3,286,556,036 B | 8 | 1109–1203 | 3203–3250 | 400.4–406.3 | 2.46–2.50 | 1,521,008,640 B |
+| GPU `resident=17`（release） | 17 / 5 | 3,286,556,036 B | 8 | 1094–1125 | 3187–3188 | 398.4–398.5 | 2.51 | 1,521,008,640 B |
+| GPU auto anchor（2 token） | 22 / 0 | 3,893,874,692 B | 2 | 2437 | 219 | 109.5 | 9.13 | 0 |
+| GPU `resident=17`（2 token） | 17 / 5 | 3,285,471,236 B | 2 | 1329 | 937 | 468.5 | 2.13 | 1,521,008,640 B |
+| 主机 Q8_0 GIDX `nbfull` | host | — | 2 | — | 110,656 ms 总 | ~55.3 s | 0.018 | 4.43 GB×44 层反量化 |
+| 主机 F32 MKW1 `nbfull` | host | — | 2 | — | 84,328 ms 总 | ~42.2 s | 0.024 | 约 27 GB/token |
+
+关键实测参数：
+
+- Q8_0 GGUF 4,430,832,320 B；层 span 152,100,864 B × 22 = 3,346,219,008 B；
+  `lm_head` 542,294,016 B 常驻；`token_embd` 不入 VRAM（每 token 读/反量化一行
+  3,264 B → 12,288 B F32）。
+- KV（F32，44 个 `(loop,layer)` 槽）：360,448 B/token；seq_cap=8 总 2,883,584 B，
+  seq_cap=11 总 3,964,928 B；自动规划前固定开销后 free_after_fixed=6,833,569,792 B。
+- `resident=17`：VRAM 常驻 17 层 + `lm_head` + 1 个复用流式槽（152,100,864 B）+
+  2 个 SliceReader pinned 槽（共 304,201,728 B host pinned）；8 token 共
+  `streamed_reads=80`（8×2 圈×5 层）、`bytes_read=12,168,069,120 B`。
+- auto 22/22 常驻 8 token 实测中位 ~113 ms/token（~8.8 tok/s），相对主机 Q8_0
+  ~55 s/token 约 **488×**、相对主机 F32 ~42 s/token 约 **370×**（同一短序列 smoke 口径）。
+- debug 与 release 几乎相同，说明当前瓶颈已从主机标量/IO 转为 **每 token 约 9k 次
+  小型 kernel launch**（44 个逻辑层 × 每层 attention 48 head 循环等）；下一步是合并
+  head/小算子 launch、F16 KV 与批量 prefill。

@@ -231,18 +231,25 @@ loop 1: layer 0 → layer 1 → ... → layer 21  → 每圈后 RMSNorm
 
 ---
 
-## 6. 当前实现边界与落地前提
+## 6. L44 已实现结果（2026-12-19，第一轮）
 
-| 项目 | 当前状态 | 进入本方案前需要 |
-|---|---|---|
-| Nanbeige 权重 | 仅 MKW1 F32 `nanbeige43-3b-full.bin`（16.68 GB） | 把 HF BF16 导出为量化 GGUF/GIDX（Q4_K/Q8_0/BF16），并生成 `.spec.json` 边车 |
-| GPU 前向 | `src/nanbeige.mbt` 仅主机 F32；无 GPU kernel | 复用现有 RMSNorm/GEMV/RoPE/attention/SwiGLU PTX 内核，新增 looped GPU runner |
-| 权重供给 | 主机 `nb_loader` 逐层同步读盘 | 复用 `@engine.SliceReader`/pinned plane 思路，做层粒度异步读 + H2D 双缓冲 |
-| 层驻留规划 | 尚未实现 | 读取 `mem_get_info`，按第 3 节公式计算常驻层数，支持环境变量回退 |
-| 正确性锚点 | `nbfull` token1/2：`tokens=[13,13]`、top10/rms 已记录 | GPU 输出与 host 锚点对拍；tiny fixture 与 PyTorch 参考对拍 |
+| 项目 | 当前状态 |
+|---|---|
+| Nanbeige 量化导出 | 已新增 `tools/export_nanbeige_gguf.py`（支持 Q8_0/BF16/F32；Q4_K 待补）：从 HF safetensors 逐行分块量化，写 GGUF v3 + GIDX v2 + `.spec.json` 边车。本机已导出 Q8_0：`nanbeige43-3b-q8_0.gguf` **4,430,832,320 B**（与 Q8_0 估算 4.430 GB 一致），GIDX 13,102 B |
+| 主机路径 | `nanbeige.mbt` 的 `nb_read_into` / `nb_emb_token` / `nb_lm_head` 支持 GIDX 直接反量化；`nbfull` / ModelRunner HostDecoder 对 Q8_0 GIDX 可运行。真实 Q8_0 `nbfull ... 1 2`：`tokens=[13,13]`（与 F32 锚点一致，2 步 110.7 s，含逐层反量化开销）；tiny Q8_0 fixture 输出 `[17,31]` 与 F32 tiny 锚点一致 |
+| GPU looped runner | 新增 `src/engine/nanbeige_dev.mbt` + `src/nanbeige_gpu.mbt` + CLI `nbgpu <model.gidx> [token] [steps] [resident_layers]`：Q8_0 权重常驻/流式、plain GQA（无 gate、无 QK norm、full-head RoPE）、`ffn_dev` SwiGLU/残差、`lmhead_argmax_dev` 最终 RMSNorm + GEMV + argmax |
+| 层驻留 + NVMe 预取 | 按 `mem_get_info` 动态规划常驻层数；流式层使用 `SliceReader`（2 个 pinned 槽）提前 1 层异步读 + H2D 到单个复用 device slot；`resident_override` 参数可强制部分常驻。真实 Q8_0 本机（seq_cap=8）：auto 选择 **22/22 层全常驻**（alloc 3,893,874,692 B，free_after_fixed 6.84 GB），`tokens=[13,13]`；强制 `resident=17` → **17/22 常驻 + 5 层流式**，`streamed_reads=20`、`bytes_read=3,042,017,280 B`（2 token × 2 圈 × 5 层 × 152.10 MB），`tokens=[13,13]` |
+| 测试与证据 | tiny Q8_0 fixture（GGUF/GIDX/spec）+ `L44 nanbeige GIDX Q8_0` / `L44 nanbeige GPU Q8_0` 测试；证据 `docs/evidence/l44-nanbeige-q8-gpu-2026-12-19.log` |
 
-**结论**：先用 Q4_K/Q8_0（而不是 BF16/F32）落量化导出，再实现
-“常驻层 VRAM 固定地址 + 流式层 pinned ring 异步预取 + loop 0/loop 1 顺序”，
-在本机 8 GB 卡上 Q4_K 可 22 层全常驻，Q8_0 可 17/22 层常驻并把每 token
-NVMe 读取压到约 1.52 GB；BF16 只能做 7/22 层常驻且每 token 仍需约
-8.59 GB 读盘，仅作为后续大显存档位的过渡。
+**尚未完成/限制**
+
+- `tools/export_nanbeige_gguf.py` 目前只支持 Q8_0/BF16/F32；Q4_K 量化尚未实装（gguf-py 的
+  `quantize` 仅实现 Q8_0/BF16 等，Q4_K 需补 ggml 量化算法）。
+- GPU runner 只接受 Q8_0 矩阵 + F32 norm；KV cache 仍是 F32（4K 上下文约 1.48 GB），
+  尚未做 F16 KV；GPU 端 prefill 目前按 token 顺序执行（未做批量 prefill 优化）。
+- Nanbeige 仍未接入 HTTP 服务与 workbench catalog；单 token 变快但仍是单流 smoke 口径。
+
+**结论**：第一轮已落通“Q8_0 量化导出 → GIDX/spec → 主机与 GPU looped 前向 →
+层常驻 / NVMe 预取”，本机真实 3B 权重在 8 GB 卡上 auto 22/22 常驻、强制 17/22
+时验证了 5 层 NVMe 预取路径，所有模式 token 与 F32 锚点一致。下一步是补 Q4_K
+导出、F16 KV 与批量 prefill，再接服务面。

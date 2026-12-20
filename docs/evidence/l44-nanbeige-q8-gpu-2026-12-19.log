@@ -1,0 +1,91 @@
+L44 Nanbeige Q8_0 export + GPU looped runner + layer-resident / NVMe prefetch evidence (2026-12-19)
+
+Scope:
+- tools/export_nanbeige_gguf.py: HF safetensors -> Q8_0 GGUF (v3) + GIDX (v2)
+  + ModelSpec sidecar, streaming row chunks; norms kept F32.
+- tools/gen_nanbeige_tiny_q8_fixture.py: regenerate the tiny Q8_0 fixture from
+  tests/fixtures/nanbeige_tiny.bin.
+- src/nanbeige.mbt: host nb_ runner/forward supports GIDX direct dequantization
+  (nb_read_into / nb_emb_token / nb_lm_head / load_full_snapshot).
+- src/engine/nanbeige_dev.mbt: Q8_0 GPU looped runner:
+    * plain GQA attention (no QK norm, no gate, full-head NeoX RoPE)
+    * reuses ffn_dev (post-norm -> SwiGLU -> residual) and lmhead_argmax_dev
+    * layer spans as contiguous GGUF byte ranges; resident layers uploaded once;
+      streamed layers read via SliceReader (2 pinned slots) one layer ahead and
+      H2D-copied into one reusable device buffer
+    * residency planned from mem_get_info free VRAM (resident_override allows
+      forcing N resident physical layers)
+- src/nanbeige_gpu.mbt + src/main.mbt: ModelSpec feature guard + `nbgpu` CLI.
+- tests/fixtures/nanbeige_tiny_q8_0.{gguf,gidx,gidx.spec.json}: tracked tiny
+  Q8_0 fixture (26,656 B GGUF / 1,456 B GIDX).
+
+Exported real weights (local, gitignored):
+$ python tools/export_nanbeige_gguf.py models/candidates/Nanbeige4.3-3B \
+    models/candidates/Nanbeige4.3-3B/nanbeige43-3b-q8_0.gguf \
+    --quant Q8_0 --gidx models/candidates/Nanbeige4.3-3B/nanbeige43-3b-q8_0.gidx
+GIDX models/candidates/Nanbeige4.3-3B/nanbeige43-3b-q8_0.gidx 13102 bytes
+SPEC_SIDECAR models/candidates/Nanbeige4.3-3B/nanbeige43-3b-q8_0.gidx.spec.json
+DONE gguf=.../nanbeige43-3b-q8_0.gguf bytes=4430832320 quant=Q8_0 total_s=61.4
+(estimated Q8_0 total 4.430 GB matches actual 4,430,832,320 B)
+
+Model size checks on real Q8_0 GIDX:
+$ src.exe specdump .../nanbeige43-3b-q8_0.gidx
+META: source=.../nanbeige43-3b-q8_0.gidx.spec.json
+TREE: decoder/uniform/dense/looped/nanbeige
+SPEC: ... dim=3072 layers=22(declared=22,logical=44) ... roles=12
+SPECDUMP: PASS
+
+$ src.exe selfcheck .../nanbeige43-3b-q8_0.gidx
+SC C1-TENSORS: PASS | roles=12 missing=0
+SC C2-DIMS: PASS | emb=true qkv=true exps=true rope=true idx=true ssm=true ple=true
+SELFCHECK: PASS
+
+Host Q8_0 forward (real weights, 2 greedy steps):
+$ src.exe nbfull .../nanbeige43-3b-q8_0.gidx 1 2
+STEP: pos=0 hidden_rms=4.1730933 logits_rms=7.5456634 finite=true
+      top10_ids=[13, 152608, 7255, 7617, 2950, 152343, 1495, 101600, 2283, 454]
+STEP: pos=1 hidden_rms=3.9790695 logits_rms=6.703054 finite=true
+      top10_ids=[13, 152608, 7255, 454, 152383, 152396, 7617, 150345, 25072, 152422]
+NANBEIGE FORWARD: tokens=[13, 13] ms=110656
+
+GPU looped runner (tiny Q8_0 fixture; host anchor [17,31]):
+$ src.exe nbgpu tests/fixtures/nanbeige_tiny_q8_0.gidx 1 2
+NBGPU: build layers=2 resident=2 streamed=0 layer_span_mb=0.010048 seq_cap=8
+       free_after_fixed_gb=7.383023616 alloc_gb=0.000041156
+NBGPU INFO: resident=2/2 streamed=0 ... streamed_reads=0 bytes_read=0 resident_hits=8
+NBGPU: tokens=[17, 31]
+
+$ src.exe nbgpu tests/fixtures/nanbeige_tiny_q8_0.gidx 1 2 1
+NBGPU: build layers=2 resident=1 streamed=1 layer_span_mb=0.010048 seq_cap=8
+       free_after_fixed_gb=0 alloc_gb=0.000041156
+NBGPU INFO: resident=1/2 streamed=1 ... streamed_reads=4 bytes_read=40192 resident_hits=4
+NBGPU: tokens=[17, 31]
+
+GPU looped runner (real Q8_0 weights, 2 greedy steps):
+$ src.exe nbgpu .../nanbeige43-3b-q8_0.gidx 1 2
+NBGPU: build layers=22 resident=22 streamed=0 layer_span_mb=152.100864 seq_cap=8
+       free_after_fixed_gb=6.835666944 alloc_gb=3.893874692
+NBGPU INFO: resident=22/22 streamed=0 layer_span=152100864 alloc_bytes=3893874692
+            streamed_reads=0 bytes_read=0 resident_hits=88
+NBGPU: tokens=[13, 13]
+
+$ src.exe nbgpu .../nanbeige43-3b-q8_0.gidx 1 2 17
+NBGPU: build layers=22 resident=17 streamed=5 layer_span_mb=152.100864 seq_cap=8
+       free_after_fixed_gb=0 alloc_gb=3.285471236
+NBGPU INFO: resident=17/22 streamed=5 layer_span=152100864 alloc_bytes=3285471236
+            streamed_reads=20 bytes_read=3042017280 resident_hits=68
+NBGPU: tokens=[13, 13]
+  (bytes_read = 2 tokens x 2 loops x 5 streamed layers x 152,100,864 B = 3,042,017,280 B)
+
+Test/gate outputs:
+$ moon check --target native --deny-warn  -> exit 0
+$ moon build --target native              -> exit 0
+$ moon clean? (not needed this run)
+$ moon test --target native --no-parallelize
+L44 NBGPU resident=-1 tokens=[17, 31]
+L44 NBGPU resident=1 tokens=[17, 31]
+L44 NB Q8 GIDX TOKENS: [17, 31]
+Total tests: 169, passed: 169, failed: 0.
+$ python tools/check_l42_rules.py
+L42 RULES: scanned 96 source files / 30045 lines, field-guard files=12, violations=0
+L42 RULES: PASS

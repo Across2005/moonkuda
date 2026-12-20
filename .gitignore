@@ -9,5 +9,6 @@ pkg.generated.mbti
 !tests/fixtures/test_small.bin
 !tests/fixtures/nanbeige_tiny.bin
 *.gguf
+!tests/fixtures/nanbeige_tiny_q8_0.gguf
 *.mkt1
 /models/

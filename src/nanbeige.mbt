@@ -72,8 +72,13 @@ fn nb_read_into(snap : LazySnapshot, name : String, buf : FixedArray[Float]) -> 
     Some(t) => {
       if t.n_elems != buf.length() { return false }
       let p = lw_path_bytes(snap.path)
-      @ffi.moonku_read_f32_at(p, snap.path.length(), t.data_off, buf, t.n_elems) ==
-        t.n_elems
+      let got = if snap.is_direct {
+        @ffi.moonku_gguf_dequant(p, snap.path.length(), t.data_off, t.gg_type,
+                                 buf, t.n_elems)
+      } else {
+        @ffi.moonku_read_f32_at(p, snap.path.length(), t.data_off, buf, t.n_elems)
+      }
+      got == t.n_elems
     }
     None => false
   }
@@ -225,6 +230,7 @@ fn nb_tensor_vocab(snap : LazySnapshot, name : String) -> Int {
 
 ///| Read one token row from token_embd ([vocab, dim] row-major f32 payload).
 pub fn nb_emb_token(snap : LazySnapshot, tok : Int) -> Array[Float]? {
+  if snap.is_direct { return gguf_emb_token(snap, tok) }
   match lazy_tensor_meta(snap, "token_embd.weight") {
     Some(t) => {
       let vocab = nb_tensor_vocab(snap, "token_embd.weight")
@@ -261,8 +267,13 @@ pub fn nb_lm_head(snap : LazySnapshot, hidden : Array[Float]) -> Array[Float] {
   while start < vocab {
     let end = if chunk < vocab - start { start + chunk } else { vocab }
     let obuf = FixedArray::make(end - start, (0.0 : Float))
-    let got = @ffi.moonku_emb_dot(p, snap.path.length(), t.data_off, vocab,
-                                  hbuf, snap.dim, start, end, obuf)
+    let got = if snap.is_direct {
+      @ffi.moonku_gguf_lm_head(p, snap.path.length(), t.data_off, t.gg_type,
+                               vocab, hbuf, snap.dim, start, end, obuf)
+    } else {
+      @ffi.moonku_emb_dot(p, snap.path.length(), t.data_off, vocab,
+                          hbuf, snap.dim, start, end, obuf)
+    }
     if got != end - start { return [] }
     for v in start..<end { logits[v] = obuf[v - start] }
     start = end
@@ -286,7 +297,7 @@ pub struct NbRunner {
 ///| snapshot is not a Nanbeige model or is missing required tensors.
 pub fn nb_runner_new(snap_path : String, seq_cap : Int) -> NbRunner? {
   if seq_cap <= 0 { return None }
-  guard load_lazy(snap_path) is Some(snap) else { return None }
+  guard load_full_snapshot(snap_path) is Some(snap) else { return None }
   guard nb_config_for(snap) is Some(cfg) else { return None }
   if snap.dim <= 0 || snap.layers <= 0 || snap.n_heads <= 0 || snap.n_kv <= 0 ||
     snap.head_dim <= 0 {
@@ -390,7 +401,7 @@ fn nb_rms(v : Array[Float]) -> Float {
 }
 
 pub fn nanbeige_snapshot_supported(path : String) -> Bool {
-  match load_lazy(path) {
+  match load_full_snapshot(path) {
     Some(snap) => match nb_config_for(snap) {
       Some(_) => true
       None => false
@@ -577,4 +588,51 @@ test "nanbeige tiny snapshot: token stepping matches prefill" {
   }
   println("NB TINY: prefill-vs-step maxdiff=\{maxd}")
   assert_true(maxd < (0.0001 : Float))
+}
+
+test "L44 nanbeige GIDX Q8_0: host forward matches F32 tiny anchor" {
+  let path = "tests/fixtures/nanbeige_tiny_q8_0.gidx"
+  assert_true(nanbeige_snapshot_supported(path))
+  guard weight_store_new(path) is Some(store) else {
+    assert_eq("open q8 gidx store", "failed")
+    return
+  }
+  let spec = match build_model_spec(store.snapshot()) {
+    Ok(s) => s
+    Err(errs) => {
+      for e in errs { println("SPEC ERR " + e.path + ": " + e.message) }
+      assert_eq("build spec", "failed")
+      return
+    }
+  }
+  let runner = model_runner_new(store, spec, exec_policy_host(), 16)
+  assert_eq(runner.backend_name(), "host_decoder")
+  match runner.generate_greedy([1], 2) {
+    Ok(toks) => {
+      println("L44 NB Q8 GIDX TOKENS: " + @debug.to_string(toks))
+      assert_eq(toks, [17, 31])
+    }
+    Err(e) => {
+      println("L44 NB Q8 GIDX ERR: " + e)
+      assert_eq("generate", "failed")
+    }
+  }
+  let nb = match nb_runner_new(path, 16) {
+    Some(r) => r
+    None => {
+      assert_eq("nb_runner_new", "failed")
+      return
+    }
+  }
+  let h1 = match nb.prefill([1]) {
+    Some(h) => h
+    None => {
+      assert_eq("prefill", "failed")
+      return
+    }
+  }
+  let l1 = nb_lm_head(nb.snap, h1)
+  assert_eq(l1.length(), 64)
+  let (ids, _) = nb_top_k(l1, 1)
+  assert_eq(ids[0], 17)
 }

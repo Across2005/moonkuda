@@ -79,8 +79,10 @@ pub struct LmHeadScratch {
   bytes : Int
 }
 
-///| Allocate the scratch buffers for the LM-head path.
-pub fn lmhead_scratch_alloc(vocab : Int) -> Result[LmHeadScratch, TransportError] {
+///| Allocate the scratch buffers for the LM-head path (normed buffer sized
+///| for the model's hidden dim; the legacy 1024-wide variant is kept below).
+pub fn lmhead_scratch_alloc_dim(vocab : Int, dim : Int)
+  -> Result[LmHeadScratch, TransportError] {
   match transport_init() {
     Err(e) => Err(e)
     Ok(_) => {
@@ -94,7 +96,7 @@ pub fn lmhead_scratch_alloc(vocab : Int) -> Result[LmHeadScratch, TransportError
           Ok(out[0])
         }
       }
-      let normed = match alloc(1024) { Ok(v) => v; Err(e) => return Err(e) }
+      let normed = match alloc(dim) { Ok(v) => v; Err(e) => return Err(e) }
       let logits = match alloc(vocab) { Ok(v) => v; Err(e) => return Err(e) }
       let result = match alloc(1) { Ok(v) => v; Err(e) => return Err(e) }
       let v1 = match alloc(vocab) { Ok(v) => v; Err(e) => return Err(e) }
@@ -104,6 +106,11 @@ pub fn lmhead_scratch_alloc(vocab : Int) -> Result[LmHeadScratch, TransportError
       Ok({ normed: normed, logits: logits, result: result, v1: v1, i1: i1, v2: v2, i2: i2, bytes: bytes })
     }
   }
+}
+
+///| Legacy wrapper: allocate a scratch with a 1024-wide normed buffer.
+pub fn lmhead_scratch_alloc(vocab : Int) -> Result[LmHeadScratch, TransportError] {
+  lmhead_scratch_alloc_dim(vocab, 1024)
 }
 
 ///| Free the scratch buffers.

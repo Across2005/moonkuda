@@ -4,11 +4,16 @@
 
 fn parse_int_arg(s : String) -> Int {
   let mut v = 0
+  let mut neg = false
   for i in 0..<s.length() {
     let c = s[i].to_int()
-    if c >= 48 && c <= 57 { v = v * 10 + (c - 48) }
+    if i == 0 && c == 45 {
+      neg = true
+    } else if c >= 48 && c <= 57 {
+      v = v * 10 + (c - 48)
+    }
   }
-  v
+  if neg { -v } else { v }
 }
 
 fn check(label : String, rc : Int) -> Unit {
@@ -426,6 +431,18 @@ fn main {
     } else {
       let prompt : Array[Int] = [tok]
       ignore(run_nanbeige_forward(snap_path, prompt, steps))
+    }
+    return
+  }
+  if cmd == "nbgpu" {
+    let gidx = if args.length() > 2 { args[2] } else { "" }
+    let tok = if args.length() > 3 { parse_int_arg(args[3]) } else { 1 }
+    let steps = if args.length() > 4 { parse_int_arg(args[4]) } else { 2 }
+    let resident = if args.length() > 5 { parse_int_arg(args[5]) } else { -1 }
+    if gidx.length() == 0 {
+      println("NBGPU: usage: moonkuda nbgpu <model.gidx> [token_id] [steps] [resident_layers]")
+    } else {
+      ignore(run_nanbeige_gpu(gidx, tok, steps, resident))
     }
     return
   }

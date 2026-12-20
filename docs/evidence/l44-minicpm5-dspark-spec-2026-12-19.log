@@ -91,3 +91,21 @@ Draft candidates decoded:
   CLI fixes p_min=0. `sample_from_anchor=false` layout not implemented.
 - No GPU kernels, batched verification, service integration, or confidence
   scheduler yet; no tensor-level numeric cross-check against llama.cpp/DeepSpec.
+
+## Real-weight smoke 3: same prompt, max_new_tokens=8 (MiniCPM direct test)
+
+  $ src.exe m5dspark docs/evidence/moonkuda/weights/minicpm5-moe.gidx \
+      docs/evidence/moonkuda/weights/minicpm5-dspark.gidx \
+      608,4894,304,6918,357 8
+
+  CYCLE 1 start=5 drafts=[35,416,2744,357,280,3060,5545] accepted=0 next=350
+  CYCLE 2 start=6 drafts=[9,130063,51,38,33,702] accepted=0 next=220
+  CYCLE 3 start=7 drafts=[608,4894,304,8181,357] accepted=3 next=5505
+  CYCLE 4 start=11 drafts=[357] accepted=1 next=23594
+  M5DSPARK TOKENS: [8181, 350, 220, 608, 4894, 304, 5505, 357]
+  M5DSPARK STATS: proposals=4 accepted_draft=4 target_forwards=28 total_ms=471344
+  M5DSPARK: PASS
+
+Decoded:
+  "The capital of France is" + " Paris.\n\nThe capital of Japan is"
+  (cycle3 accepted "The capital of", cycle4 accepted " is").

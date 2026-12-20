@@ -538,7 +538,19 @@ bash tools/run_batch_tests.sh \
 - 全量前向为单 token 串行、prompt 逐 token 重算，复杂度 O(n²)；无增量预填充优化。
 - HTTP 服务一次只绑定一个 ready 模型；MKW1 快照小模型服务走 full-stack，GIDX MoE 大模型（qwen4exp/hy-mt3）的完整 GPU 前向目前仍以 CLI `q4full`/`hyfull`/`selfcheck` 与引擎测试为主，服务对 GIDX 条目可能返回旧单层探针口径（`engine_scope=single-full-attention-layer`）。
 - 小快照旧 harness 保留，用于 GPU / sim 逐阶段数值验证，但不作为新架构前向验收门槛。
-- Nanbeige4.3-3B 当前为 CLI 主机 F32 流式前向（无 GPU kernel/量化快照/预填批处理优化）；未接入 HTTP 服务与 workbench catalog。
+- Nanbeige4.3-3B 当前为 CLI 主机 F32 流式前向（无 GPU kernel/量化快照/预填批处理优化）；未接入 HTTP 服务与 workbench catalog。「大部分层常驻 + 少量层 NVMe 预取」的尺寸账本与设计见 `docs/runtime-model-sizes.md`（规划中，尚未实现）。
+
+## 推理时模型实际尺寸（权重账本）
+
+仓库跟踪的 `docs/evidence/moonkuda/weights/*.gidx` 只有 43–63 KB，是索引而不是权重；真实 GGUF / MKW1 快照被 `.gitignore` 忽略，实际大小如下（完整分解、每层尺寸、KV 与层常驻/NVMe 预取公式见 `docs/runtime-model-sizes.md`）：
+
+| 模型 | 本地权重文件实际大小 | 推理时工作集 / 流量（当前实现） |
+| --- | --- | --- |
+| `hy_v3` Hy-MT3-30B-A3B | `hy-mt3-30b-a3b-q4km.gguf`：19,502,694,048 B（19.50 GB，Q4_K_M） | VRAM Tier0 ≈2.33 GB；每 token top-8 专家 ≈1.064 GB（活跃总流量 ≈3.4 GB/token） |
+| `qwen4exp` Qwen4-35B-A3B | 两分片 9,752,076,384 + 11,520,258,240 B = 21,272,334,624 B（约 21.27 GB；文档旧口径约 20.5 GB，UD-IQ1_S） | VRAM Tier0 1.464 GB（token 无关 raw ≈1.71 GB）；每 token 活跃专家 ≈0.25 GB；SSM delta 状态 60 MiB |
+| `gemma4` 26B-A4B | `gemma-4-26B-A4B-it-QAT-Q4_0.gguf`：14,439,363,264 B（14.44 GB，QAT Q4_0） | 当前为 host GIDX 完整前向；未接入 GPU Tier0 |
+| `nanbeige` Nanbeige4.3-3B | MKW1 F32 快照 `nanbeige43-3b-full.bin`：16,679,202,816 B（16.68 GB）= emb 2.042 GB + lm_head 2.042 GB + 22 层 × 572.55 MB | 当前主机 F32 逐层流式：每 token 两圈读约 25.19 GB 层权重 + 2.04 GB lm_head ≈27.23 GB。量化后整模型估算：Q4_K 2.35 GB / Q6_K 3.42 GB / Q8_0 4.43 GB / BF16 8.34 GB；8 GB 卡（空闲约 4.4 GB、4K F16 KV）下 Q4_K 可 22 层全常驻，Q8_0 约 17/22 层常驻 + 5 层 NVMe 预取（≈1.52 GB/token），BF16 仅约 7/22 层常驻（≈8.59 GB/token） |
+| MKW1 F32 快照（本机验证） | `qwen08b-full.bin`：3,009,588,950 B（3.01 GB）；`qwen2b-full.bin`：7,527,319,259 B（7.53 GB）；Sage 2B：7,527,319,262 B（7.53 GB） | 不量化，推理按 F32 载荷读取 |
 
 ## 文档索引
 
@@ -573,6 +585,7 @@ bash tools/run_batch_tests.sh \
 | L43 Phase 2 节点化自检证据 | `docs/evidence/l43-phase2-selfcheck-nodes-2026-12-19.log` |
 | ModelScope 候选模型调研（2026-12-18） | `docs/evidence/modelscope-candidates-2026-12-18.md` |
 | Nanbeige4.3-3B 架构与前向 | `docs/evidence/nanbeige-research-2026-12-18.md` |
+| 推理时模型实际尺寸与 Nanbeige 层常驻/NVMe 预取账本 | `docs/runtime-model-sizes.md` |
 | 验收日志 | `docs/evidence/selfcheck.log`、`docs/evidence/batch-hy-mt3.log` |
 
 ## 第三方许可与致谢

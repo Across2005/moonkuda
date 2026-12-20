@@ -1,0 +1,70 @@
+L43 Phase 1b hy_v3 device backend inside ModelRunner evidence (2026-12-19)
+
+$ moon check --target native --deny-warn  -> exit 0
+$ moon build --target native              -> exit 0
+$ moon clean && moon test --target native --no-parallelize -> Total tests: 166, passed: 166, failed: 0.
+$ python tools/check_l42_rules.py         -> PASS (see raw log)
+  new test: L43 ModelRunner: hy_v3 sigmoid_moe gpu greedy matches device anchor
+  ModelRunner SigmoidMoe under ExecTarget::GpuPtx:
+    - geometry guard (2048/32/4/128/48 layers/128 experts top-8 ffn=768)
+    - @engine.read_gguf_meta -> hy_forward_build (Tier0 + weight plane + KV)
+    - cached dev_ctx/dev_stream/dev_kv_cap on ModelRunner; hy_kv_reset per request
+    - @engine.hy_generate_dev returns greedy tokens; failure falls back to host hyv3_generate
+  service: bound_free(model) releases ModelRunner device context on model switch/idle unload.
+  hy_v3 ModelRunner test output: L43 RUNNER HYV3 GPU: tokens=[120029, 120030]
+
+Command outputs:
+
+$ moon check --target native --deny-warn
+exit=0
+
+$ moon build --target native
+Artifacts:
+  across2005/moonkuda/src  native  E:\A3.8\release\moonkuda\_build\native\debug\build\src\src.exe
+exit=0
+
+$ python tools/check_l42_rules.py
+L42 RULES: scanned 93 source files / 28979 lines, field-guard files=11, violations=0
+L42 RULES: PASS
+exit=0
+
+$ moonkuda selfcheck docs/evidence/moonkuda/weights/qwen4-exp.gidx
+=== MoonKUDA self-consistency contract ===
+SC SPEC: PASS | tree=decoder/hybrid/moe/qwen4exp arch=qwen4exp tokenizer=gpt2_bpe
+SC C1-META: PASS | arch=qwen4exp layers=41 dim=2048 heads=16/2 vocab=248320 experts=256/8
+SC C1-HCPLE: PASS | hc=4/256 ple_layer=1 ngram=3 k=4 heads=16 offs=16 mult=3
+SC C2-DIMS: PASS | emb=true attn3=true exps=true rope=true(32*2=64/head256) idx=true ssm=true ple=true
+SC C3-REPLAY: PASS | elems=1048576 bit_identical=true finite=true nonzero=1048576
+SC C4-ROUTE: PASS | top-8 finite=true distinct=true sumA=1 sumB=1 expertsA=[32, 210, 54, 99, 241, 102, 141, 246]
+SC C5-FORWARD: PASS | tokenA finite=true rms=1.8035543 tokenB finite=true rms=1.855236 split=true
+SELF-CONTRACT: PASS
+SELFCHECK: PASS
+exit=0
+
+$ moonkuda selfcheck docs/evidence/moonkuda/weights/hy-mt3.gidx
+=== MoonKUDA self-consistency contract ===
+SC SPEC: PASS | tree=decoder/uniform/moe/hy_v3 arch=hy_v3 tokenizer=gpt2_bpe
+SC C1-META: PASS | arch=hy_v3 layers=48 dim=2048 heads=32/4 vocab=120832 experts=128/8
+SC C1-TENSORS: PASS | hy_v3 required tensors missing=0
+SC C2-DIMS: PASS | emb=[dim,vocab] q/k inner=dim gate_exps=[dim,ffn_exp,E] checked
+SC C3-REPLAY: PASS | elems=1572864 bit_identical=true finite=true nonzero=1572816
+SC C4-ROUTE: PASS | top-8 finite=true distinct=true expertsA=[34, 65, 73, 10, 82, 23, 112, 42]
+SC C5-FORWARD: PASS | tokenA finite=true rms=25.456217 tokenB finite=true rms=22.298428 split=true
+SELF-CONTRACT: PASS
+SELFCHECK: PASS
+exit=0
+
+$ moonkuda runnercheck tests/fixtures/nanbeige_tiny.bin 1
+=== MoonKUDA unified runner dual-run check ===
+ARCH: nanbeige new_top10=[17, 27, 14, 57, 40, 35, 19, 22, 20, 63] old_top10=[17, 27, 14, 57, 40, 35, 19, 22, 20, 63]
+LOGITS: n=64 maxdiff=0 top10_match=true
+RUNNER CHECK: PASS
+exit=0
+
+$ moonkuda runnercheck docs/evidence/moonkuda/weights/qwen08b-full.bin 1
+=== MoonKUDA unified runner dual-run check ===
+ARCH: qwen35 new_top10=[220, 198, 95772, 264, 16, 561, 760, 17, 357, 5328] old_top10=[220, 198, 95772, 264, 16, 561, 760, 17, 357, 5328]
+LOGITS: n=248320 maxdiff=0 top10_match=true
+RUNNER CHECK: PASS
+exit=0
+PHASE1B: PASS

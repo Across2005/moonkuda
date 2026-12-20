@@ -392,6 +392,7 @@ pub fn serve(port : Int, host : String, models : Array[ModelEntry],
       Some(b) => {
         if idle_unload_sec > 0 && idle_ms > idle_unload_sec.to_int64() * 1000L {
           println("MODEL: sleep key=\{b.entry.key} idle=\{idle_unload_sec}s")
+          bound_free(b)
           reset_active_snapshot()
           active = None
         }

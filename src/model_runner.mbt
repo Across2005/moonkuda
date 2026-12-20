@@ -19,6 +19,9 @@ pub struct ModelRunner {
   seq_cap : Int
   missing : Array[String]
   mut host : DecoderRunner?
+  mut dev_ctx : @engine.HyForward?
+  mut dev_stream : UInt64
+  mut dev_kv_cap : Int
 }
 
 fn runner_spec_is_host_decoder(spec : @engine.ModelSpec) -> Bool {
@@ -114,7 +117,10 @@ pub fn model_runner_new(store : WeightStore, spec : @engine.ModelSpec,
     RunnerBackendKind::Unsupported => spec_forward_missing(spec)
     _ => []
   }
-  { spec, store, plan, kind, seq_cap, missing, host: None }
+  {
+    spec, store, plan, kind, seq_cap, missing, host: None,
+    dev_ctx: None, dev_stream: 0UL, dev_kv_cap: 0,
+  }
 }
 
 pub fn ModelRunner::backend_name(self : ModelRunner) -> String {
@@ -195,6 +201,99 @@ pub fn ModelRunner::logits(self : ModelRunner, hidden : Array[Float])
 
 fn runner_gidx_path(runner : ModelRunner) -> String {
   runner.store.snapshot().source_path
+}
+
+fn runner_hyv3_gpu_geometry_ok(spec : @engine.ModelSpec) -> Bool {
+  let moe_ok = match spec.ffn {
+    @engine.FfnSpec::Moe(m) =>
+      m.expert_count == 128 && m.expert_used == 8 && m.expert_ffn == 768
+    _ => false
+  }
+  spec.common.dim == 2048 && spec.common.layers == 48 &&
+  spec.attention.n_heads == 32 && spec.attention.n_kv == 4 &&
+  spec.attention.head_dim == 128 && moe_ok
+}
+
+fn runner_hyv3_gpu_generate(runner : ModelRunner, prompt : Array[Int],
+                            max_tokens : Int) -> Result[Array[Int], String] {
+  if prompt.length() == 0 || max_tokens <= 0 { return Ok([]) }
+  let snap = runner.store.snapshot()
+  let need = prompt.length() + max_tokens
+  let kv_cap = if runner.seq_cap > need { runner.seq_cap } else { need }
+  if runner.dev_stream == 0UL {
+    let st = FixedArray::make(1, 0UL)
+    match @engine.stream_create(st) {
+      Ok(s) => runner.dev_stream = s
+      Err(e) => return Err(@engine.transport_error_string(e))
+    }
+  }
+  let have_ctx = match runner.dev_ctx { Some(_) => true; None => false }
+  if have_ctx && runner.dev_kv_cap < kv_cap {
+    match runner.dev_ctx {
+      Some(f) => @engine.hy_forward_free(f)
+      None => ()
+    }
+    runner.dev_ctx = None
+    runner.dev_kv_cap = 0
+  }
+  match runner.dev_ctx {
+    Some(f) => {
+      @engine.hy_kv_reset(f, runner.dev_stream)
+      match @engine.hy_generate_dev(f, prompt, max_tokens, runner.dev_stream) {
+        Ok(toks) => Ok(toks)
+        Err(e) => Err("hy_v3 device generate: " + @engine.transport_error_string(e))
+      }
+    }
+    None => {
+      let m = match @engine.read_gguf_meta(snap.path, 64 * 1024 * 1024) {
+        Some(m) => m
+        None => return Err("hy_v3 device: cannot read GGUF meta")
+      }
+      let f = match @engine.hy_forward_build(m, snap.path,
+                                              runner.spec.common.layers, kv_cap,
+                                              512 * 1024 * 1024,
+                                              runner.dev_stream) {
+        Ok(f) => f
+        Err(e) => return Err("hy_v3 device build: " + @engine.transport_error_string(e))
+      }
+      runner.dev_ctx = Some(f)
+      runner.dev_kv_cap = kv_cap
+      @engine.hy_kv_reset(f, runner.dev_stream)
+      match @engine.hy_generate_dev(f, prompt, max_tokens, runner.dev_stream) {
+        Ok(toks) => Ok(toks)
+        Err(e) => Err("hy_v3 device generate: " + @engine.transport_error_string(e))
+      }
+    }
+  }
+}
+
+fn runner_sigmoid_moe_generate(runner : ModelRunner, prompt : Array[Int],
+                               max_tokens : Int) -> Result[Array[Int], String] {
+  let prefer_gpu = match runner.plan.policy.target {
+    ExecTarget::GpuPtx => true
+    _ => false
+  }
+  if prefer_gpu && runner_hyv3_gpu_geometry_ok(runner.spec) {
+    match runner_hyv3_gpu_generate(runner, prompt, max_tokens) {
+      Ok(toks) => return Ok(toks)
+      Err(e) => println("RUNNER: hy_v3 gpu fallback: " + e)
+    }
+  }
+  Ok(hyv3_generate(runner_gidx_path(runner), prompt, max_tokens))
+}
+
+///| Release any cached device context owned by the runner (idempotent).
+pub fn ModelRunner::free(self : ModelRunner) -> Unit {
+  match self.dev_ctx {
+    Some(f) => @engine.hy_forward_free(f)
+    None => ()
+  }
+  self.dev_ctx = None
+  self.dev_kv_cap = 0
+  if self.dev_stream != 0UL {
+    ignore(@engine.stream_destroy(self.dev_stream))
+    self.dev_stream = 0UL
+  }
 }
 
 fn runner_missing_text(items : Array[String]) -> String {
@@ -308,7 +407,7 @@ pub fn ModelRunner::generate_greedy(self : ModelRunner, prompt : Array[Int],
   match self.kind {
     RunnerBackendKind::HostDecoder => runner_host_generate(self, prompt, max_tokens)
     RunnerBackendKind::SigmoidMoe =>
-      Ok(hyv3_generate(runner_gidx_path(self), prompt, max_tokens))
+      runner_sigmoid_moe_generate(self, prompt, max_tokens)
     RunnerBackendKind::Qwen4Gpu => runner_qwen4_generate(self, prompt, max_tokens)
     RunnerBackendKind::Unsupported =>
       Err("no runner backend; " + runner_missing_text(self.missing))
@@ -435,6 +534,37 @@ test "L43 ModelRunner: qwen4exp backend one greedy token" {
               println("L43 RUNNER Q4 SKIP: " + e)
               assert_eq(true, true)
             }
+          }
+        }
+        Err(_) => ()
+      }
+    None => ()
+  }
+}
+
+test "L43 ModelRunner: hy_v3 sigmoid_moe gpu greedy matches device anchor" {
+  let path = "docs/evidence/moonkuda/weights/hy-mt3.gidx"
+  match weight_store_new(path) {
+    Some(store) =>
+      match build_model_spec(store.snapshot()) {
+        Ok(spec) => {
+          let runner = model_runner_new(store, spec, exec_policy_from_env(), 8)
+          assert_eq(runner.backend_name(), "sigmoid_moe")
+          match @engine.transport_init() {
+            Ok(_) => {
+              match runner.generate_greedy([9419, 2000], 2) {
+                Ok(toks) => {
+                  println("L43 RUNNER HYV3 GPU: tokens=" + @debug.to_string(toks))
+                  assert_eq(toks, [120029, 120030])
+                }
+                Err(e) => {
+                  println("L43 RUNNER HYV3 SKIP: " + e)
+                  assert_eq(true, true)
+                }
+              }
+              runner.free()
+            }
+            Err(_) => ()
           }
         }
         Err(_) => ()

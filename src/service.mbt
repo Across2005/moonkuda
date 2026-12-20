@@ -154,6 +154,14 @@ pub fn request_model(body : String) -> String {
   }
 }
 
+///| Release any model-owned runner/device context (idempotent).
+pub fn bound_free(model : BoundModel) -> Unit {
+  match model.runner {
+    Some(r) => r.free()
+    None => ()
+  }
+}
+
 ///| Activate the requested model, switching when the active model differs.
 ///| An unknown or not-ready id returns None so the HTTP layer can reject it.
 pub fn ensure_bound(models : Array[ModelEntry], bound : BoundModel?, key : String) -> BoundModel? {
@@ -161,6 +169,7 @@ pub fn ensure_bound(models : Array[ModelEntry], bound : BoundModel?, key : Strin
   match bound {
     Some(b) => {
       if b.entry.key == key { return Some(b) }
+      bound_free(b)
     }
     None => ()
   }

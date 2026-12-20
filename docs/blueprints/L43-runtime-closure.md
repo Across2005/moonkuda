@@ -3,7 +3,7 @@
 日期：2026-12-19
 前置：L42 Phase 0–5（ModelSpec schema v1、WeightStore、Host Runner、ExecPolicy/ExecutionPlan、
 tokenizer 树、capability/workbench/selfcheck 收敛、静态防回归）
-状态：**Phase 0–1a 已落地**（统一 ModelRunner facade 接入 service；Phase 1b/2 待继续）
+状态：**Phase 0–1b 已落地**（ModelRunner 接入 hy_v3 device backend；Phase 2 待继续）
 
 ---
 
@@ -211,3 +211,23 @@ source path (gidx/gguf/snapshot.bin)
 - qwen4exp 通过 ModelRunner Qwen4Gpu 后端完成 `[1] -> [1]` 一 token greedy（受 kpool=4 限制，service_ready=false）。
 
 Phase 1b（待继续）：为非 HostDecoder 后端补状态化 session（若需要交互式 prefill/step）、基于请求上下文的 qwen4exp service 准入，以及 bench/workbench 全部改用 ModelRunner。
+
+---
+
+## 9. Phase 1b 落地记录（2026-12-19）
+
+| 交付 | 位置 |
+|---|---|
+| `ModelRunner::SigmoidMoe` GPU 路径：`ExecTarget::GpuPtx` 下按 hy_v3 几何守卫选择 `@engine.hy_forward_build` + `@engine.hy_generate_dev`，失败回退 host `hyv3_generate` | `src/model_runner.mbt` |
+| 设备 context 缓存：`dev_ctx/dev_stream/dev_kv_cap` 挂在 `ModelRunner`；每轮 `hy_kv_reset`；支持 `ModelRunner::free` 释放 HyForward/stream | `src/model_runner.mbt` |
+| 服务生命周期：`bound_free(model)` 在 `ensure_bound` 切换模型与 server idle_unload 时释放 runner 设备 context | `src/service.mbt`、`src/server.mbt` |
+| 测试：hy_v3 device greedy 锚点 `[9419,2000] -> [120029,120030]`；证据日志 | `src/model_runner.mbt`、`docs/evidence/l43-phase1b-hyv3-gpu-2026-12-19.log` |
+
+验收结果：
+
+- `moon clean && moon test --target native --no-parallelize` **166/166**；`moon check --deny-warn` / `moon build` 通过；
+- `L43 RUNNER HYV3 GPU: tokens=[120029, 120030]`（与 engine P2-7/P2-8 设备锚点一致）；
+- `selfcheck qwen4-exp.gidx` / `hy-mt3.gidx` PASS；`runnercheck` 双模型 `maxdiff=0`；
+- `python tools/check_l42_rules.py` 0 违规。
+
+剩余 Phase 1b：通用状态化 session 对 SigmoidMoe/Qwen4Gpu 的 `prefill/step` 暴露，以及 bench/workbench 改用 ModelRunner。

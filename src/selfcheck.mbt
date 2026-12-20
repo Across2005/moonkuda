@@ -141,8 +141,16 @@ pub fn run_selfcheck(gidx_path : String) -> Bool {
   let c4 = sc_route(snap)
   let mut c5 = true
   if sc_node_is_sigmoid_moe(spec) {
-    let (f1, t1, r1) = sc_forward(snap, 1)
-    let (f2, t2, r2) = sc_forward(snap, 2)
+    let (f1, t1, r1) = if spec.attention.attention_gate {
+      minicpm5_forward_health(snap, 1)
+    } else {
+      sc_forward(snap, 1)
+    }
+    let (f2, t2, r2) = if spec.attention.attention_gate {
+      minicpm5_forward_health(snap, 2)
+    } else {
+      sc_forward(snap, 2)
+    }
     let bounded = r1 < 10000.0 && r2 < 10000.0 && r1 > 0.0 && r2 > 0.0
     c5 = f1 && f2 && bounded && t1 != t2
     sc_line("C5-FORWARD", c5, "tokenA finite=\{f1} rms=\{r1} " +

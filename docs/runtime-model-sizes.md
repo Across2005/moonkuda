@@ -298,3 +298,39 @@ Windows 页缓存，以下为实测值而非冷盘承诺。完整输出见
   （145–149 GB/s）；下一步要靠 Q4_K 减少字节或批量 prefill 摊销读量。
 - `resident=17` 仍是 IO bound：每 token 1.521 GB 流式读取，414–457 ms/token
   （~3.2–3.7 GB/s 有效，页面缓存偏暖口径）。
+
+## 8. MiniCPM5-15B-A2.5B（minicpm5_moe，2026-12-19）
+
+来源：`models/candidates/MiniCPM5-15B-A2.5B/MiniCPM5-15B-A2.5B-Q4_K_M.gguf`
+（9,115,883,936 B；418 张量；Q4_K 265 / Q6_K 42 / F32 111；GGUF 头部
+5,150,240 B）。配置：28 层，hidden=2048，layer 0 dense（ffn=8192），
+layers 1..27 MoE（160 专家 / top-16，expert_ffn=512，1 共享专家，
+sigmoid router + `exp_probs_b.bias`，weights_norm，scale=3.66），
+GQA 32/2×128，attention gate，FullNeoX RoPE theta=5e6，vocab=130560，
+未共享 lm_head。
+
+完整张量载荷 9,110,733,696 B（总参数 15,002,556,640）。构成：
+
+| 部分 | 字节 |
+| --- | ---: |
+| `token_embd.weight`（Q4_K，[2048,130560]） | 150,405,120 |
+| `output.weight`（Q6_K，[2048,130560]） | 219,340,800 |
+| 28 层注意力（q/k/v/o/gate + norm） | 414,998,528 |
+| layer 0 dense FFN（gate/up/down + norm） | 32,645,120 |
+| 27 层 MoE 静态 FFN（router/bias/共享专家） | 86,696,832 |
+| 27 层全部路由专家（160/层，Q4_K gate/up + Q6_K down） | 8,206,639,104 |
+
+每 token 活跃读取量（当前主机 GIDX 流式，全量 28 层注意力 + layer 0 dense
++ MoE 静态 FFN + 每层 top-16 专家切片 + 一行 embedding + lm_head + output_norm）
+= **1,634,887,680 B（≈1.63 GB）**。其中每个专家切片 gate 589,824 B +
+up 589,824 B + down 860,160 B = 2,039,808 B，top-16/层 32,636,928 B，
+27 层合计 881,197,056 B。
+
+实测（native debug，单流 smoke）：`m5full` token 0 为 28 层 12,796 ms
++ LM head 1,704 ms；`m5prompt` 5 token prompt + 4 生成步共 121,829 ms
+（≈13.5 s/forward）。`selfcheck` C1–C5 全 PASS；`The capital of France is`
+贪心生成 ` Paris.\n\nThe`。DSpark 草稿 GGUF `MiniCPM5-15B-A2.5B-DSpark.gguf`
+为 862,445,472 B（62 张量，5 层 Qwen3 骨架 + fc[10240,2048] +
+markov_w1/w2[256,130560] + conf_proj[2304,1]），不含 token_embd/output；
+MoonKUDA 尚未实现 DSpark 投机前向与调度，详见
+`docs/evidence/l44-minicpm5-dspark-deploy-2026-12-19.log`。

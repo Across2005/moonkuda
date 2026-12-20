@@ -1,0 +1,138 @@
+# L44 MiniCPM5-15B-A2.5B / DSpark deployment test (2026-12-19)
+
+Environment: Windows / i7-14650HX / RAM 15.7 GB / RTX 5060 Laptop 8 GB / E: NVMe.
+Engine: MoonKUDA native debug (`_build/native/debug/build/src/src.exe`).
+
+## 1. Files downloaded (ModelScope, models/candidates/)
+
+- Target `OpenBMB/MiniCPM5-15B-A2.5B-GGUF`:
+  `models/candidates/MiniCPM5-15B-A2.5B/MiniCPM5-15B-A2.5B-Q4_K_M.gguf`
+  9,115,883,936 B (8.49 GiB; 418 tensors, Q4_K/Q6_K/F32, header 5,150,240 B).
+  Plus config/tokenizer files from `OpenBMB/MiniCPM5-15B-A2.5B`.
+- Draft `OpenBMB/MiniCPM5-15B-A2.5B-DSpark-GGUF`:
+  `models/candidates/MiniCPM5-15B-A2.5B-DSpark/MiniCPM5-15B-A2.5B-DSpark.gguf`
+  862,445,472 B (62 tensors, BF16/F32).
+
+## 2. Target GGUF metadata (Q4_K_M)
+
+general.architecture = minicpm5_moe
+block_count = 28, embedding_length = 2048, feed_forward_length = 8192
+attention.head_count = 32, head_count_kv = 2, key_length = value_length = 128
+rope.freq_base = 5000000.0, rope.dimension_count = 128
+expert_count = 160, expert_used_count = 16, expert_feed_forward_length = 512
+expert_shared_count = 1, expert_weights_norm = True, expert_weights_scale = 3.66
+expert_gating_func = 2, leading_dense_block_count = 1
+vocab = 130560, eos = 1, bos = 0, tokenizer gpt2/minicpm5
+
+Tensor types: 265 × Q4_K (12), 42 × Q6_K (14), 111 × F32 (0).
+Ledger: token_embd 150,405,120 B; output (Q6_K) 219,340,800 B;
+28 attention blocks 414,998,528 B; layer-0 dense FFN 32,645,120 B;
+27 MoE layers static FFN (router/bias/shared) 86,696,832 B;
+all routed expert tensors 8,206,639,104 B.
+Active per token (static + top-16 expert slices + LM head + one embedding row)
+= 1,634,887,680 B (~1.635 GB); total tensor payload 9,110,733,696 B;
+total parameters 15,002,556,640.
+
+## 3. Index + ModelSpec sidecar
+
+Generated with `tools/export_minicpm5_gidx.py`:
+
+  GIDX docs/evidence/moonkuda/weights/minicpm5-moe.gidx: 28,581 B, 418 tensors
+  SPEC docs/evidence/moonkuda/weights/minicpm5-moe.gidx.spec.json
+  TREE decoder/uniform/moe/minicpm5_moe
+  attention=gqa/separate, attention_gate=true, qk_norm=false, full_neox(128) theta=5e6
+  ffn=moe(e=160/16, ffn=512, router=sigmoid, shared=true, weights_norm=true, scale=3.66)
+
+`src.exe ginfo docs/evidence/moonkuda/weights/minicpm5-moe.gidx`:
+
+  GIDX: arch=minicpm5_moe model=minicpm5_moe layers=28 dim=2048 experts=160/16
+        ffn_exp=512 vocab=130560 tensors=418 version=3
+        moe_ext=[0, 1, 2, 1080704369]
+  GINFO: PASS
+
+`src.exe specdump docs/evidence/moonkuda/weights/minicpm5-moe.gidx`:
+
+  SOURCE: path=docs/evidence/moonkuda/weights/minicpm5-moe.gidx format=GIDX
+  META: source=docs/evidence/moonkuda/weights/minicpm5-moe.gidx.spec.json
+  TREE: decoder/uniform/moe/minicpm5_moe
+  SPEC: schema=1 arch=minicpm5_moe ... attention=gqa/qkvo/rope=full(128)
+        state=kv ffn=moe(e=160/16,ffn=512,router=sigmoid,shared=true)
+        residual=standard tied_lm_head=false tokenizer=gpt2_bpe roles=21
+  SPECDUMP: PASS
+
+## 4. Implemented forward
+
+New `src/minicpm5.mbt` (host streaming GGUF/GIDX path):
+- Attention: GQA 32/2×128, full-head NeoX RoPE theta=5e6, no QK norm,
+  sigmoid(attn_gate @ attn_norm(h)) * attn_out before output projection.
+- Layer 0 dense SwiGLU; layers 1..27 MoE: sigmoid router + exp_probs_b.bias
+  for selection, unbiased probs, weights_norm, scale 3.66, top-16 routed experts
+  (expert ffn 512) + 1 shared expert (512).
+- Streaming C GEMV helpers `moonku_gguf_gemv_rows` / `moonku_gguf_gemv_expert`
+  read quantized rows directly from GGUF (no FP32 tensor materialization).
+- CLI: `m5full <gidx> [token]`, `m5gen <gidx> [token] [steps]`,
+  `m5prompt <gidx> <id1,id2,...> [steps]`.
+- ModelRunner sigmoid-MoE branch dispatches gated-attention specs to
+  `minicpm5_generate`; selfcheck C5 dispatches to `minicpm5_forward_health`;
+  `FfnExpProbsB` role candidates accept `exp_probs_b.bias`.
+
+## 5. Real-weight smoke results
+
+### 5.1 Single-token full forward (`m5full ... 0`)
+
+  MODEL: arch=minicpm5_moe layers=28 dim=2048 heads=32/2 hd=128 ffn=8192
+         experts=160/16 ffn_exp=512 vocab=130560
+  PLAN: tree=decoder/uniform/moe/minicpm5_moe ops=host target=cpu_host ...
+  LAYER RMS (every 6): [0.052825615, 3.1399121, 4.14792, 5.147464, 5.7925897, 7.847516]
+  LAYERS: 28 done in 12796 ms
+  FINAL HIDDEN: dim=2048 min=-72.802345 max=213.46284 finite=true
+  TOP-10 TOKENS: [5, 11127, 45050, 1307, 608, 10013, 5298, 58, 62, 54]
+  LM HEAD: 1704 ms
+  stderr top10 logits: 5:18.19976 11127:12.952357 45050:12.369906 ... 54:9.003512
+
+### 5.2 Greedy generation (`m5prompt ... 608,4894,304,6918,357 4`)
+
+  prompt = "The capital of France is"
+  generated ids = [8181, 350, 220, 608]
+  decoded = " Paris.\n\nThe"
+  full text = "The capital of France is Paris.\n\nThe"
+  M5PROMPT TIMING: total_ms=121829 steps=4
+  (5 prompt tokens + 4 decode forwards = 9 forwards ≈ 13.5 s/token host debug)
+
+### 5.3 Selfcheck contract (`src.exe selfcheck ...minicpm5-moe.gidx`)
+
+  SC SPEC: PASS | tree=decoder/uniform/moe/minicpm5_moe arch=minicpm5_moe
+  SC C1-META: PASS | arch=minicpm5_moe layers=28 dim=2048 heads=32/2 vocab=130560 experts=160/16
+  SC C1-TENSORS: PASS | roles=21 missing=0
+  SC C2-DIMS: PASS | emb=true qkv=true exps=true rope=true idx=true ssm=true ple=true
+  SC C3-REPLAY: PASS | tensor=blk.1.ffn_gate_exps.weight elems=1048576 bit_identical=true finite=true nonzero=1048513
+  SC C4-ROUTE: PASS | router=sigmoid top-16 finite=true distinct=true
+                 expertsA=[141, 109, 76, 47, 81, 21, 42, 153, 89, 102, 79, 57, 64, 54, 43, 46]
+  SC C5-FORWARD: PASS | tokenA finite=true rms=6.421965 tokenB finite=true rms=5.3209825 split=true
+  SELF-CONTRACT: PASS
+  SELFCHECK: PASS
+
+## 6. DSpark draft checkpoint validation
+
+`python tools/inspect_minicpm5_dspark.py` -> DSPARK CHECK: PASS.
+- GGUF arch `dflash`, 5 draft layers, hidden 2048, ffn 8192, heads 32/2×128.
+- `dflash.block_size=7`, `has_confidence_head=true`, `sample_from_anchor=true`.
+- `dflash.target_layers=[2,8,14,20,26]` == HF config `target_layer_ids=[1,7,13,19,25]` + 1.
+- 62 tensors: fc [10240,2048], enc.output_norm [2048], output_norm [2048],
+  per-layer Q/K/V/O + q_norm/k_norm + SwiGLU (5 layers),
+  markov_w1/w2 [256,130560], conf_proj.weight [2304,1] + bias [1].
+- No token_embd / output.weight: draft shares target embedding and LM head.
+- Tokenizer embedded, 130560 tokens.
+
+## 7. Known gaps (not claimed as done)
+
+- MoonKUDA target forward is a host-only smoke path (~13-14 s/token debug on
+  this 8 GB machine); no GPU kernel/pipelining for MiniCPM5-MoE yet.
+- DSpark speculative decoding is NOT implemented in MoonKUDA: no extraction of
+  target hidden states at layers [1,7,13,19,25], no fc/projector, no 7-token
+  block forward, no Markov/confidence head sampling/verification, and no
+  speculative scheduler. The draft checkpoint is downloaded and statically
+  validated only; llama.cpp / vLLM / SGLang DSpark deployment was not run in
+  this environment (no built llama.cpp binary/toolchain available).
+- The target host path is exposed via CLI (`m5full`/`m5gen`/`m5prompt`) and
+  selfcheck; HTTP service still uses its generic probe scope for GIDX models.

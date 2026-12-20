@@ -209,6 +209,7 @@ fn runner_hyv3_gpu_geometry_ok(spec : @engine.ModelSpec) -> Bool {
       m.expert_count == 128 && m.expert_used == 8 && m.expert_ffn == 768
     _ => false
   }
+  !spec.attention.attention_gate &&
   spec.common.dim == 2048 && spec.common.layers == 48 &&
   spec.attention.n_heads == 32 && spec.attention.n_kv == 4 &&
   spec.attention.head_dim == 128 && moe_ok
@@ -269,6 +270,12 @@ fn runner_hyv3_gpu_generate(runner : ModelRunner, prompt : Array[Int],
 
 fn runner_sigmoid_moe_generate(runner : ModelRunner, prompt : Array[Int],
                                max_tokens : Int) -> Result[Array[Int], String] {
+  // Gated-attention sigmoid MoE (MiniCPM5-MoE) has its own host forward.
+  if runner.spec.attention.attention_gate {
+    let toks = minicpm5_generate(runner_gidx_path(runner), prompt, max_tokens)
+    if toks.length() > 0 { return Ok(toks) }
+    return Err("minicpm5 host generate produced no tokens")
+  }
   let prefer_gpu = match runner.plan.policy.target {
     ExecTarget::GpuPtx => true
     _ => false

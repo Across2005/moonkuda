@@ -83,7 +83,10 @@ pub fn hv_route(snap : LazySnapshot, layer : Int, x : Array[Float]) ->
   }
   let bias = match lazy_tensor(snap, pre + "exp_probs_b") {
     Some(w) => w
-    None => return ([], [])
+    None => match lazy_tensor(snap, pre + "exp_probs_b.bias") {
+      Some(w) => w
+      None => return ([], [])
+    }
   }
   let logits = hv_zeros(e)
   hv_gemv(wg, x, logits, dim, e)

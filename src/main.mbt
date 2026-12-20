@@ -446,6 +446,46 @@ fn main {
     }
     return
   }
+  if cmd == "m5full" {
+    let gidx = if args.length() > 2 { args[2] } else { "" }
+    let tok = if args.length() > 3 { parse_int_arg(args[3]) } else { 1 }
+    if gidx.length() == 0 {
+      println("M5FULL: usage: moonkuda m5full <model.gidx> [token_id]")
+    } else {
+      ignore(run_minicpm5_full_forward(gidx, tok))
+    }
+    return
+  }
+  if cmd == "m5gen" {
+    let gidx = if args.length() > 2 { args[2] } else { "" }
+    let tok = if args.length() > 3 { parse_int_arg(args[3]) } else { 1 }
+    let steps = if args.length() > 4 { parse_int_arg(args[4]) } else { 2 }
+    if gidx.length() == 0 {
+      println("M5GEN: usage: moonkuda m5gen <model.gidx> [token_id] [steps]")
+    } else {
+      let t0 = @ffi.moonku_time_ms()
+      let out = minicpm5_generate(gidx, [tok], steps)
+      let t1 = @ffi.moonku_time_ms()
+      println("M5GEN TOKENS: \{@debug.to_string(out)}")
+      println("M5GEN TIMING: total_ms=\{t1 - t0} steps=\{out.length()}")
+    }
+    return
+  }
+  if cmd == "m5prompt" {
+    let gidx = if args.length() > 2 { args[2] } else { "" }
+    let ids = if args.length() > 3 { m5_parse_ids(args[3]) } else { [] }
+    let steps = if args.length() > 4 { parse_int_arg(args[4]) } else { 4 }
+    if gidx.length() == 0 || ids.length() == 0 {
+      println("M5PROMPT: usage: moonkuda m5prompt <model.gidx> <id1,id2,...> [steps]")
+    } else {
+      let t0 = @ffi.moonku_time_ms()
+      let out = minicpm5_generate(gidx, ids, steps)
+      let t1 = @ffi.moonku_time_ms()
+      println("M5PROMPT TOKENS: \{@debug.to_string(out)}")
+      println("M5PROMPT TIMING: total_ms=\{t1 - t0} steps=\{out.length()}")
+    }
+    return
+  }
   if cmd == "specdump" {
     let path = if args.length() > 2 { args[2] } else { "" }
     if path.length() == 0 {

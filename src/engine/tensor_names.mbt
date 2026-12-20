@@ -157,7 +157,7 @@ pub fn role_candidates(role : TensorRole, layer : Int) -> Array[String] {
     FfnGateShexp => [blk_name(layer, "ffn_gate_shexp.weight")]
     FfnUpShexp => [blk_name(layer, "ffn_up_shexp.weight")]
     FfnDownShexp => [blk_name(layer, "ffn_down_shexp.weight")]
-    FfnExpProbsB => [blk_name(layer, "exp_probs_b")]
+    FfnExpProbsB => [blk_name(layer, "exp_probs_b"), blk_name(layer, "exp_probs_b.bias")]
     HcAttnNorm => [blk_name(layer, "hc_attn_norm.weight")]
     HcFfnNorm => [blk_name(layer, "hc_ffn_norm.weight")]
     HcAttnUp => [blk_name(layer, "hc_attn_up.weight")]

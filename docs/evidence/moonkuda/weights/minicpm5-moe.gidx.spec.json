@@ -1,0 +1,187 @@
+{
+  "schema_version": 1,
+  "arch_id": "minicpm5_moe",
+  "tree_path": [
+    "decoder",
+    "uniform",
+    "moe",
+    "minicpm5_moe"
+  ],
+  "common": {
+    "dim": 2048,
+    "ffn": 8192,
+    "vocab": 130560,
+    "layers": 28,
+    "declared_layers": 28,
+    "context": 524288,
+    "eps": 9.999999974752427e-07
+  },
+  "schedule": {
+    "kind": "uniform"
+  },
+  "attention": {
+    "kind": "gqa",
+    "qkv_layout": "separate",
+    "n_heads": 32,
+    "n_kv": 2,
+    "head_dim": 128,
+    "qk_norm": false,
+    "v_norm": false,
+    "attention_gate": true,
+    "causal": true,
+    "rope": {
+      "kind": "full_neox",
+      "theta": 5000000.0,
+      "dim_count": 128,
+      "sections": []
+    }
+  },
+  "state": {
+    "kind": "kv_only",
+    "ssm_state": 0,
+    "ssm_group": 0,
+    "ssm_dt_rank": 0,
+    "ssm_inner": 0,
+    "ssm_conv": 0,
+    "fused_qkv_gate": false
+  },
+  "ffn": {
+    "kind": "moe",
+    "activation": "silu",
+    "expert_count": 160,
+    "expert_used": 16,
+    "expert_ffn": 512,
+    "router": "sigmoid",
+    "weights_norm": true,
+    "gating": 2,
+    "scale": 3.6600000858306885,
+    "shared_expert": true,
+    "per_layer_ffn": []
+  },
+  "residual": {
+    "kind": "standard"
+  },
+  "embedding": {
+    "tied_lm_head": false,
+    "has_lm_head_tensor": true,
+    "has_ple": false,
+    "ple_dim": 0,
+    "ple_layer": -1,
+    "ple_ngram": 0,
+    "ple_heads_per_ngram": 0,
+    "ple_conv_kernel": 0
+  },
+  "extras": {
+    "rope_freqs": false,
+    "indexer_heads": 0,
+    "excluded_blocks": []
+  },
+  "tokenizer": "gpt2_bpe",
+  "tensor_roles": [
+    {
+      "role": "token_embd",
+      "pattern": "token_embd.weight",
+      "required": true
+    },
+    {
+      "role": "output_norm",
+      "pattern": "output_norm.weight",
+      "required": true
+    },
+    {
+      "role": "lm_head",
+      "pattern": "output.weight",
+      "required": true
+    },
+    {
+      "role": "attn_norm",
+      "pattern": "blk.*.attn_norm.weight",
+      "required": true
+    },
+    {
+      "role": "attn_q",
+      "pattern": "blk.*.attn_q.weight",
+      "required": true
+    },
+    {
+      "role": "attn_k",
+      "pattern": "blk.*.attn_k.weight",
+      "required": true
+    },
+    {
+      "role": "attn_v",
+      "pattern": "blk.*.attn_v.weight",
+      "required": true
+    },
+    {
+      "role": "attn_output",
+      "pattern": "blk.*.attn_output.weight",
+      "required": true
+    },
+    {
+      "role": "attn_gate",
+      "pattern": "blk.*.attn_gate.weight",
+      "required": true
+    },
+    {
+      "role": "ffn_norm",
+      "pattern": "blk.*.ffn_norm.weight",
+      "required": true
+    },
+    {
+      "role": "ffn_gate_inp",
+      "pattern": "blk.*.ffn_gate_inp.weight",
+      "required": true
+    },
+    {
+      "role": "ffn_gate_exps",
+      "pattern": "blk.*.ffn_gate_exps.weight",
+      "required": true
+    },
+    {
+      "role": "ffn_up_exps",
+      "pattern": "blk.*.ffn_up_exps.weight",
+      "required": true
+    },
+    {
+      "role": "ffn_down_exps",
+      "pattern": "blk.*.ffn_down_exps.weight",
+      "required": true
+    },
+    {
+      "role": "exp_probs_b",
+      "pattern": "blk.*.exp_probs_b.bias",
+      "required": true
+    },
+    {
+      "role": "ffn_gate_shexp",
+      "pattern": "blk.*.ffn_gate_shexp.weight",
+      "required": true
+    },
+    {
+      "role": "ffn_up_shexp",
+      "pattern": "blk.*.ffn_up_shexp.weight",
+      "required": true
+    },
+    {
+      "role": "ffn_down_shexp",
+      "pattern": "blk.*.ffn_down_shexp.weight",
+      "required": true
+    },
+    {
+      "role": "ffn_gate",
+      "pattern": "blk.0.ffn_gate.weight",
+      "required": true
+    },
+    {
+      "role": "ffn_up",
+      "pattern": "blk.0.ffn_up.weight",
+      "required": true
+    },
+    {
+      "role": "ffn_down",
+      "pattern": "blk.0.ffn_down.weight",
+      "required": true
+    }
+  ]
+}

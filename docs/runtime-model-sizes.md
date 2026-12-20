@@ -332,5 +332,12 @@ up 589,824 B + down 860,160 B = 2,039,808 B，top-16/层 32,636,928 B，
 贪心生成 ` Paris.\n\nThe`。DSpark 草稿 GGUF `MiniCPM5-15B-A2.5B-DSpark.gguf`
 为 862,445,472 B（62 张量，5 层 Qwen3 骨架 + fc[10240,2048] +
 markov_w1/w2[256,130560] + conf_proj[2304,1]），不含 token_embd/output；
-MoonKUDA 尚未实现 DSpark 投机前向与调度，详见
-`docs/evidence/l44-minicpm5-dspark-deploy-2026-12-19.log`。
+MoonKUDA 已原生实现 `m5dspark`（目标层 hidden [1,7,13,19,25] 提取 →
+fc+enc norm → draft 上下文 KV 注入 → 7-token 非因果块 → Markov 链式 bias →
+置信度头 → 目标贪心验证）。实测 “The capital of France is” 4 token：
+3 proposals / 1 accepted draft / 14 target forwards，232.7 s，
+输出 [8181,350,220,608] 与无 draft 的 `m5prompt` 完全一致；当前仅主机
+贪心路径（无概率拒绝采样/置信度调度器/GPU）。详见
+`docs/evidence/l44-minicpm5-dspark-deploy-2026-12-19.log` 与
+`docs/evidence/l44-minicpm5-dspark-spec-2026-12-19.log`；
+研究对齐记录见 `docs/evidence/minicpm5-dspark-research-2026-12-19.md`。

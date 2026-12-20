@@ -377,6 +377,35 @@ pub fn minicpm5_forward_health(snap : LazySnapshot, tok : Int)
   (finite, top, max_rms)
 }
 
+///| One token through all 28 layers, also returning the concatenated hidden
+///| states after the requested 0-based layer indices (DSpark target features).
+fn m5_forward_step_capture(snap : LazySnapshot, tok : Int, kv : Array[Float],
+                           pos : Int, seq_cap : Int,
+                           capture_layers : Array[Int])
+  -> (Array[Float], Array[Float])? {
+  let h0 = match gguf_emb_token(snap, tok) {
+    Some(e) => e
+    None => return None
+  }
+  let mut h = h0
+  let feats : Array[Float] = []
+  for layer in 0..<snap.layers {
+    let ao = m5_attention_step(snap, layer, h, pos, kv, seq_cap)
+    h = m5_ffn_forward(snap, layer, ao)
+    let mut cap = false
+    for c in capture_layers {
+      if c == layer { cap = true }
+    }
+    if cap {
+      for i in 0..<snap.dim { feats.push(h[i]) }
+    }
+  }
+  match m5_output_norm(snap, h) {
+    Some(fin) => Some((fin, feats))
+    None => None
+  }
+}
+
 ///| Parse comma/space separated token ids for CLI smoke tests.
 pub fn m5_parse_ids(s : String) -> Array[Int] {
   let out : Array[Int] = []

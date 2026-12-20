@@ -486,6 +486,18 @@ fn main {
     }
     return
   }
+  if cmd == "m5dspark" {
+    let tg = if args.length() > 2 { args[2] } else { "" }
+    let dg = if args.length() > 3 { args[3] } else { "" }
+    let ids = if args.length() > 4 { m5_parse_ids(args[4]) } else { [] }
+    let maxnew = if args.length() > 5 { parse_int_arg(args[5]) } else { 4 }
+    if tg.length() == 0 || dg.length() == 0 || ids.length() == 0 {
+      println("M5DSPARK: usage: moonkuda m5dspark <target.gidx> <draft.gidx> <id1,id2,...> [max_new_tokens]")
+    } else {
+      ignore(run_minicpm5_dspark(tg, dg, ids, maxnew, 0.0))
+    }
+    return
+  }
   if cmd == "specdump" {
     let path = if args.length() > 2 { args[2] } else { "" }
     if path.length() == 0 {

@@ -42,3 +42,25 @@ test "L44 MiniCPM5 token id list parser" {
   assert_eq(@src.m5_parse_ids(""), [])
   assert_eq(@src.m5_parse_ids("0"), [0])
 }
+
+test "L44 MiniCPM5 DSpark draft GIDX metadata" {
+  let s = @src.load_gguf_direct(
+    "docs/evidence/moonkuda/weights/minicpm5-dspark.gidx",
+  )
+  guard s is Some(snap) else {
+    assert_eq("draft gidx load", "failed")
+    return
+  }
+  assert_eq(snap.arch, "dflash")
+  assert_eq(snap.layers, 5)
+  assert_eq(snap.dim, 2048)
+  assert_eq(snap.n_heads, 32)
+  assert_eq(snap.n_kv, 2)
+  assert_eq(snap.head_dim, 128)
+  assert_eq(snap.tensors.length(), 62)
+  assert_eq(snap.eps, (0.000001 : Float))
+  assert_eq(
+    (snap.rope_freq_base - (5000000.0 : Float)).abs() < (1.0 : Float),
+    true,
+  )
+}

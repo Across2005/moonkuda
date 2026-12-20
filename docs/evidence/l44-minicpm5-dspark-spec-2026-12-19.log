@@ -1,0 +1,93 @@
+# L44 MiniCPM5 + DSpark native speculative decoding evidence (2026-12-19)
+
+Environment: Windows / i7-14650HX / RAM 15.7 GB / RTX 5060 Laptop 8 GB / E: NVMe.
+Engine: MoonKUDA native debug (`_build/native/debug/build/src/src.exe`).
+
+## Reference alignment
+
+- Official code: deepseek-ai/DeepSpec (MIT):
+  `deepspec/modeling/dspark/qwen3/modeling.py`,
+  `deepspec/modeling/dspark/common.py`,
+  `deepspec/modeling/dspark/markov_head.py`,
+  `deepspec/eval/dspark/draft_ops.py`,
+  `deepspec/eval/base_evaluator.py`.
+- llama.cpp native DSpark: `src/models/dspark.cpp`, `src/models/dflash.cpp`,
+  `common/speculative.cpp`, `docs/speculative.md` (PR #25173).
+- vLLM: speculative method `dspark`, `Qwen3DSparkModel`/`DSparkDraftModel`.
+- Research notes: `docs/evidence/minicpm5-dspark-research-2026-12-19.md`.
+
+## New artifacts
+
+- `src/dspark.mbt`: native target-feature extraction consumer, draft encoder,
+  context KV injection, 7-token Qwen3 draft block, shared target LM head,
+  VanillaMarkov head (rank 256), confidence head, greedy verification loop.
+- `src/minicpm5.mbt`: `m5_forward_step_capture` returns hidden states after
+  layers [1,7,13,19,25] (5×2048=10240) with KV cache positions.
+- `docs/evidence/moonkuda/weights/minicpm5-dspark.gidx`: 4,113 B, 62 tensors,
+  arch=dflash, dim=2048, layers=5, heads=32/2, hd=128.
+- `ffi/moonkuda_stub.c`: BF16 fast path in `moonku_gguf_gemv_rows`.
+- `src/engine/gguf.mbt`: scalar bool metadata (vtype 7) retained in int KV map
+  so `dflash.sample_from_anchor` is readable.
+- CLI: `m5dspark <target.gidx> <draft.gidx> <id1,id2,...> [max_new_tokens]`.
+
+## Draft metadata parsed from GGUF via dspark_load
+
+  CONFIG: block_size=7 mask_token_id=5 target_layers(0-based)=[1,7,13,19,25]
+          markov_rank=256 confidence_head=true sample_from_anchor=true
+
+(GGUF raw `dflash.target_layers=[2,8,14,20,26]` minus 1 == config
+`target_layer_ids=[1,7,13,19,25]`; mask token id from
+`tokenizer.ggml.mask_token_id=5`.)
+
+## Real-weight smoke 1: single-token prompt [608] ("The"), max_new_tokens=2
+
+  $ src.exe m5dspark docs/evidence/moonkuda/weights/minicpm5-moe.gidx \
+      docs/evidence/moonkuda/weights/minicpm5-dspark.gidx 608 2
+
+  === MoonKUDA MiniCPM5 + DSpark native speculative decode ===
+  CONFIG: block_size=7 mask_token_id=5 target_layers(0-based)=[1,7,13,19,25] markov_rank=256 confidence_head=true sample_from_anchor=true
+  CYCLE 1 start=1 drafts=[6664] accepted=0 next=852
+  M5DSPARK TOKENS: [242, 852]
+  M5DSPARK STATS: proposals=1 accepted_draft=0 target_forwards=3 total_ms=54203
+  M5DSPARK: PASS
+
+Decoded: "The" -> tokens [242=' ', 852='201'].
+
+## Real-weight smoke 2: "The capital of France is" (ids 608,4894,304,6918,357), max_new_tokens=4
+
+  $ src.exe m5dspark docs/evidence/moonkuda/weights/minicpm5-moe.gidx \
+      docs/evidence/moonkuda/weights/minicpm5-dspark.gidx \
+      608,4894,304,6918,357 4
+
+  === MoonKUDA MiniCPM5 + DSpark native speculative decode ===
+  CONFIG: block_size=7 mask_token_id=5 target_layers(0-based)=[1,7,13,19,25] markov_rank=256 confidence_head=true sample_from_anchor=true
+  CYCLE 1 start=5 drafts=[35, 416, 2744] accepted=0 next=350
+  CYCLE 2 start=6 drafts=[9, 130063] accepted=0 next=220
+  CYCLE 3 start=7 drafts=[608] accepted=1 next=4894
+  M5DSPARK TOKENS: [8181, 350, 220, 608]
+  M5DSPARK STATS: proposals=3 accepted_draft=1 target_forwards=14 total_ms=232656
+  M5DSPARK: PASS
+
+Decode:
+  [8181,350,220,608] -> " Paris.\n\nThe"
+  full -> "The capital of France is Paris.\n\nThe"
+Baseline without draft (`m5prompt ... 4`): [8181,350,220,608] -- identical,
+confirming greedy speculation is output-lossless.
+
+Draft candidates decoded:
+  cycle1: 35='.' 416=' The' 2744=' question' (target token after " Paris"
+          was 350='.\n', a tokenization mismatch, so rejected; candidate text
+          is grammatically plausible)
+  cycle2: 9='</think>' 130063='\n\n' (target chose 220='\n')
+  cycle3: 608='The' accepted (then target next=4894=' capital', trimmed by
+          max_new_tokens=4)
+
+## Known limitations
+
+- Host-only GIDX streaming: target ~13-14 s/token debug, speculative total
+  232.7 s for 5 prompt tokens + 4 generated tokens (14 target forwards).
+- Greedy verification only; probabilistic rejection/residual sampling not yet
+  exposed. Confidence head is computed and `p_min` truncation is in the API but
+  CLI fixes p_min=0. `sample_from_anchor=false` layout not implemented.
+- No GPU kernels, batched verification, service integration, or confidence
+  scheduler yet; no tensor-level numeric cross-check against llama.cpp/DeepSpec.

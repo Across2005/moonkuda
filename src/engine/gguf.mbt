@@ -320,7 +320,7 @@ pub fn read_gguf_meta(path : String, head_bytes : Int) -> GgufMeta? {
       floats.push({ key: key, value: Float::reinterpret_from_int(bits) })
       p = p + 4
     } else if vtype == 0 || vtype == 1 || vtype == 2 || vtype == 3 || vtype == 4 ||
-              vtype == 5 || vtype == 10 || vtype == 11 {
+              vtype == 5 || vtype == 7 || vtype == 10 || vtype == 11 {
       let (v, np) = gg_rd_scalar(buf, p, vtype)
       if np < 0 { return None }
       p = np

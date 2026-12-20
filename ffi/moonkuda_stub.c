@@ -2862,6 +2862,14 @@ int moonku_gguf_gemv_rows(const uint8_t *path, int path_len, int64_t data_off,
         if (ggml_type == 0) {
             const float *rw = (const float *)raw;
             for (int i = 0; i < in_dim; ++i) acc += (double)rw[i] * (double)x[i];
+        } else if (ggml_type == 30) {
+            /* BF16 fast path (DSpark draft matrices): inline bf16 -> f32. */
+            const uint16_t *hw = (const uint16_t *)raw;
+            for (int i = 0; i < in_dim; ++i) {
+                union { uint32_t u; float f; } v;
+                v.u = ((uint32_t)hw[i]) << 16;
+                acc += (double)v.f * (double)x[i];
+            }
         } else {
             int blocks = in_dim / be;
             for (int b = 0; b < blocks; ++b) {

@@ -486,6 +486,17 @@ fn main {
     }
     return
   }
+  if cmd == "m5gpu" {
+    let gidx = if args.length() > 2 { args[2] } else { "" }
+    let ids = if args.length() > 3 { m5_parse_ids(args[3]) } else { [] }
+    let maxnew = if args.length() > 4 { parse_int_arg(args[4]) } else { 4 }
+    if gidx.length() == 0 || ids.length() == 0 {
+      println("M5GPU: usage: moonkuda m5gpu <target.gidx> <id1,id2,...> [max_new_tokens]")
+    } else {
+      ignore(run_minicpm5_gpu(gidx, ids, maxnew))
+    }
+    return
+  }
   if cmd == "m5dspark" {
     let tg = if args.length() > 2 { args[2] } else { "" }
     let dg = if args.length() > 3 { args[3] } else { "" }
@@ -495,6 +506,18 @@ fn main {
       println("M5DSPARK: usage: moonkuda m5dspark <target.gidx> <draft.gidx> <id1,id2,...> [max_new_tokens]")
     } else {
       ignore(run_minicpm5_dspark(tg, dg, ids, maxnew, 0.0))
+    }
+    return
+  }
+  if cmd == "m5dsparkgpu" {
+    let tg = if args.length() > 2 { args[2] } else { "" }
+    let dg = if args.length() > 3 { args[3] } else { "" }
+    let ids = if args.length() > 4 { m5_parse_ids(args[4]) } else { [] }
+    let maxnew = if args.length() > 5 { parse_int_arg(args[5]) } else { 8 }
+    if tg.length() == 0 || dg.length() == 0 || ids.length() == 0 {
+      println("M5DSPARKGPU: usage: moonkuda m5dsparkgpu <target.gidx> <draft.gidx> <id1,id2,...> [max_new_tokens]")
+    } else {
+      ignore(run_minicpm5_dspark_gpu(tg, dg, ids, maxnew, 0.0))
     }
     return
   }

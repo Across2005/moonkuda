@@ -106,8 +106,14 @@ BF16 矩阵逐元素走通用反量化函数。
 - 仅实现贪心（temperature=0）验证路径；概率采样/拒绝采样与 residual 分布采样
   尚未接入（`dp_propose` 内有完整 logits，后续可直接扩展）。
 - `p_min` 置信度前缀截断参数已存在于 API，CLI 暂固定为 0。
-- 目标与 draft 均为主机 GIDX 流式实现（本机 debug 约 13–14 s/target token，
-  Draft 块约 10–15 s），无 GPU kernel、批处理验证、服务接入或置信度调度器。
+- 主机路径：目标与 draft 均为主机 GIDX 流式实现（本机 debug 约 13–14 s/target token，
+  Draft 块约 10–15 s）。
+- GPU 路径（2026-12-19 新增）：`src/engine/minicpm5_dev.mbt` + `src/engine/dspark_dev.mbt`
+  实现 target Tier0 常驻 + WeightPlane 专家流式，draft 5 层/上下文 KV/7-token 块/
+  Markov 链设备执行，CLI 为 `m5gpu` / `m5dsparkgpu`；RTX 5060 8 GB 上 8-token
+  `m5dsparkgpu` 生成 8.9 s，逐 cycle 与主机日志一致（证据
+  `docs/evidence/l44-minicpm5-dspark-gpu-2026-12-19.log`）。仍无批量验证、服务接入
+  或置信度调度器。
 - `sample_from_anchor=false`（SpecForge 奖励锚点槽）格式尚未处理；MiniCPM5
   检查点为 `sample_from_anchor=true`。
 - 数值跨实现（对 llama.cpp/DeepSpec）逐张量对拍尚未做；本轮验证为：

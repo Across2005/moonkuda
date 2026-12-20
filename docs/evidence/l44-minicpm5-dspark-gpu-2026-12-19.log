@@ -1,0 +1,105 @@
+# L44 MiniCPM5 + DSpark GPU speculative decoding evidence (2026-12-19)
+
+Environment: Windows / i7-14650HX / RAM 15.7 GB / RTX 5060 Laptop 8 GB /
+E: NVMe, native debug build (`_build/native/debug/build/src/src.exe`),
+PTX JIT via `nvcuda.dll`.
+
+## Scope
+
+GPU-native path added on top of the host GIDX implementation:
+
+- `src/engine/minicpm5_dev.mbt`: MiniCPM5-15B-A2.5B target on device.
+  - Tier 0 resident: attention q/k/v/o/gate + norms, layer-0 dense FFN,
+    MoE router / `exp_probs_b.bias` / shared expert, output_norm and
+    untied Q6_K `output.weight`.
+  - Routed experts stream through `WeightPlane` with background reader
+    prefetch (tier-1 cache sized from free VRAM, capped 4.2 GB).
+  - KV caches, hidden ping-pong, captured target-layer hidden copies
+    (`d2d_async`) and argmax LM head stay on device.
+  - Token embedding row is dequantized from GGUF on host (Q4_K row) and
+    uploaded per token.
+- `src/engine/dspark_dev.mbt`: DSpark draft + decode loop on device.
+  - Draft Tier 0 resident (5-layer Qwen3 BF16 backbone, `fc.weight`,
+    `enc.output_norm`, `output_norm`, `markov_w1`/`markov_w2`).
+  - Target hidden layers [1,7,13,19,25] concatenated (5×2048) -> fc ->
+    enc norm -> context KV injection with per-head K RMSNorm + NeoX RoPE
+    at absolute positions.
+  - 7-token non-causal block `[anchor, mask x 6]`; block K/V and scores /
+    softmax / weighted sum stay on device.
+  - Base logits via target `output.weight`; VanillaMarkov chain
+    (`markov_w2 @ markov_w1[prev]`, argmax, chained prev) on device.
+  - Confidence head computed on host from 7×2048 hidden rows +
+    dequantized `markov_w1` rows; `p_min` prefix truncation supported.
+  - Greedy target verification; accepted-prefix feature re-injection into
+    draft KV; only 4-byte token ids cross from device to host.
+- `src/minicpm5_gpu.mbt` + `src/main.mbt`:
+  - `m5gpu <target.gidx> <id1,id2,...> [max_new_tokens]` (target-only GPU).
+  - `m5dsparkgpu <target.gidx> <draft.gidx> <id1,id2,...> [max_new_tokens]`
+    (GPU target + GPU DSpark).
+
+## Target-only GPU smoke (baseline consistency)
+
+  $ src.exe m5gpu docs/evidence/moonkuda/weights/minicpm5-moe.gidx \
+      608,4894,304,6918,357 4
+
+  === MoonKUDA MiniCPM5 GPU target ===
+  M5GPU TOKENS: [8181, 350, 220, 608]
+  M5GPU TIMING: build_ms=859 gen_ms=2875 tokens=4
+  M5GPU: PASS
+
+Same tokens as host `m5prompt` baseline (`[8181, 350, 220, 608]`).
+
+## GPU DSpark smoke: "The capital of France is" (max_new_tokens=8)
+
+  $ src.exe m5dsparkgpu \
+      docs/evidence/moonkuda/weights/minicpm5-moe.gidx \
+      docs/evidence/moonkuda/weights/minicpm5-dspark.gidx \
+      608,4894,304,6918,357 8
+
+  === MoonKUDA MiniCPM5 + DSpark GPU speculative decode ===
+  CYCLE 1 start=5 drafts=[35,416,2744,357,280,3060,5545] accepted=0 next=350
+  CYCLE 2 start=6 drafts=[9,130063,51,38,33,702] accepted=0 next=220
+  CYCLE 3 start=7 drafts=[608,4894,304,8181,357] accepted=3 next=5505
+  CYCLE 4 start=11 drafts=[357] accepted=1 next=23594
+  M5DSPARKGPU TOKENS: [8181, 350, 220, 608, 4894, 304, 5505, 357]
+  M5DSPARKGPU STATS: proposals=4 accepted_draft=4 target_forwards=28 build_ms=1594 gen_ms=8906
+  M5DSPARKGPU: PASS
+
+Decoded: `"The capital of France is"` + `" Paris.\n\nThe capital of Japan is"`.
+
+Exact match with the host DSpark log
+(`docs/evidence/l44-minicpm5-dspark-spec-2026-12-19.log`, smoke 3):
+same tokens, same 4 proposals, 4 accepted drafts, 28 target forwards, and
+the same draft candidate lists / `next` ids per cycle. Host run took
+471,344 ms; GPU run took 1,594 ms build + 8,906 ms generation.
+
+## Timing summary (native debug, RTX 5060 Laptop 8 GB)
+
+| Run | Build ms | Gen ms | Notes |
+| --- | ---: | ---: | --- |
+| `m5gpu` 5 prompt + 4 new | 859 | 2,875 | 9 target forwards (~319 ms/forward); repeat 1,515 / 5,594 |
+| `m5dsparkgpu` 5 prompt + 8 new | 1,594 | 8,906 | 28 target forwards + 4 draft blocks; exact host parity |
+
+Timing varies with machine/GPU warm state; token outputs were identical across
+runs.
+
+## Verification
+
+- `moon check --target native --deny-warn`: PASS (0 errors, 0 warnings).
+- `moon build --target native`: PASS.
+- `python tools/check_l42_rules.py`: PASS (0 violations).
+- `moon test --target native --no-parallelize`: PASS (172/172).
+
+## Known limitations
+
+- Greedy verification only; probabilistic rejection/residual sampling not
+  implemented. Confidence head is computed and `p_min` truncation works via
+  the engine API, while CLI passes `p_min=0.0`.
+- `sample_from_anchor=false` draft layout not implemented.
+- Target token embedding row is still host-dequantized and uploaded per
+  token; block token embeddings likewise.
+- Decode loop still forwards verify tokens one position at a time (no
+  batched verification); no HTTP/service integration or confidence
+  scheduler yet.
+- No tensor-level numeric cross-check against llama.cpp/DeepSpec beyond
+  end-to-end greedy parity with the already-aligned host implementation.

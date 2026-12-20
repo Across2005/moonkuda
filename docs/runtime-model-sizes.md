@@ -336,8 +336,14 @@ MoonKUDA 已原生实现 `m5dspark`（目标层 hidden [1,7,13,19,25] 提取 →
 fc+enc norm → draft 上下文 KV 注入 → 7-token 非因果块 → Markov 链式 bias →
 置信度头 → 目标贪心验证）。实测 “The capital of France is” 4 token：
 3 proposals / 1 accepted draft / 14 target forwards，232.7 s，
-输出 [8181,350,220,608] 与无 draft 的 `m5prompt` 完全一致；当前仅主机
-贪心路径（无概率拒绝采样/置信度调度器/GPU）。详见
-`docs/evidence/l44-minicpm5-dspark-deploy-2026-12-19.log` 与
-`docs/evidence/l44-minicpm5-dspark-spec-2026-12-19.log`；
+输出 [8181,350,220,608] 与无 draft 的 `m5prompt` 完全一致。
+GPU 原生路径 `m5gpu` / `m5dsparkgpu`（RTX 5060 Laptop 8 GB）：target
+Tier0 常驻 + WeightPlane 专家流式，draft 5 层/上下文 KV/Markov 链设备执行；
+`m5gpu` 4-token 首测 build 859 ms + gen 2,875 ms（复测 1,515 + 5,594 ms，随机器热态波动）；`m5dsparkgpu` 8-token
+`" Paris.\n\nThe capital of Japan is"`，4 proposals / 4 accepted draft /
+28 target forwards，build 1,594 ms + gen 8,906 ms，逐 cycle draft 候选与主机
+日志完全一致。当前仍仅贪心验证（无概率拒绝采样/置信度调度器/服务接入）。详见
+`docs/evidence/l44-minicpm5-dspark-deploy-2026-12-19.log`、
+`docs/evidence/l44-minicpm5-dspark-spec-2026-12-19.log` 与
+`docs/evidence/l44-minicpm5-dspark-gpu-2026-12-19.log`；
 研究对齐记录见 `docs/evidence/minicpm5-dspark-research-2026-12-19.md`。

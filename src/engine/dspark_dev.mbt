@@ -1,0 +1,630 @@
+///| MiniCPM5 + DSpark GPU speculative decoding.
+///|
+///| Target and draft both run on the device: target static weights + LM head
+///| are Tier 0 resident and routed experts stream through WeightPlane; the
+///| DSpark draft (5-layer Qwen3 BF16 backbone + fc + Markov/confidence heads)
+///| is Tier 0 resident. KV caches, target hidden-layer capture and draft
+///| proposal (7-token non-causal block + Markov chain + argmax) stay on device;
+///| only 4-byte token ids and the 7x2048 hidden rows for confidence cross.
+
+struct M5DraftLayerDev {
+  attn_norm : UInt64
+  q : UInt64
+  k : UInt64
+  v : UInt64
+  o : UInt64
+  q_norm : UInt64
+  k_norm : UInt64
+  ffn_norm : UInt64
+  gate : UInt64
+  up : UInt64
+  down : UInt64
+}
+
+priv struct M5DraftPropDev {
+  tokens : Array[Int]
+}
+
+pub struct M5DSparkGpuResult {
+  tokens : Array[Int]
+  proposals : Int
+  accepted_draft : Int
+  target_forwards : Int
+  log : Array[String]
+}
+
+pub struct M5DSparkGpu {
+  target : M5TargetDev
+  draft_m : GgufMeta
+  draft_path : String
+  fc : UInt64
+  enc_norm : UInt64
+  out_norm : UInt64
+  markov_w1 : UInt64
+  markov_w2 : UInt64
+  markov_w1_off : Int64
+  markov_w1_type : Int
+  markov_w1_row_bytes : Int
+  markov_rank : Int
+  conf_w : FixedArray[Float]
+  conf_b : Float
+  has_conf : Bool
+  dlayers : Array[M5DraftLayerDev]
+  dkv_k : Array[UInt64]
+  dkv_v : Array[UInt64]
+  dasc : M5AttnScratch
+  ddsc : HyDenseScratch
+  dhA : UInt64
+  dhB : UInt64
+  dhidden : UInt64
+  qbuf : UInt64
+  enc : UInt64
+  enc2 : UInt64
+  mbias : UInt64
+  mcol : UInt64
+  mvec : UInt64
+  vf : UInt64
+  block_size : Int
+  mask_token_id : Int
+  target_layers : Array[Int]
+  draft_layers_n : Int
+  dim : Int
+  nh : Int
+  nkv : Int
+  hd : Int
+  qdim : Int
+  kvdim : Int
+  ff : Int
+  feat_dim : Int
+  kv_cap : Int
+  eps : Float
+  draft_devs : Array[UInt64]
+}
+
+fn m5_sigmoid_f(x : Float) -> Float {
+  Float::from_int(1) / (Float::from_int(1) + @math.expf(-x))
+}
+
+fn m5_host_dequant_row(path : String, file_off : Int64, ggml_type : Int,
+                       row_index : Int, row_bytes : Int, row_len : Int)
+  -> FixedArray[Float]? {
+  let out = FixedArray::make(row_len, (0.0 : Float))
+  let pb = gg_path_bytes(path)
+  let off = file_off + row_index.to_int64() * row_bytes.to_int64()
+  let got = @ffi.moonku_gguf_dequant(pb, path.length(), off, ggml_type, out, row_len)
+  if got != row_len { return None }
+  Some(out)
+}
+
+fn m5_dspark_host_conf(draft_path : String, off : Int64, ggml_type : Int,
+                       n : Int) -> FixedArray[Float]? {
+  let out = FixedArray::make(n, (0.0 : Float))
+  let pb = gg_path_bytes(draft_path)
+  let got = @ffi.moonku_gguf_dequant(pb, draft_path.length(), off, ggml_type, out, n)
+  if got != n { return None }
+  Some(out)
+}
+
+///| Build the combined GPU target + DSpark draft context.
+pub fn m5_dspark_gpu_build(target_path : String, draft_path : String,
+                           kv_cap : Int) -> Result[M5DSparkGpu, TransportError] {
+  let draft_m = match read_gguf_meta(draft_path, 16 * 1024 * 1024) {
+    Some(x) => x
+    None => return Err(Unsupported("cannot read draft GGUF meta"))
+  }
+  let dpfx = draft_m.arch + "."
+  let block_size = gguf_int(draft_m, dpfx + "block_size")
+  if block_size <= 0 || block_size > 64 {
+    return Err(Unsupported("invalid draft block_size"))
+  }
+  let mut mask_token_id = gguf_int(draft_m, "tokenizer.ggml.mask_token_id")
+  if mask_token_id < 0 { mask_token_id = 5 }
+  let raw_layers = gguf_int_array(draft_m, dpfx + "target_layers")
+  if raw_layers.length() == 0 {
+    return Err(Unsupported("draft missing target_layers"))
+  }
+  let target_layers : Array[Int] = []
+  for l in raw_layers {
+    let out_layer = l - 1
+    if out_layer < 0 { return Err(Unsupported("bad draft target layer")) }
+    target_layers.push(out_layer)
+  }
+  let target = match m5_target_gpu_build(target_path, kv_cap, target_layers) {
+    Ok(x) => x
+    Err(e) => return Err(e)
+  }
+  let stream = target.stream
+  let dim = gguf_int(draft_m, dpfx + "embedding_length")
+  let nh = gguf_int(draft_m, dpfx + "attention.head_count")
+  let nkv = gguf_int(draft_m, dpfx + "attention.head_count_kv")
+  let hd = gguf_int(draft_m, dpfx + "attention.key_length")
+  let ff = gguf_int(draft_m, dpfx + "feed_forward_length")
+  let dl = gguf_int(draft_m, dpfx + "block_count")
+  let eps = gguf_float(draft_m, dpfx + "attention.layer_norm_rms_epsilon")
+  let theta = gguf_float(draft_m, dpfx + "rope.freq_base")
+  if dim != target.dim || nh <= 0 || nkv <= 0 || hd <= 0 || ff <= 0 || dl <= 0 {
+    return Err(Unsupported("invalid draft geometry"))
+  }
+  let feat_dim = target_layers.length() * target.dim
+  // upload draft tensors (all Tier 0 resident)
+  let staging_bytes = 134217728 // 128 MiB (largest draft tensor 66.8 MB)
+  let staging = match pinned_alloc(staging_bytes.to_int64(), 0U,
+                                   FixedArray::make(1, 0UL)) {
+    Ok(x) => x
+    Err(e) => return Err(e)
+  }
+  let draft_devs : Array[UInt64] = []
+  let up = fn(m : GgufMeta, name : String) -> Result[(UInt64, Int), TransportError] {
+    m5_upload(m, name, stream, staging, staging_bytes, draft_devs)
+  }
+  let fcu = match up(draft_m, "fc.weight") { Ok(x)=>x; Err(e)=>return Err(e) }
+  let enc_norm = match up(draft_m, "enc.output_norm.weight") { Ok(x)=>x; Err(e)=>return Err(e) }
+  let out_norm = match up(draft_m, "output_norm.weight") { Ok(x)=>x; Err(e)=>return Err(e) }
+  let mw1 = match up(draft_m, "markov_w1.weight") { Ok(x)=>x; Err(e)=>return Err(e) }
+  let mw2 = match up(draft_m, "markov_w2.weight") { Ok(x)=>x; Err(e)=>return Err(e) }
+  let mw1_t = match gguf_tensor(draft_m, "markov_w1.weight") {
+    Some(t) => t
+    None => return Err(Unsupported("missing markov_w1.weight"))
+  }
+  let mw1_dims = tensor_dims(mw1_t)
+  if mw1_dims.length() < 2 { return Err(Unsupported("bad markov_w1 dims")) }
+  let markov_rank = mw1_dims[0]
+  let (mbe, mbs) = block_geom(tensor_ggml_type(mw1_t))
+  if mbe <= 0 || markov_rank % mbe != 0 {
+    return Err(Unsupported("bad markov_w1 geometry"))
+  }
+  let mw1_row_bytes = (markov_rank / mbe) * mbs
+  let has_conf = gguf_tensor(draft_m, "conf_proj.weight") is Some(_)
+  let conf_w : FixedArray[Float] = if has_conf {
+    let t = match gguf_tensor(draft_m, "conf_proj.weight") {
+      Some(x) => x
+      None => return Err(Unsupported("missing conf_proj.weight"))
+    }
+    let n = dim + markov_rank
+    let off = tensor_file_offset(draft_m, t)
+    match m5_dspark_host_conf(draft_path, off, tensor_ggml_type(t), n) {
+      Some(x) => x
+      None => return Err(Unsupported("conf_proj weight read failed"))
+    }
+  } else {
+    FixedArray::make(1, (0.0 : Float))
+  }
+  let conf_b : Float = if has_conf {
+    let t = match gguf_tensor(draft_m, "conf_proj.bias") {
+      Some(x) => x
+      None => return Err(Unsupported("missing conf_proj.bias"))
+    }
+    let off = tensor_file_offset(draft_m, t)
+    match m5_dspark_host_conf(draft_path, off, tensor_ggml_type(t), 1) {
+      Some(x) => if x.length() > 0 { x[0] } else { 0.0 }
+      None => return Err(Unsupported("conf_proj bias read failed"))
+    }
+  } else { 0.0 }
+  let dlayers : Array[M5DraftLayerDev] = []
+  for li in 0..<dl {
+    let pre = "blk." + li.to_string() + "."
+    let an = match up(draft_m, pre + "attn_norm.weight") { Ok(x)=>x.0; Err(e)=>return Err(e) }
+    let q = match up(draft_m, pre + "attn_q.weight") { Ok(x)=>x.0; Err(e)=>return Err(e) }
+    let k = match up(draft_m, pre + "attn_k.weight") { Ok(x)=>x.0; Err(e)=>return Err(e) }
+    let v = match up(draft_m, pre + "attn_v.weight") { Ok(x)=>x.0; Err(e)=>return Err(e) }
+    let o = match up(draft_m, pre + "attn_output.weight") { Ok(x)=>x.0; Err(e)=>return Err(e) }
+    let qn = match up(draft_m, pre + "attn_q_norm.weight") { Ok(x)=>x.0; Err(e)=>return Err(e) }
+    let knw = match up(draft_m, pre + "attn_k_norm.weight") { Ok(x)=>x.0; Err(e)=>return Err(e) }
+    let fnw = match up(draft_m, pre + "ffn_norm.weight") { Ok(x)=>x.0; Err(e)=>return Err(e) }
+    let gate = match up(draft_m, pre + "ffn_gate.weight") { Ok(x)=>x.0; Err(e)=>return Err(e) }
+    let upw = match up(draft_m, pre + "ffn_up.weight") { Ok(x)=>x.0; Err(e)=>return Err(e) }
+    let down = match up(draft_m, pre + "ffn_down.weight") { Ok(x)=>x.0; Err(e)=>return Err(e) }
+    dlayers.push({
+      attn_norm: an, q: q, k: k, v: v, o: o, q_norm: qn, k_norm: knw,
+      ffn_norm: fnw, gate: gate, up: upw, down: down,
+    })
+  }
+  ignore(pinned_release(staging))
+  let qdim = nh * hd
+  let kvdim = nkv * hd
+  let half = hd / 2
+  let dasc = match m5_attn_scratch_alloc(dim, qdim, kvdim, nh, kv_cap, half) {
+    Ok(x)=>x; Err(e)=>return Err(e)
+  }
+  match hy_upload_rope_tables(dasc.cos_tab, dasc.sin_tab, theta, half, kv_cap, stream) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  let ddsc = match hy_dense_scratch_alloc(dim, ff) { Ok(x)=>x; Err(e)=>return Err(e) }
+  let dkv_k : Array[UInt64] = []
+  let dkv_v : Array[UInt64] = []
+  for _ in 0..<dl {
+    let kz = nkv * kv_cap * hd
+    let kk = match m5_alloc_zero(kz, stream) { Ok(x)=>x; Err(e)=>return Err(e) }
+    let vv = match m5_alloc_zero(kz, stream) { Ok(x)=>x; Err(e)=>return Err(e) }
+    dkv_k.push(kk)
+    dkv_v.push(vv)
+  }
+  let dhA = match m5_alloc_zero(block_size * dim, stream) { Ok(x)=>x; Err(e)=>return Err(e) }
+  let dhB = match m5_alloc_zero(block_size * dim, stream) { Ok(x)=>x; Err(e)=>return Err(e) }
+  let dhidden = match m5_alloc_zero(block_size * dim, stream) { Ok(x)=>x; Err(e)=>return Err(e) }
+  let qbuf = match m5_alloc_zero(block_size * qdim, stream) { Ok(x)=>x; Err(e)=>return Err(e) }
+  let enc = match m5_alloc_zero(dim, stream) { Ok(x)=>x; Err(e)=>return Err(e) }
+  let enc2 = match m5_alloc_zero(dim, stream) { Ok(x)=>x; Err(e)=>return Err(e) }
+  let mbias = match m5_alloc_zero(target.vocab, stream) { Ok(x)=>x; Err(e)=>return Err(e) }
+  let mcol = match m5_alloc_zero(target.vocab, stream) { Ok(x)=>x; Err(e)=>return Err(e) }
+  let mvec = match m5_alloc_zero(markov_rank, stream) { Ok(x)=>x; Err(e)=>return Err(e) }
+  let vf = match m5_alloc_zero((block_size + 1) * feat_dim, stream) {
+    Ok(x)=>x; Err(e)=>return Err(e)
+  }
+  Ok({
+    target: target, draft_m: draft_m, draft_path: draft_path,
+    fc: fcu.0, enc_norm: enc_norm.0, out_norm: out_norm.0,
+    markov_w1: mw1.0, markov_w2: mw2.0,
+    markov_w1_off: tensor_file_offset(draft_m, mw1_t),
+    markov_w1_type: tensor_ggml_type(mw1_t),
+    markov_w1_row_bytes: mw1_row_bytes, markov_rank: markov_rank,
+    conf_w: conf_w, conf_b: conf_b, has_conf: has_conf, dlayers: dlayers,
+    dkv_k: dkv_k, dkv_v: dkv_v, dasc: dasc, ddsc: ddsc,
+    dhA: dhA, dhB: dhB, dhidden: dhidden, qbuf: qbuf, enc: enc, enc2: enc2,
+    mbias: mbias, mcol: mcol, mvec: mvec, vf: vf,
+    block_size: block_size, mask_token_id: mask_token_id,
+    target_layers: target_layers, draft_layers_n: dl, dim: dim, nh: nh,
+    nkv: nkv, hd: hd, qdim: qdim, kvdim: kvdim, ff: ff, feat_dim: feat_dim,
+    kv_cap: kv_cap, eps: eps, draft_devs: draft_devs,
+  })
+}
+
+///| Encode the feature vector currently at f.vf and inject into draft KV at pos.
+fn m5_draft_encode_inject_at(f : M5DSparkGpu, feat_dev : UInt64, pos : Int)
+  -> Result[Unit, TransportError] {
+  let stream = f.target.stream
+  let km = f.target.kn.km
+  let g1 = launch_fused_gemv(km.fbf16, f.fc, feat_dev, f.enc,
+                               f.dim, f.feat_dim, stream)
+  guard g1 is Ok(_) else { return Err(Unsupported("draft fc gemv failed")) }
+  let r1 = launch(km.rms, [f.enc, f.enc_norm, f.enc2,
+                             f.dim.to_uint64(), f32p(f.eps)], 1U, 32U, stream)
+  guard r1 is Ok(_) else { return Err(Unsupported("draft enc norm failed")) }
+  let half = f.hd / 2
+  let inv_sqrt = (1.0 : Float) / @math.powf(Float::from_int(f.hd), (0.5 : Float))
+  ignore(inv_sqrt)
+  for li in 0..<f.draft_layers_n {
+    let lw = f.dlayers[li]
+    let gk = launch_fused_gemv(km.fbf16, lw.k, f.enc2, f.dasc.k,
+                                 f.kvdim, f.dim, stream)
+    guard gk is Ok(_) else { return Err(Unsupported("draft k_proj failed")) }
+    let rk = launch(km.rms, [f.dasc.k, lw.k_norm, f.dasc.k,
+                               f.hd.to_uint64(), f32p(f.eps)],
+                      f.nkv.reinterpret_as_uint(), 32U, stream)
+    guard rk is Ok(_) else { return Err(Unsupported("draft k_norm failed")) }
+    let rope = launch(f.target.kn.rope,
+      [f.dasc.k, f.dasc.kr, f.dasc.cos_tab, f.dasc.sin_tab, pos.to_uint64(),
+       f.hd.to_uint64(), half.to_uint64()],
+      f.nkv.reinterpret_as_uint(), half.reinterpret_as_uint(), stream)
+    guard rope is Ok(_) else { return Err(Unsupported("draft k rope failed")) }
+    let gv = launch_fused_gemv(km.fbf16, lw.v, f.enc2, f.dasc.v,
+                                 f.kvdim, f.dim, stream)
+    guard gv is Ok(_) else { return Err(Unsupported("draft v_proj failed")) }
+    let kw = launch(f.target.kn.kvwrite,
+      [f.dkv_k[li], f.dkv_v[li], f.dasc.kr, f.dasc.v, pos.to_uint64(),
+       f.kv_cap.to_uint64(), f.hd.to_uint64()],
+      f.nkv.reinterpret_as_uint(), f.hd.reinterpret_as_uint(), stream)
+    guard kw is Ok(_) else { return Err(Unsupported("draft kv write failed")) }
+  }
+  Ok(())
+}
+
+///| Draft 7-token block forward, writing final normed hidden into f.dhidden.
+fn m5_draft_block_hidden(f : M5DSparkGpu, start_pos : Int, anchor_tok : Int)
+  -> Result[Unit, TransportError] {
+  let stream = f.target.stream
+  let km = f.target.kn.km
+  let bsz = f.block_size
+  let dim = f.dim
+  let half = f.hd / 2
+  let block = 256
+  let inv_sqrt = (1.0 : Float) / @math.powf(Float::from_int(f.hd), (0.5 : Float))
+  for b in 0..<bsz {
+    let tok = if b == 0 { anchor_tok } else { f.mask_token_id }
+    match m5_embed_upload(f.target.m, f.target.path, tok,
+                          ptr_off(f.dhA, b * dim), dim, stream) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+  }
+  let mut cur = f.dhA
+  let mut other = f.dhB
+  let seq_total = start_pos + bsz
+  if seq_total > f.kv_cap {
+    return Err(Unsupported("draft block exceeds kv capacity"))
+  }
+  for li in 0..<f.draft_layers_n {
+    let lw = f.dlayers[li]
+    // q/k/v for every block token
+    for b in 0..<bsz {
+      let pos = start_pos + b
+      let hb = ptr_off(cur, b * dim)
+      let r1 = launch(km.rms, [hb, lw.attn_norm, f.dasc.x,
+                                 dim.to_uint64(), f32p(f.eps)], 1U, 32U, stream)
+      guard r1 is Ok(_) else { return Err(Unsupported("draft attn norm failed")) }
+      let gq = launch_fused_gemv(km.fbf16, lw.q, f.dasc.x, f.dasc.q,
+                                   f.qdim, dim, stream)
+      guard gq is Ok(_) else { return Err(Unsupported("draft q_proj failed")) }
+      let rq = launch(km.rms, [f.dasc.q, lw.q_norm, f.dasc.q,
+                                 f.hd.to_uint64(), f32p(f.eps)],
+                        f.nh.reinterpret_as_uint(), 32U, stream)
+      guard rq is Ok(_) else { return Err(Unsupported("draft q_norm failed")) }
+      let ropeq = launch(f.target.kn.rope,
+        [f.dasc.q, ptr_off(f.qbuf, b * f.qdim), f.dasc.cos_tab,
+         f.dasc.sin_tab, pos.to_uint64(), f.hd.to_uint64(), half.to_uint64()],
+        f.nh.reinterpret_as_uint(), half.reinterpret_as_uint(), stream)
+      guard ropeq is Ok(_) else { return Err(Unsupported("draft q rope failed")) }
+      let gk = launch_fused_gemv(km.fbf16, lw.k, f.dasc.x, f.dasc.k,
+                                   f.kvdim, dim, stream)
+      guard gk is Ok(_) else { return Err(Unsupported("draft k_proj failed")) }
+      let rk = launch(km.rms, [f.dasc.k, lw.k_norm, f.dasc.k,
+                                 f.hd.to_uint64(), f32p(f.eps)],
+                        f.nkv.reinterpret_as_uint(), 32U, stream)
+      guard rk is Ok(_) else { return Err(Unsupported("draft k_norm failed")) }
+      let ropek = launch(f.target.kn.rope,
+        [f.dasc.k, f.dasc.kr, f.dasc.cos_tab, f.dasc.sin_tab,
+         pos.to_uint64(), f.hd.to_uint64(), half.to_uint64()],
+        f.nkv.reinterpret_as_uint(), half.reinterpret_as_uint(), stream)
+      guard ropek is Ok(_) else { return Err(Unsupported("draft k rope failed")) }
+      let gv = launch_fused_gemv(km.fbf16, lw.v, f.dasc.x, f.dasc.v,
+                                   f.kvdim, dim, stream)
+      guard gv is Ok(_) else { return Err(Unsupported("draft v_proj failed")) }
+      let kw = launch(f.target.kn.kvwrite,
+        [f.dkv_k[li], f.dkv_v[li], f.dasc.kr, f.dasc.v, pos.to_uint64(),
+         f.kv_cap.to_uint64(), f.hd.to_uint64()],
+        f.nkv.reinterpret_as_uint(), f.hd.reinterpret_as_uint(), stream)
+      guard kw is Ok(_) else { return Err(Unsupported("draft kv write failed")) }
+    }
+    // non-causal attention: every query sees all context + block keys
+    let group = f.nh / f.nkv
+    for b in 0..<bsz {
+      for h in 0..<f.nh {
+        let kh = h / group
+        let qh = ptr_off(f.qbuf, b * f.qdim + h * f.hd)
+        let kptr = ptr_off(f.dkv_k[li], kh * f.kv_cap * f.hd)
+        let sc = launch(km.gemv_f32,
+          [kptr, qh, ptr_off(f.dasc.scores, h * f.kv_cap), f.hd.to_uint64()],
+          seq_total.reinterpret_as_uint(), 32U, stream)
+        guard sc is Ok(_) else { return Err(Unsupported("draft scores gemv failed")) }
+        let sm = launch(f.target.kn.softmaxz,
+          [ptr_off(f.dasc.scores, h * f.kv_cap),
+           ptr_off(f.dasc.probs, h * f.kv_cap), seq_total.to_uint64(),
+           f.kv_cap.to_uint64(), f32p(inv_sqrt)], 1U, 32U, stream)
+        guard sm is Ok(_) else { return Err(Unsupported("draft softmax failed")) }
+        let vptr = ptr_off(f.dkv_v[li], kh * f.hd * f.kv_cap)
+        let ws = launch(km.gemv_f32,
+          [vptr, ptr_off(f.dasc.probs, h * f.kv_cap),
+           ptr_off(f.dasc.attn, h * f.hd), f.kv_cap.to_uint64()],
+          f.hd.reinterpret_as_uint(), 32U, stream)
+        guard ws is Ok(_) else { return Err(Unsupported("draft weighted sum failed")) }
+      }
+      let g_o = launch_fused_gemv(km.fbf16, lw.o, f.dasc.attn, f.dasc.proj,
+                                    dim, f.qdim, stream)
+      guard g_o is Ok(_) else { return Err(Unsupported("draft o_proj failed")) }
+      let hb = ptr_off(cur, b * dim)
+      let a1 = launch(km.add, [hb, f.dasc.proj, f.dasc.y, dim.to_uint64()],
+                        grid_for(dim, block), block.reinterpret_as_uint(), stream)
+      guard a1 is Ok(_) else { return Err(Unsupported("draft residual1 failed")) }
+      let r2 = launch(km.rms, [f.dasc.y, lw.ffn_norm, f.dasc.x,
+                                 dim.to_uint64(), f32p(f.eps)], 1U, 32U, stream)
+      guard r2 is Ok(_) else { return Err(Unsupported("draft ffn norm failed")) }
+      let gg = launch_fused_gemv(km.fbf16, lw.gate, f.dasc.x, f.ddsc.gate,
+                                   f.ff, dim, stream)
+      let gu = launch_fused_gemv(km.fbf16, lw.up, f.dasc.x, f.ddsc.up,
+                                   f.ff, dim, stream)
+      guard gg is Ok(_) && gu is Ok(_) else {
+        return Err(Unsupported("draft ffn gate/up failed"))
+      }
+      let sg = launch(km.sigmoid, [f.ddsc.gate, f.ddsc.sig, f.ff.to_uint64()],
+                        grid_for(f.ff, block), block.reinterpret_as_uint(), stream)
+      guard sg is Ok(_) else { return Err(Unsupported("draft ffn sigmoid failed")) }
+      let m1 = launch(km.mul, [f.ddsc.gate, f.ddsc.sig, f.ddsc.act, f.ff.to_uint64()],
+                        grid_for(f.ff, block), block.reinterpret_as_uint(), stream)
+      let m2 = launch(km.mul, [f.ddsc.act, f.ddsc.up, f.ddsc.act, f.ff.to_uint64()],
+                        grid_for(f.ff, block), block.reinterpret_as_uint(), stream)
+      guard m1 is Ok(_) && m2 is Ok(_) else {
+        return Err(Unsupported("draft ffn silu failed"))
+      }
+      let gd = launch_fused_gemv(km.fbf16, lw.down, f.ddsc.act, f.dasc.proj,
+                                   dim, f.ff, stream)
+      guard gd is Ok(_) else { return Err(Unsupported("draft ffn down failed")) }
+      let bn = ptr_off(other, b * dim)
+      let a2 = launch(km.add, [f.dasc.y, f.dasc.proj, bn, dim.to_uint64()],
+                        grid_for(dim, block), block.reinterpret_as_uint(), stream)
+      guard a2 is Ok(_) else { return Err(Unsupported("draft residual2 failed")) }
+    }
+    let tmp = cur; cur = other; other = tmp
+  }
+  // 5 layers (odd): cur holds the final hidden
+  for b in 0..<bsz {
+    let rn = launch(km.rms, [ptr_off(cur, b * dim), f.out_norm,
+                               ptr_off(f.dhidden, b * dim),
+                               dim.to_uint64(), f32p(f.eps)], 1U, 32U, stream)
+    guard rn is Ok(_) else { return Err(Unsupported("draft final norm failed")) }
+  }
+  Ok(())
+}
+
+///| Draft proposal: block forward + Markov chain greedy + confidence head.
+fn m5_dspark_gpu_propose(f : M5DSparkGpu, start_pos : Int, anchor : Int,
+                         max_drafts : Int, p_min : Float)
+  -> Result[M5DraftPropDev, TransportError] {
+  match m5_draft_block_hidden(f, start_pos, anchor) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  let stream = f.target.stream
+  let kn = f.target.kn
+  let km = kn.km
+  let vocab = f.target.vocab
+  let want = if max_drafts < f.block_size { max_drafts } else { f.block_size }
+  let ko = match m5_kernel_for(km, f.target.output_t) { Ok(k)=>k; Err(e)=>return Err(e) }
+  let tokens : Array[Int] = []
+  let prevs : Array[Int] = []
+  let mut prev = anchor
+  for i in 0..<want {
+    let hid = ptr_off(f.dhidden, i * f.dim)
+    let gl = launch_fused_gemv(ko, f.target.output_w, hid, f.target.logits,
+                                 vocab, f.dim, stream)
+    guard gl is Ok(_) else { return Err(Unsupported("draft lmhead gemv failed")) }
+    let gm = launch(kn.embed_bf16, [f.markov_w1, f.mvec, prev.to_uint64(),
+                                       f.markov_rank.to_uint64()],
+                      1U, 256U, stream)
+    guard gm is Ok(_) else { return Err(Unsupported("draft markov w1 row failed")) }
+    let gb = launch_fused_gemv(km.fbf16, f.markov_w2, f.mvec, f.mbias,
+                                 vocab, f.markov_rank, stream)
+    guard gb is Ok(_) else { return Err(Unsupported("draft markov w2 gemv failed")) }
+    let ga = launch(km.add, [f.target.logits, f.mbias, f.mcol, vocab.to_uint64()],
+                       grid_for(vocab, 256), 256U, stream)
+    guard ga is Ok(_) else { return Err(Unsupported("draft markov bias add failed")) }
+    let tok = match m5_argmax_dev(f.target, f.mcol) { Ok(t)=>t; Err(e)=>return Err(e) }
+    tokens.push(tok)
+    prevs.push(prev)
+    prev = tok
+  }
+  // confidence head on host (tiny: hidden_i + markov_w1[prev_i] -> dot + sigmoid)
+  let confs : Array[Float] = []
+  if f.has_conf {
+    let hbuf = read_f32_dev(f.dhidden, want * f.dim)
+    for i in 0..<want {
+      let mrow = match m5_host_dequant_row(f.draft_path, f.markov_w1_off,
+                                            f.markov_w1_type, prevs[i],
+                                            f.markov_w1_row_bytes,
+                                            f.markov_rank) {
+        Some(x) => x
+        None => return Err(Unsupported("markov_w1 host row failed"))
+      }
+      let mut dot : Float = f.conf_b
+      for j in 0..<f.dim { dot = dot + hbuf[i * f.dim + j] * f.conf_w[j] }
+      for j in 0..<f.markov_rank {
+        dot = dot + mrow[j] * f.conf_w[f.dim + j]
+      }
+      confs.push(m5_sigmoid_f(dot))
+    }
+  } else {
+    for _ in 0..<want { confs.push(1.0) }
+  }
+  let mut keep = want
+  if p_min > (0.0 : Float) {
+    let mut found = false
+    for i in 0..<want {
+      if !found && confs[i] < p_min {
+        keep = i
+        found = true
+      }
+    }
+  }
+  let out_tokens : Array[Int] = []
+  for i in 0..<keep {
+    out_tokens.push(tokens[i])
+  }
+  Ok({ tokens: out_tokens })
+}
+
+fn m5_dspark_cycle_log(cycle : Int, start : Int, draft : Array[Int],
+                       accepted : Int, next_tok : Int) -> String {
+  let mut ds = "["
+  for i, t in draft {
+    if i > 0 { ds = ds + "," }
+    ds = ds + t.to_string()
+  }
+  ds = ds + "]"
+  "CYCLE " + cycle.to_string() + " start=" + start.to_string() +
+  " drafts=" + ds + " accepted=" + accepted.to_string() +
+  " next=" + next_tok.to_string()
+}
+
+///| Native GPU DSpark greedy speculative decoding over MiniCPM5.
+pub fn m5_dspark_gpu_generate(f : M5DSparkGpu, prompt : Array[Int],
+                              max_new : Int, p_min : Float)
+  -> Result[M5DSparkGpuResult, TransportError] {
+  let out : Array[Int] = []
+  let log : Array[String] = []
+  if prompt.length() == 0 || max_new <= 0 {
+    return Ok({ tokens: out, proposals: 0, accepted_draft: 0,
+                target_forwards: 0, log: log })
+  }
+  if prompt.length() + max_new + f.block_size > f.kv_cap {
+    return Err(Unsupported("prompt+max_new+block exceeds kv_cap"))
+  }
+  let target = f.target
+  let mut target_forwards = 0
+  let mut pos = 0
+  for t in prompt {
+    match m5_target_forward(target, t, pos, f.vf) { Ok(_)=>(); Err(e)=>return Err(e) }
+    match m5_draft_encode_inject_at(f, f.vf, pos) { Ok(_)=>(); Err(e)=>return Err(e) }
+    target_forwards += 1
+    pos += 1
+  }
+  let anchor0 = match m5_target_lmhead_argmax(target) {
+    Ok(x) => x
+    Err(e) => return Err(e)
+  }
+  out.push(anchor0)
+  let mut anchor = anchor0
+  let mut start = prompt.length()
+  let mut proposals = 0
+  let mut accepted_total = 0
+  while out.length() < max_new {
+    let remaining = max_new - out.length()
+    let max_drafts = if remaining < f.block_size { remaining } else { f.block_size }
+    let prop = match m5_dspark_gpu_propose(f, start, anchor, max_drafts, p_min) {
+      Ok(p) => p
+      Err(e) => return Err(e)
+    }
+    let n_draft = prop.tokens.length()
+    let verify_len = n_draft + 1
+    let next_ids : Array[Int] = []
+    for i in 0..<verify_len {
+      let tok = if i == 0 { anchor } else { prop.tokens[i - 1] }
+      let fslot = ptr_off(f.vf, i * f.feat_dim)
+      match m5_target_forward(target, tok, start + i, fslot) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+      target_forwards += 1
+      let nt = match m5_target_lmhead_argmax(target) {
+        Ok(t) => t
+        Err(e) => return Err(e)
+      }
+      next_ids.push(nt)
+    }
+    let mut k = 0
+    while k < n_draft && next_ids[k] == prop.tokens[k] { k += 1 }
+    accepted_total += k
+    for i in 0..<k { out.push(prop.tokens[i]) }
+    let next_token = next_ids[k]
+    out.push(next_token)
+    proposals += 1
+    log.push(m5_dspark_cycle_log(proposals, start, prop.tokens, k, next_token))
+    for i in 0..<=k {
+      let fslot = ptr_off(f.vf, i * f.feat_dim)
+      match m5_draft_encode_inject_at(f, fslot, start + i) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+    }
+    start = start + k + 1
+    anchor = next_token
+  }
+  let trimmed : Array[Int] = []
+  for i in 0..<max_new { if i < out.length() { trimmed.push(out[i]) } }
+  Ok({ tokens: trimmed, proposals: proposals,
+       accepted_draft: accepted_total, target_forwards: target_forwards,
+       log: log })
+}
+
+///| Free GPU DSpark context (target + draft).
+pub fn m5_dspark_gpu_free(f : M5DSparkGpu) -> Unit {
+  m5_target_free(f.target)
+  for d in f.draft_devs { ignore(dev_free(d)) }
+  for d in f.dkv_k { ignore(dev_free(d)) }
+  for d in f.dkv_v { ignore(dev_free(d)) }
+  for d in [f.dhA, f.dhB, f.dhidden, f.qbuf, f.enc, f.enc2,
+            f.mbias, f.mcol, f.mvec, f.vf] {
+    ignore(dev_free(d))
+  }
+  m5_attn_scratch_free(f.dasc)
+  hy_dense_scratch_free(f.ddsc)
+}

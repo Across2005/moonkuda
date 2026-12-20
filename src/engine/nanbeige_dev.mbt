@@ -46,6 +46,8 @@ pub struct NbDev {
   fk : FfnKernels
   lk : LmHeadKernels
   fq8 : KernelHandle
+  k_nbsm : KernelHandle
+  k_nbws : KernelHandle
   asc : AttnScratch
   ffn_sc : FfnScratch
   lm_sc : LmHeadScratch
@@ -171,6 +173,8 @@ fn nb_upload_rope(cos_dev : UInt64, sin_dev : UInt64, seq_cap : Int,
 fn nb_attn_plain_dev(
   ak : AttnKernels,
   fq8 : KernelHandle,
+  k_sm : KernelHandle,
+  k_ws : KernelHandle,
   w : AttnWeightsDev,
   s : AttnScratch,
   hidden_dev : UInt64,
@@ -217,27 +221,18 @@ fn nb_attn_plain_dev(
   guard kw is Ok(_) else { return Err(Unsupported("nb kv write failed")) }
   let inv_sqrt : Float = (1.0 : Float) /
     @math.powf(Float::from_int(head_dim), (0.5 : Float))
-  for h in 0..<n_heads {
-    let kh = h / group
-    let qh = ptr_off(s.qr, h * head_dim)
-    let kk = ptr_off(kv_k, kh * seq_cap * head_dim)
-    let sh = ptr_off(s.scores, h * seq_cap)
-    let ph = ptr_off(s.probs, h * seq_cap)
-    let sc = launch(ak.gemv_f32, [kk, qh, sh, head_dim.to_uint64()],
-                      seq.reinterpret_as_uint(), 32U, stream)
-    guard sc is Ok(_) else { return Err(Unsupported("nb scores gemv failed")) }
-    let scl = launch(ak.scale, [sh, sh, seq.to_uint64(), f32p(inv_sqrt)],
-                       1U, 32U, stream)
-    guard scl is Ok(_) else { return Err(Unsupported("nb score scale failed")) }
-    let sm = launch(ak.softmax, [sh, ph, seq.to_uint64()], 1U, 32U, stream)
-    guard sm is Ok(_) else { return Err(Unsupported("nb softmax failed")) }
-    // probs[seq..seq_cap) stays zero from initial scratch zeroing.
-    let vv = ptr_off(kv_v, kh * head_dim * seq_cap)
-    let ws = launch(ak.gemv_f32, [vv, ph, ptr_off(s.attn, h * head_dim),
-                                    seq_cap.to_uint64()],
-                      head_dim.reinterpret_as_uint(), 32U, stream)
-    guard ws is Ok(_) else { return Err(Unsupported("nb weighted sum failed")) }
-  }
+  // Two fused launches per layer (one block per head) replace the
+  // per-head scores/scale/softmax/weighted-sum loop (48*4 launches).
+  let sm = launch(k_sm,
+    [s.qr, kv_k, s.scores, s.probs, seq.to_uint64(), seq_cap.to_uint64(),
+     head_dim.to_uint64(), group.to_uint64(), f32p(inv_sqrt)],
+    n_heads.reinterpret_as_uint(), 32U, stream)
+  guard sm is Ok(_) else { return Err(Unsupported("nb scores/softmax failed")) }
+  let ws = launch(k_ws,
+    [s.attn, kv_v, s.probs, seq.to_uint64(), seq_cap.to_uint64(),
+     head_dim.to_uint64(), group.to_uint64()],
+    n_heads.reinterpret_as_uint(), head_dim.reinterpret_as_uint(), stream)
+  guard ws is Ok(_) else { return Err(Unsupported("nb weighted sum failed")) }
   let ores = launch_fused_gemv(fq8, w.attn_output, s.attn, s.proj,
                                   dim, q_dim, stream)
   guard ores is Ok(_) else { return Err(Unsupported("nb attn output gemv failed")) }
@@ -347,6 +342,12 @@ pub fn nb_dev_build(
   let fk = match load_ffn_kernels() { Ok(k) => k; Err(e) => return Err(e) }
   let lk = match load_lmhead_kernels() { Ok(k) => k; Err(e) => return Err(e) }
   let fq8 = match load_fused_q8() { Ok(k) => k; Err(e) => return Err(e) }
+  let k_nbsm = match load_kernel(PTX_NB_SCORES_SOFTMAX, "nb_scores_softmax") {
+    Ok(k) => k; Err(e) => return Err(e)
+  }
+  let k_nbws = match load_kernel(PTX_NB_WEIGHTED_SUM, "nb_weighted_sum") {
+    Ok(k) => k; Err(e) => return Err(e)
+  }
   let q_dim = n_heads * head_dim
   let kv_dim = n_kv * head_dim
   // Scratch and fixed states.
@@ -472,7 +473,7 @@ pub fn nb_dev_build(
     rope_theta, seq_cap, pos: 0, token_embd, lm_head, output_norm,
     resident_layers: resident, streamed_layers, layer_span: max_span,
     spans, rels, resident_bufs, stream_buf, lm_head_dev, output_norm_dev,
-    ak, fk, lk, fq8, asc, ffn_sc, lm_sc, hidden, kv_k, kv_v, cos64, sin64,
+    ak, fk, lk, fq8, k_nbsm, k_nbws, asc, ffn_sc, lm_sc, hidden, kv_k, kv_v, cos64, sin64,
     stream, reader: reader_opt, alloc_bytes: alloc, streamed_reads: 0,
     bytes_read: 0L, resident_hits: 0,
   })
@@ -581,7 +582,7 @@ fn nb_forward_token(f : NbDev, tok : Int) -> Result[Int, TransportError] {
                                nb_ptr_add(base, r[7]), nb_ptr_add(base, r[8]))
       let slot_kv = loop_idx * f.layers + layer
       match nb_attn_plain_dev(
-        f.ak, f.fq8, aw, f.asc, h, f.kv_k[slot_kv], f.kv_v[slot_kv],
+        f.ak, f.fq8, f.k_nbsm, f.k_nbws, aw, f.asc, h, f.kv_k[slot_kv], f.kv_v[slot_kv],
         f.cos64, f.sin64, f.dim, f.n_heads, f.n_kv, f.head_dim,
         f.seq_cap, seq, pos, f.eps, f.stream
       ) {

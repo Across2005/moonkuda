@@ -556,20 +556,24 @@ bash tools/run_batch_tests.sh \
 
 ## 实测参数与速度（Nanbeige Q8_0，2026-12-19）
 
-环境：Windows / i7-14650HX / RAM 15.7 GB / RTX 5060 Laptop 8 GB / E: NVMe；native debug 与 release；单流短序列 smoke（`prompt_len=1`，`seq_cap=8/11`，KV F32），重复运行时 GGUF 可能命中 Windows 页缓存。完整输出见 `docs/evidence/l44-nanbeige-q8-bench-2026-12-19.log`。
+环境：Windows / i7-14650HX / RAM 15.7 GB / RTX 5060 Laptop 8 GB / E: NVMe；native debug 与 release；单流短序列 smoke（`prompt_len=1`，`seq_cap=8/11`，KV F32），重复运行时 GGUF 可能命中 Windows 页缓存。完整输出见 `docs/evidence/l44-nanbeige-q8-bench-2026-12-19.log`（融合前）与 `docs/evidence/l44-nanbeige-attn-fusion-2026-12-19.log`（融合后）。
+
+注意力融合（`nanbeige_attn_ptx.mbt`：scores+softmax 与 weighted-sum 两个 kernel，每层 2 次 launch 取代每头 48×4=192 次）后复测：
 
 | 模式 | 常驻 / 流式 | VRAM alloc | tokens | build_ms | gen_ms | ms/token | tok/s | NVMe 读取/token |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| GPU auto（debug） | 22 / 0 | 3,894,959,492 B | 8 | 1406–1453 | 891–938 | 111.4–117.3（中位 113.4） | 8.53–8.98 | 0（仅 emb 行 3,264 B） |
-| GPU auto（release） | 22 / 0 | 3,894,959,492 B | 8 | 1296–1344 | 922–954 | 115.3–119.3 | 8.39–8.68 | 0（仅 emb 行） |
-| GPU `resident=17`（debug） | 17 / 5 | 3,286,556,036 B | 8 | 1109–1203 | 3203–3250 | 400.4–406.3 | 2.46–2.50 | 1,521,008,640 B |
-| GPU `resident=17`（release） | 17 / 5 | 3,286,556,036 B | 8 | 1094–1125 | 3187–3188 | 398.4–398.5 | 2.51 | 1,521,008,640 B |
+| GPU auto（debug，融合前） | 22 / 0 | 3,894,959,492 B | 8 | 1406–1453 | 891–938 | 111.4–117.3（中位 113.4） | 8.53–8.98 | 0 |
+| GPU auto（debug，融合后） | 22 / 0 | 3,894,959,492 B | 8 | 1641–1688 | 375–391 | **46.9–48.9（中位 48.75）** | **20.46–21.33** | 0（仅 emb 行 3,264 B） |
+| GPU auto（release，融合后） | 22 / 0 | 3,894,959,492 B | 8 | 1469–1516 | 375–390 | 46.9–48.75 | 20.51–21.33 | 0 |
+| GPU `resident=17`（debug，融合后） | 17 / 5 | 3,286,556,036 B | 8 | 1344–1421 | 3312–3625 | 414–453 | 2.21–2.42 | 1,521,008,640 B |
+| GPU `resident=17`（release，融合后） | 17 / 5 | 3,286,556,036 B | 8 | 1422 | 3625–3656 | 453–457 | 2.19–2.21 | 1,521,008,640 B |
 | 主机 Q8_0 GIDX `nbfull` | host | — | 2 | — | 110,656 ms 总 | ~55.3 s | 0.018 | 4.43 GB×44 层反量化 |
 | 主机 F32 MKW1 `nbfull` | host | — | 2 | — | 84,328 ms 总 | ~42.2 s | 0.024 | 约 27 GB/token |
 
 - 关键实测参数：Q8_0 GGUF 4,430,832,320 B；层 span 152,100,864 B × 22；`lm_head` 542,294,016 B 常驻；`token_embd` 不入 VRAM（每 token 读/反量化一行 3,264 B → 12,288 B F32）；KV F32 360,448 B/token（seq_cap=8 总 2.88 MB，seq_cap=11 总 3.96 MB）。
 - `resident=17`：17 层 + `lm_head` + 1 个复用流式槽（152,100,864 B）+ 2 个 SliceReader pinned 槽（304,201,728 B host pinned）；8 token 共 `streamed_reads=80`、`bytes_read=12,168,069,120 B`。
-- auto 22/22 常驻实测中位 ~113 ms/token（~8.8 tok/s）；相对主机 Q8_0 ~55 s/token 约 **488×**、相对主机 F32 ~42 s/token 约 **370×**（短序列 smoke 口径）。debug 与 release 几乎一致，当前瓶颈为每 token 约 9k 次小 kernel launch（44 个逻辑层 × 48-head attention 循环等）；下一步是合并 launch、F16 KV 与批量 prefill。
+- 融合后 auto 22/22 常驻中位 **48.75 ms/token（~20.5 tok/s）**，比融合前 113.4 ms/token 提升 **2.33×**；每 token launch 从约 9.2k 降到约 840（44 层 × ~19 launch）。全常驻每 token 读取约 7.23 GB 设备权重（22 层 × 2 圈 × 152.10 MB + lm_head 542 MB），48.9 ms 对应约 **148 GB/s**，已贴近实测 D2D 峰值（145–149 GB/s）；下一步要靠 Q4_K 减字节或批量 prefill 摊销，而不是继续合并 launch。
+- `resident=17` 仍是 IO bound：每 token 1.521 GB 流式读取，414–457 ms/token（~3.2–3.7 GB/s 有效，页面缓存偏暖口径）。
 
 ## 文档索引
 
@@ -604,6 +608,7 @@ bash tools/run_batch_tests.sh \
 | L43 Phase 2 节点化自检证据 | `docs/evidence/l43-phase2-selfcheck-nodes-2026-12-19.log` |
 | L44 Nanbeige Q8_0 GPU / 层常驻 / NVMe 预取证据 | `docs/evidence/l44-nanbeige-q8-gpu-2026-12-19.log` |
 | L44 Nanbeige Q8_0 实测参数与速度 | `docs/evidence/l44-nanbeige-q8-bench-2026-12-19.log` |
+| L44 Nanbeige 注意力融合与复测 | `docs/evidence/l44-nanbeige-attn-fusion-2026-12-19.log` |
 | ModelScope 候选模型调研（2026-12-18） | `docs/evidence/modelscope-candidates-2026-12-18.md` |
 | Nanbeige4.3-3B 架构与前向 | `docs/evidence/nanbeige-research-2026-12-18.md` |
 | 推理时模型实际尺寸与 Nanbeige 层常驻/NVMe 预取账本 | `docs/runtime-model-sizes.md` |

@@ -1,0 +1,89 @@
+L44 Nanbeige attention launch fusion (scores+softmax / weighted sum) evidence (2026-12-19)
+
+Problem from the previous benchmark:
+- GPU looped runner (src/engine/nanbeige_dev.mbt) launched 4 kernels per
+  attention head: scores gemv (grid=seq), vec_scale, softmax, weighted-sum
+  gemv; with 48 heads x 44 logical layers that is 48*4*44 = 8,448 launches
+  per token just for attention (about 9.2k launches/token overall).
+- Debug and release timings were nearly identical (~113-119 ms/token
+  all-resident), confirming kernel-launch/small-work overhead rather than
+  host scalar work.
+
+Change:
+- New PTX kernels in src/engine/nanbeige_attn_ptx.mbt:
+  * nb_scores_softmax: one block per query head (grid=n_heads, block=32):
+    dot(q,K)*scale -> scores -> warp reductions for max/sum -> normalized
+    probs; probs[seq..seq_cap) remains zero from scratch zeroing.
+  * nb_weighted_sum: grid=n_heads, block=head_dim; each thread d computes
+    sum_t probs[h][t] * V[kh][d][t] from the transposed V cache.
+  * Kh = h / group computed by repeated subtraction (PTX subset: no div).
+- nb_attn_plain_dev now issues 2 launches per attention layer instead of
+  192; per-layer launches drop from ~209 to ~19 (44 layers => ~840/token vs
+  ~9.2k/token, ~11x fewer).
+
+Correctness (same anchors):
+- Tiny Q8_0 fixture: tokens=[17,31] (matches F32 tiny anchor).
+- Real Q8_0 GIDX: auto 22/22 resident and forced 17/22 resident both produce
+  the same generated sequence [13,13,...] (all 8 tokens = 13; 2-token anchor
+  [13,13] matches F32 host reference).
+
+Measured speed (same machine: Windows / i7-14650HX / RAM 15.7 GB /
+RTX 5060 Laptop 8 GB / E: NVMe; prompt_len=1, seq_cap=8 or 11, KV F32,
+repeated runs may hit Windows page cache):
+
+A. Real Q8_0, auto 22/22 resident (native debug):
+- 2 tokens: build_ms=2593 gen_ms=110 total_ms=2703
+  ms_per_token=55.0 tok_per_s=18.18
+- 8 tokens:
+  * r1: build_ms=1641 gen_ms=375 total_ms=2016
+    ms_per_token=46.875 tok_per_s=21.333
+  * r2: build_ms=1641 gen_ms=391 total_ms=2032
+    ms_per_token=48.875 tok_per_s=20.460
+  * r3: build_ms=1688 gen_ms=390 total_ms=2078
+    ms_per_token=48.75 tok_per_s=20.513
+  => median 48.75 ms/token (~20.5 tok/s), range 46.9-48.9 ms/token.
+  Previous (unfused) baseline was 111.4-117.3 ms/token (median 113.4,
+  ~8.8 tok/s): ~2.33x faster.
+
+B. Real Q8_0, auto 22/22 resident (native release):
+- 2 tokens: build_ms=1531 gen_ms=94 total_ms=1625
+  ms_per_token=47.0 tok_per_s=21.28
+- 8 tokens:
+  * r1: build_ms=1516 gen_ms=375 total_ms=1891
+    ms_per_token=46.875 tok_per_s=21.333
+  * r2: build_ms=1485 gen_ms=390 total_ms=1875
+    ms_per_token=48.75 tok_per_s=20.513
+  * r3: build_ms=1469 gen_ms=390 total_ms=1859
+    ms_per_token=48.75 tok_per_s=20.513
+  => median 48.75 ms/token (~20.5 tok/s); previous release baseline
+  115.3-119.3 ms/token (~2.4x faster).
+
+C. Real Q8_0, forced resident=17 / streamed=5 (NVMe prefetch):
+- debug 2 tokens: build_ms=1406 gen_ms=953 total_ms=2359
+  ms_per_token=476.5 tok_per_s=2.099
+- debug 8 tokens:
+  * 3625 ms => 453.125 ms/tok (2.207 tok/s)
+  * 3609 ms => 451.125 ms/tok (2.217 tok/s)
+  * 3579 ms => 447.375 ms/tok (2.235 tok/s)
+  * 3312 ms => 414.0 ms/tok (2.415 tok/s)
+  => 414-476 ms/token (2.10-2.42 tok/s), bounded by 1.521 GB/token
+     streamed NVMe reads (80 reads / 12,168,069,120 B for 8 tokens).
+- release 2 tokens: build_ms=1390 gen_ms=875 ms_per_token=437.5 (2.286 tok/s)
+- release 8 tokens: 453.1 / 457.0 ms/token (~2.19-2.21 tok/s)
+  (IO-dominated path; variance tracks OS page cache / disk state).
+
+Interpretation:
+- All-resident token time is now close to the VRAM bandwidth bound:
+  each token reads 22 layers x 2 loops x 152,100,864 B = 6,692,438,016 B
+  of layer weights + 542,294,016 B lm_head = 7.23 GB of device reads/token;
+  7.23 GB / 48.9 ms ~= 148 GB/s, matching the measured D2D peak (~145-149 GB/s).
+  Next meaningful gains require reducing bytes read (Q4_K quant export) or
+  amortizing reads across tokens (batched prefill), not more launch fusion.
+- Forced-17 streaming remains NVMe/read-path bound: 1.521 GB/token at
+  ~414-476 ms/token (~3.2-3.7 GB/s effective, OS-cache-warm).
+
+Gate:
+- moon check --target native --deny-warn -> exit 0
+- moon build --target native -> exit 0
+- moon test --target native --no-parallelize -> Total tests: 169, passed: 169, failed: 0.
+- python tools/check_l42_rules.py -> 97 source files / 30196 lines / 0 violations / PASS

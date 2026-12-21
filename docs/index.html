@@ -74,6 +74,36 @@ body {
   font-size: 0.9rem;
   color: #57606a;
 }
+.lang-switcher {
+  position: fixed;
+  top: 12px;
+  right: 12px;
+  z-index: 9999;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border: 1px solid #d0d7de;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.96);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12);
+  backdrop-filter: blur(4px);
+  font-size: 0.86rem;
+}
+.lang-switcher label { font-weight: 600; white-space: nowrap; }
+.lang-switcher select {
+  border: 1px solid #d0d7de;
+  border-radius: 6px;
+  padding: 2px 6px;
+  background: #ffffff;
+  color: #1f2328;
+  font: inherit;
+  max-width: 170px;
+}
+@media (max-width: 720px) {
+  .lang-switcher { top: 6px; right: 6px; padding: 4px 8px; }
+  .lang-switcher label { display: none; }
+}
 @media (prefers-color-scheme: dark) {
   body { color: #e6edf3; background: #0d1117; }
   .hero, #readme, #readme th, #readme code, #readme pre {
@@ -84,17 +114,43 @@ body {
   #readme a, .attribution a { color: #58a6ff; }
   .attribution { border-top-color: #30363d; }
   .footer-note { color: #8b949e; }
+  .lang-switcher {
+    background: rgba(22, 27, 34, 0.96);
+    border-color: #30363d;
+  }
+  .lang-switcher select {
+    background: #0d1117;
+    color: #e6edf3;
+    border-color: #30363d;
+  }
 }
 </style>
 </head>
 <body>
+<div class="lang-switcher" role="navigation" aria-label="Language">
+  <label for="langSelect">🌐 语言 / Language</label>
+  <select id="langSelect" aria-label="Select language">
+    <option value="chinese_simplified">简体中文</option>
+    <option value="chinese_traditional">繁體中文</option>
+    <option value="english">English</option>
+    <option value="japanese">日本語</option>
+    <option value="korean">한국어</option>
+    <option value="french">Français</option>
+    <option value="deutsch">Deutsch</option>
+    <option value="spanish">Español</option>
+    <option value="italian">Italiano</option>
+    <option value="portuguese">Português</option>
+    <option value="russian">Русский</option>
+    <option value="arabic">العربية</option>
+  </select>
+</div>
 <div class="page">
   <div class="hero">
     <h1>MoonKUDA 多语言文档</h1>
     <p>
       本页由仓库中文 <code>README.md</code> 自动生成，并接入
       <a href="https://github.com/xnx3/translate" rel="noopener">translate.js</a>
-      提供多语言自动切换（页面底部语言选择）。
+      提供多语言自动切换：<strong>点击页面右上角“🌐 语言 / Language”下拉框选择语言</strong>。
       English / 日本語 / Deutsch / Français / Русский / 한국어 等可用浏览器切换。
     </p>
     <div class="attribution">
@@ -117,7 +173,7 @@ body {
 <li><strong>它能做什么</strong>：translate.js 是面向网页的开源 AI i18n 插件（npm 包 <code>i18n-jsautotranslate</code>），只需在页面中加入几行 JavaScript，即可自动扫描 DOM，将中文页面翻译为上百种语言，无需改造页面、无需语言配置文件、无需申请 API Key；支持浏览器语言自动识别、翻译术语/区域定制、缓存预加载、SEO 友好与私有化部署。</li>
 <li><strong>开源许可</strong>：<strong>MIT License</strong>（Copyright (c) 2025 xnx3）— 永久开源免费，允许使用、修改、分发与商业使用；本仓库保留了上游许可原文 <code>docs/vendor/translate.js/LICENSE</code>。</li>
 <li><strong>项目仓库路径</strong>：<a href="https://github.com/xnx3/translate">https://github.com/xnx3/translate</a>（Gitee 镜像：<a href="https://gitee.com/mail_osc/translate">https://gitee.com/mail_osc/translate</a>）</li>
-<li><strong>本仓库如何接入</strong>：文档页 <code>docs/index.html</code> 由 <code>tools/build_i18n_docs.py</code> 从 <code>README.md</code> 自动生成，页面底部已引入 translate.js（本地副本 <code>docs/vendor/translate.js/translate.js</code>，配置本地语种 <code>chinese_simplified</code>、翻译通道 <code>client.edge</code>）；启用 GitHub Pages（仓库 <code>/docs</code> 目录）后，海外开发者可直接在浏览器底部切换外文阅读。README 更新后可运行 <code>python tools/build_i18n_docs.py</code> 重新生成该页面。</li>
+<li><strong>本仓库如何接入</strong>：文档页 <code>docs/index.html</code> 由 <code>tools/build_i18n_docs.py</code> 从 <code>README.md</code> 自动生成，页面右上角固定语言菜单已接入 translate.js（本地副本 <code>docs/vendor/translate.js/translate.js</code>，配置本地语种 <code>chinese_simplified</code>、翻译通道 <code>client.edge</code>）；启用 GitHub Pages（仓库 <code>/docs</code> 目录）后，海外开发者可直接在浏览器右上角“🌐 语言 / Language”菜单切换外文阅读。README 更新后可运行 <code>python tools/build_i18n_docs.py</code> 重新生成该页面。</li>
 </ul>
 <h2 id="_1">已测试模型与架构（实测覆盖）</h2>
 <p>下列为仓库内已有真实权重或 tiny fixture 实测覆盖的模型与架构（截至 2026-12-21；权重文件不随仓库分发，索引与路径见 <code>docs/evidence/moonkuda/weights/</code> 及各证据日志）：</p>
@@ -1618,8 +1674,16 @@ debug 约 0.145 tok/s），与引擎测试中的纯 GPU 设备层循环（93 tok
 <script>
   translate.language.setLocal('chinese_simplified');
   translate.service.use('client.edge');
+  translate.selectLanguageTag.show = false; // use the fixed top-right selector
   translate.listener.start();
   translate.execute();
+  (function () {
+    var sel = document.getElementById('langSelect');
+    if (!sel) return;
+    sel.addEventListener('change', function () {
+      translate.changeLanguage(sel.value);
+    });
+  })();
 </script>
 </body>
 </html>

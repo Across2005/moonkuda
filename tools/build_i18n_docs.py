@@ -90,6 +90,36 @@ body {
   font-size: 0.9rem;
   color: #57606a;
 }
+.lang-switcher {
+  position: fixed;
+  top: 12px;
+  right: 12px;
+  z-index: 9999;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border: 1px solid #d0d7de;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.96);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12);
+  backdrop-filter: blur(4px);
+  font-size: 0.86rem;
+}
+.lang-switcher label { font-weight: 600; white-space: nowrap; }
+.lang-switcher select {
+  border: 1px solid #d0d7de;
+  border-radius: 6px;
+  padding: 2px 6px;
+  background: #ffffff;
+  color: #1f2328;
+  font: inherit;
+  max-width: 170px;
+}
+@media (max-width: 720px) {
+  .lang-switcher { top: 6px; right: 6px; padding: 4px 8px; }
+  .lang-switcher label { display: none; }
+}
 @media (prefers-color-scheme: dark) {
   body { color: #e6edf3; background: #0d1117; }
   .hero, #readme, #readme th, #readme code, #readme pre {
@@ -100,6 +130,15 @@ body {
   #readme a, .attribution a { color: #58a6ff; }
   .attribution { border-top-color: #30363d; }
   .footer-note { color: #8b949e; }
+  .lang-switcher {
+    background: rgba(22, 27, 34, 0.96);
+    border-color: #30363d;
+  }
+  .lang-switcher select {
+    background: #0d1117;
+    color: #e6edf3;
+    border-color: #30363d;
+  }
 }
 """
 
@@ -138,13 +177,30 @@ def build_html(readme_path: Path) -> str:
 <style>{CSS}</style>
 </head>
 <body>
+<div class="lang-switcher" role="navigation" aria-label="Language">
+  <label for="langSelect">🌐 语言 / Language</label>
+  <select id="langSelect" aria-label="Select language">
+    <option value="chinese_simplified">简体中文</option>
+    <option value="chinese_traditional">繁體中文</option>
+    <option value="english">English</option>
+    <option value="japanese">日本語</option>
+    <option value="korean">한국어</option>
+    <option value="french">Français</option>
+    <option value="deutsch">Deutsch</option>
+    <option value="spanish">Español</option>
+    <option value="italian">Italiano</option>
+    <option value="portuguese">Português</option>
+    <option value="russian">Русский</option>
+    <option value="arabic">العربية</option>
+  </select>
+</div>
 <div class="page">
   <div class="hero">
     <h1>MoonKUDA 多语言文档</h1>
     <p>
       本页由仓库中文 <code>README.md</code> 自动生成，并接入
       <a href="{TRANSLATE_REPO}" rel="noopener">translate.js</a>
-      提供多语言自动切换（页面底部语言选择）。
+      提供多语言自动切换：<strong>点击页面右上角“🌐 语言 / Language”下拉框选择语言</strong>。
       English / 日本語 / Deutsch / Français / Русский / 한국어 等可用浏览器切换。
     </p>
     <div class="attribution">
@@ -169,8 +225,16 @@ def build_html(readme_path: Path) -> str:
 <script>
   translate.language.setLocal('chinese_simplified');
   translate.service.use('client.edge');
+  translate.selectLanguageTag.show = false; // use the fixed top-right selector
   translate.listener.start();
   translate.execute();
+  (function () {{
+    var sel = document.getElementById('langSelect');
+    if (!sel) return;
+    sel.addEventListener('change', function () {{
+      translate.changeLanguage(sel.value);
+    }});
+  }})();
 </script>
 </body>
 </html>
@@ -185,7 +249,7 @@ def main() -> None:
     readme_path = Path(args.readme)
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(build_html(readme_path), encoding="utf-8")
+    out_path.write_text(build_html(readme_path), encoding="utf-8", newline="\n")
     print(f"wrote {out_path} ({out_path.stat().st_size} bytes)")
 
 

@@ -13,7 +13,7 @@ MoonKUDA 是 MoonBit 原生的本地大语言模型推理引擎核心。配置�
 - **它能做什么**：translate.js 是面向网页的开源 AI i18n 插件（npm 包 `i18n-jsautotranslate`），只需在页面中加入几行 JavaScript，即可自动扫描 DOM，将中文页面翻译为上百种语言，无需改造页面、无需语言配置文件、无需申请 API Key；支持浏览器语言自动识别、翻译术语/区域定制、缓存预加载、SEO 友好与私有化部署。
 - **开源许可**：**MIT License**（Copyright (c) 2025 xnx3）— 永久开源免费，允许使用、修改、分发与商业使用；本仓库保留了上游许可原文 `docs/vendor/translate.js/LICENSE`。
 - **项目仓库路径**：<https://github.com/xnx3/translate>（Gitee 镜像：<https://gitee.com/mail_osc/translate>）
-- **本仓库如何接入**：文档页 `docs/index.html` 由 `tools/build_i18n_docs.py` 从 `README.md` 自动生成，页面底部已引入 translate.js（本地副本 `docs/vendor/translate.js/translate.js`，配置本地语种 `chinese_simplified`、翻译通道 `client.edge`）；启用 GitHub Pages（仓库 `/docs` 目录）后，海外开发者可直接在浏览器底部切换外文阅读。README 更新后可运行 `python tools/build_i18n_docs.py` 重新生成该页面。
+- **本仓库如何接入**：文档页 `docs/index.html` 由 `tools/build_i18n_docs.py` 从 `README.md` 自动生成，页面右上角固定语言菜单已接入 translate.js（本地副本 `docs/vendor/translate.js/translate.js`，配置本地语种 `chinese_simplified`、翻译通道 `client.edge`）；启用 GitHub Pages（仓库 `/docs` 目录）后，海外开发者可直接在浏览器右上角“🌐 语言 / Language”菜单切换外文阅读。README 更新后可运行 `python tools/build_i18n_docs.py` 重新生成该页面。
 
 ## 已测试模型与架构（实测覆盖）
 

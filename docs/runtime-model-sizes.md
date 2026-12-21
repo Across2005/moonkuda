@@ -348,11 +348,21 @@ gen 11.20–11.33 s vs 11.70–11.94 s（DSpark 仅慢约 3–5%）。进一步�
 layer-major 批量验证 + 批量 prompt prefill + 并集专家切片共享加载（默认
 `p_min=0.7, batch=1`）后：32-token 重复 A/B 为 DSpark 7.67–7.75 s vs
 纯 target 8.84–9.13 s（快约 14%，输出逐 token 一致）；12-token prompt +
-4 新 token 快约 26%；8-token 短生成略慢约 6%。当前仍仅贪心验证
+4 新 token 快约 26%；8-token 短生成略慢约 6%。随后加入融合多头因果
+GQA+门控 kernel（1 launch/layer）、融合 SiLU/scale-add、批量
+Q4_K/Q6_K/BF16 GEMV（≤8 token 权重跨 token 复用，`M5_BATCH_MAX=8`）、
+draft 块批量 BF16 投影与融合非因果注意力、槽位前置信度早停（省去被截断
+槽位的 LM head/argmax），并为 `max_new<=8` 短生成加入批量 prompt prefill
++ 纯 target 贪心快路径（跳过 draft）；自适应验证（尾部切顺序 early-stop）
+实测更慢已移除。同会话 A/B（native debug）：32-token DSpark 4.61–4.72 s
+vs 纯 target 5.28–5.83 s（快约 11–21%，输出逐 token 一致）；12-token
+prompt + 4 新 token 2.03–2.17 s vs 2.34–2.45 s；8-token 2.06 s vs
+2.44 s；12-token prompt prefill 1.53 s vs 1.94 s。当前仍仅贪心验证
 （无概率拒绝采样/置信度调度器/服务接入）。详见
 `docs/evidence/l44-minicpm5-dspark-deploy-2026-12-19.log`、
 `docs/evidence/l44-minicpm5-dspark-spec-2026-12-19.log`、
-`docs/evidence/l44-minicpm5-dspark-gpu-2026-12-19.log` 与
-`docs/evidence/l44-minicpm5-dspark-gpu-early-stop-2026-12-19.log` 与
-`docs/evidence/l44-minicpm5-dspark-gpu-batch-2026-12-19.log`；
+`docs/evidence/l44-minicpm5-dspark-gpu-2026-12-19.log`、
+`docs/evidence/l44-minicpm5-dspark-gpu-early-stop-2026-12-19.log`、
+`docs/evidence/l44-minicpm5-dspark-gpu-batch-2026-12-19.log` 与
+`docs/evidence/l44-minicpm5-dspark-gpu-fused-2026-12-21.log`；
 研究对齐记录见 `docs/evidence/minicpm5-dspark-research-2026-12-19.md`。

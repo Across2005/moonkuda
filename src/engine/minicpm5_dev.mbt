@@ -59,7 +59,11 @@ struct M5Kernels {
   km : MoEKernels
   rope : KernelHandle
   kvwrite : KernelHandle
-  softmaxz : KernelHandle
+  attn_mh : KernelHandle
+  attn_blk : KernelHandle
+  fbf16_batch : KernelHandle
+  fq4k_batch : KernelHandle
+  fq6k_batch : KernelHandle
   embed_bf16 : KernelHandle
   a1 : KernelHandle
   a2 : KernelHandle
@@ -83,7 +87,7 @@ struct M5AttnScratch {
   sin_tab : UInt64
 }
 
-const M5_BATCH_MAX : Int = 16
+const M5_BATCH_MAX : Int = 8
 
 ///| The target MiniCPM5 GPU context.
 pub struct M5TargetDev {
@@ -110,6 +114,15 @@ pub struct M5TargetDev {
   batch_probs : UInt64
   batch_sel : UInt64
   batch_logits : UInt64
+  batch_q : UInt64
+  batch_k : UInt64
+  batch_v : UInt64
+  batch_gate : UInt64
+  batch_attn : UInt64
+  batch_sh_gate : UInt64
+  batch_sh_up : UInt64
+  batch_sh_act : UInt64
+  batch_vocab : UInt64
   max_batch : Int
   output_w : UInt64
   output_t : Int
@@ -152,8 +165,20 @@ fn m5_load_kernels() -> Result[M5Kernels, TransportError] {
       let kvwrite = match load_kernel(PTX_KV_WRITE, "kv_write") {
         Ok(h) => h; Err(_) => return Err(Unsupported("load failed: kv_write"))
       }
-      let softmaxz = match load_kernel(PTX_SOFTMAX_Z, "softmax_rows_z") {
-        Ok(h) => h; Err(_) => return Err(Unsupported("load failed: softmax_rows_z"))
+      let attn_mh = match load_kernel(PTX_ATTN_GQA_GATE, "attn_gqa_gate") {
+        Ok(h) => h; Err(_) => return Err(Unsupported("load failed: attn_gqa_gate"))
+      }
+      let attn_blk = match load_kernel(PTX_ATTN_BLOCK, "attn_block_mh") {
+        Ok(h) => h; Err(_) => return Err(Unsupported("load failed: attn_block_mh"))
+      }
+      let fbf16_batch = match load_kernel(PTX_GEMV_BF16_BATCH, "gemv_bf16_batch") {
+        Ok(h) => h; Err(_) => return Err(Unsupported("load failed: gemv_bf16_batch"))
+      }
+      let fq4k_batch = match load_kernel(PTX_GEMV_Q4K_BATCH, "gemv_q4k_batch") {
+        Ok(h) => h; Err(_) => return Err(Unsupported("load failed: gemv_q4k_batch"))
+      }
+      let fq6k_batch = match load_kernel(PTX_GEMV_Q6K_BATCH, "gemv_q6k_batch") {
+        Ok(h) => h; Err(_) => return Err(Unsupported("load failed: gemv_q6k_batch"))
       }
       let embed_bf16 = match load_kernel(PTX_BF16_EMBED_ROW, "bf16_embed_row") {
         Ok(h) => h; Err(_) => return Err(Unsupported("load failed: bf16_embed_row"))
@@ -167,9 +192,23 @@ fn m5_load_kernels() -> Result[M5Kernels, TransportError] {
       let a3 = match load_kernel(PTX_ARGMAX_SCAN3, "argmax_scan3") {
         Ok(h) => h; Err(_) => return Err(Unsupported("load failed: argmax_scan3"))
       }
-      Ok({ km: km, rope: rope, kvwrite: kvwrite, softmaxz: softmaxz,
+      Ok({ km: km, rope: rope, kvwrite: kvwrite,
+           attn_mh: attn_mh, attn_blk: attn_blk, fbf16_batch: fbf16_batch,
+           fq4k_batch: fq4k_batch, fq6k_batch: fq6k_batch,
            embed_bf16: embed_bf16, a1: a1, a2: a2, a3: a3 })
     }
+  }
+}
+
+fn m5_kernel_for_batch(kn : M5Kernels, t : Int) -> Result[KernelHandle, TransportError] {
+  if t == 12 {
+    Ok(kn.fq4k_batch)
+  } else if t == 14 {
+    Ok(kn.fq6k_batch)
+  } else if t == 30 {
+    Ok(kn.fbf16_batch)
+  } else {
+    Err(Unsupported("unsupported batched gemv type " + t.to_string()))
   }
 }
 
@@ -314,33 +353,14 @@ fn m5_attn_dev(kn : M5Kernels, w : M5AttnW, s : M5AttnScratch,
                     n_kv.reinterpret_as_uint(), hd.reinterpret_as_uint(), stream)
   guard kw is Ok(_) else { return Err(Unsupported("m5 kv write failed")) }
   let inv_sqrt = (1.0 : Float) / @math.powf(Float::from_int(hd), (0.5 : Float))
-  for h in 0..<n_heads {
-    let kh = h / group
-    let qh = ptr_off(s.qr, h * hd)
-    let kptr = ptr_off(kv_k, kh * kv_cap * hd)
-    let sc = launch(km.gemv_f32, [kptr, qh, ptr_off(s.scores, h * kv_cap),
-                                    hd.to_uint64()],
-                      seq.reinterpret_as_uint(), 32U, stream)
-    guard sc is Ok(_) else { return Err(Unsupported("m5 scores gemv failed")) }
-    let sm = launch(kn.softmaxz, [ptr_off(s.scores, h * kv_cap),
-                                    ptr_off(s.probs, h * kv_cap),
-                                    seq.to_uint64(), kv_cap.to_uint64(),
-                                    f32p(inv_sqrt)], 1U, 32U, stream)
-    guard sm is Ok(_) else { return Err(Unsupported("m5 softmax failed")) }
-    let vv = ptr_off(kv_v, kh * hd * kv_cap)
-    let ws = launch(km.gemv_f32, [vv, ptr_off(s.probs, h * kv_cap),
-                                    ptr_off(s.attn, h * hd),
-                                    kv_cap.to_uint64()],
-                      hd.reinterpret_as_uint(), 32U, stream)
-    guard ws is Ok(_) else { return Err(Unsupported("m5 weighted sum failed")) }
-  }
-  // attention gate: sigmoid(gate) * attn_out before o_proj
-  let sg = launch(km.sigmoid, [s.gate, s.gate, q_dim.to_uint64()],
-                    grid_for(q_dim, block), block.reinterpret_as_uint(), stream)
-  guard sg is Ok(_) else { return Err(Unsupported("m5 attn gate sigmoid failed")) }
-  let gm = launch(km.mul, [s.attn, s.gate, s.attn, q_dim.to_uint64()],
-                    grid_for(q_dim, block), block.reinterpret_as_uint(), stream)
-  guard gm is Ok(_) else { return Err(Unsupported("m5 attn gate mul failed")) }
+  // One fused launch for all heads: scores + softmax + weighted sum + gate.
+  let am = launch(kn.attn_mh, [s.qr, kv_k, kv_v, s.gate, s.attn,
+                                s.scores, s.probs,
+                                seq.to_uint64(), kv_cap.to_uint64(),
+                                hd.to_uint64(), group.to_uint64(),
+                                f32p(inv_sqrt)],
+                    n_heads.reinterpret_as_uint(), 32U, stream)
+  guard am is Ok(_) else { return Err(Unsupported("m5 fused attn failed")) }
   let go = launch_fused_gemv(ko, w.attn_output, s.attn, s.proj, dim, q_dim, stream)
   guard go is Ok(_) else { return Err(Unsupported("m5 output gemv failed")) }
   let ad = launch(km.add, [h_dev, s.proj, s.y, dim.to_uint64()],
@@ -366,16 +386,9 @@ fn m5_dense_ffn_dev(kn : M5Kernels, lw : M5LayerDev, dsc : HyDenseScratch,
   guard g1 is Ok(_) && g2 is Ok(_) else {
     return Err(Unsupported("m5 dense gate/up failed"))
   }
-  let sg = launch(km.sigmoid, [dsc.gate, dsc.sig, ff.to_uint64()],
-                    grid_for(ff, block), block.reinterpret_as_uint(), stream)
-  guard sg is Ok(_) else { return Err(Unsupported("m5 dense sigmoid failed")) }
-  let m1 = launch(km.mul, [dsc.gate, dsc.sig, dsc.act, ff.to_uint64()],
-                    grid_for(ff, block), block.reinterpret_as_uint(), stream)
-  let m2 = launch(km.mul, [dsc.act, dsc.up, dsc.act, ff.to_uint64()],
-                    grid_for(ff, block), block.reinterpret_as_uint(), stream)
-  guard m1 is Ok(_) && m2 is Ok(_) else {
-    return Err(Unsupported("m5 dense silu failed"))
-  }
+  let act = launch(km.silu_mul, [dsc.gate, dsc.up, dsc.act, ff.to_uint64()],
+                     grid_for(ff, block), block.reinterpret_as_uint(), stream)
+  guard act is Ok(_) else { return Err(Unsupported("m5 dense silu failed")) }
   let gd = launch_fused_gemv(kd, lw.dense_down, dsc.act, out_dev, dim, ff, stream)
   guard gd is Ok(_) else { return Err(Unsupported("m5 dense down failed")) }
   Ok(())
@@ -445,16 +458,9 @@ fn m5_moe_ffn_dev(kn : M5Kernels, plane : WeightPlane, path : String,
   guard sg1 is Ok(_) && sg2 is Ok(_) else {
     return Err(Unsupported("m5 shared gate/up failed"))
   }
-  let ss = launch(km.sigmoid, [s.sh_gate, s.sh_sig, fe.to_uint64()],
+  let ss = launch(km.silu_mul, [s.sh_gate, s.sh_up, s.sh_act, fe.to_uint64()],
                     grid_for(fe, block), block.reinterpret_as_uint(), stream)
-  guard ss is Ok(_) else { return Err(Unsupported("m5 shared sigmoid failed")) }
-  let sm1 = launch(km.mul, [s.sh_gate, s.sh_sig, s.sh_act, fe.to_uint64()],
-                     grid_for(fe, block), block.reinterpret_as_uint(), stream)
-  let sm2 = launch(km.mul, [s.sh_act, s.sh_up, s.sh_act, fe.to_uint64()],
-                     grid_for(fe, block), block.reinterpret_as_uint(), stream)
-  guard sm1 is Ok(_) && sm2 is Ok(_) else {
-    return Err(Unsupported("m5 shared silu failed"))
-  }
+  guard ss is Ok(_) else { return Err(Unsupported("m5 shared silu failed")) }
   let sd = launch_fused_gemv(ksd, w.sh_down, s.sh_act, s.sh_out, dim, fe, stream)
   guard sd is Ok(_) else { return Err(Unsupported("m5 shared down failed")) }
   // routed experts ascending id
@@ -482,16 +488,9 @@ fn m5_moe_ffn_dev(kn : M5Kernels, plane : WeightPlane, path : String,
     guard eg is Ok(_) && eu is Ok(_) else {
       return Err(Unsupported("m5 expert gate/up failed"))
     }
-    let es = launch(km.sigmoid, [s.e_gate, s.e_sig, fe.to_uint64()],
+    let es = launch(km.silu_mul, [s.e_gate, s.e_up, s.e_act, fe.to_uint64()],
                       grid_for(fe, block), block.reinterpret_as_uint(), stream)
-    guard es is Ok(_) else { return Err(Unsupported("m5 expert sigmoid failed")) }
-    let em1 = launch(km.mul, [s.e_gate, s.e_sig, s.e_act, fe.to_uint64()],
-                       grid_for(fe, block), block.reinterpret_as_uint(), stream)
-    let em2 = launch(km.mul, [s.e_act, s.e_up, s.e_act, fe.to_uint64()],
-                       grid_for(fe, block), block.reinterpret_as_uint(), stream)
-    guard em1 is Ok(_) && em2 is Ok(_) else {
-      return Err(Unsupported("m5 expert silu failed"))
-    }
+    guard es is Ok(_) else { return Err(Unsupported("m5 expert silu failed")) }
     let ed = launch_fused_gemv(kde, a_down, s.e_act, s.e_out, dim, fe, stream)
     guard ed is Ok(_) else { return Err(Unsupported("m5 expert down failed")) }
     if j == 0 {
@@ -499,10 +498,7 @@ fn m5_moe_ffn_dev(kn : M5Kernels, plane : WeightPlane, path : String,
                          grid_for(dim, block), block.reinterpret_as_uint(), stream)
       guard sc0 is Ok(_) else { return Err(Unsupported("m5 expert scale failed")) }
     } else {
-      let scj = launch(km.scale, [s.e_out, s.scaled, dim.to_uint64(), f32p(wj)],
-                         grid_for(dim, block), block.reinterpret_as_uint(), stream)
-      guard scj is Ok(_) else { return Err(Unsupported("m5 expert scale failed")) }
-      let adj = launch(km.add, [s.acc, s.scaled, s.acc, dim.to_uint64()],
+      let adj = launch(km.scale_add, [s.e_out, s.acc, f32p(wj), dim.to_uint64()],
                          grid_for(dim, block), block.reinterpret_as_uint(), stream)
       guard adj is Ok(_) else { return Err(Unsupported("m5 expert accumulate failed")) }
     }
@@ -714,6 +710,15 @@ pub fn m5_target_gpu_build(gguf_path : String, kv_cap : Int,
       let batch_probs = match m5_alloc_zero(max_batch * n_exp, stream) { Ok(x)=>x; Err(e)=>return Err(e) }
       let batch_sel = match m5_alloc_zero(max_batch * n_exp, stream) { Ok(x)=>x; Err(e)=>return Err(e) }
       let batch_logits = match m5_alloc_zero(max_batch * n_exp, stream) { Ok(x)=>x; Err(e)=>return Err(e) }
+      let batch_q = match m5_alloc_zero(max_batch * q_dim, stream) { Ok(x)=>x; Err(e)=>return Err(e) }
+      let batch_k = match m5_alloc_zero(max_batch * kv_dim, stream) { Ok(x)=>x; Err(e)=>return Err(e) }
+      let batch_v = match m5_alloc_zero(max_batch * kv_dim, stream) { Ok(x)=>x; Err(e)=>return Err(e) }
+      let batch_gate = match m5_alloc_zero(max_batch * q_dim, stream) { Ok(x)=>x; Err(e)=>return Err(e) }
+      let batch_attn = match m5_alloc_zero(max_batch * q_dim, stream) { Ok(x)=>x; Err(e)=>return Err(e) }
+      let batch_sh_gate = match m5_alloc_zero(max_batch * fe, stream) { Ok(x)=>x; Err(e)=>return Err(e) }
+      let batch_sh_up = match m5_alloc_zero(max_batch * fe, stream) { Ok(x)=>x; Err(e)=>return Err(e) }
+      let batch_sh_act = match m5_alloc_zero(max_batch * fe, stream) { Ok(x)=>x; Err(e)=>return Err(e) }
+      let batch_vocab = match m5_alloc_zero(max_batch * vocab, stream) { Ok(x)=>x; Err(e)=>return Err(e) }
       let hl_alloc = fn(n : Int) -> Result[UInt64, TransportError] {
         let out = FixedArray::make(1, 0UL)
         if dev_alloc((n.to_int64() * 4L), out) != 0 {
@@ -744,7 +749,11 @@ pub fn m5_target_gpu_build(gguf_path : String, kv_cap : Int,
            batch_hB: batch_hB, batch_a: batch_a, batch_ffn: batch_ffn,
            batch_xn: batch_xn, batch_normed: batch_normed,
            batch_probs: batch_probs, batch_sel: batch_sel,
-           batch_logits: batch_logits, max_batch: max_batch, output_w: output.0,
+           batch_logits: batch_logits, batch_q: batch_q, batch_k: batch_k,
+           batch_v: batch_v, batch_gate: batch_gate, batch_attn: batch_attn,
+           batch_sh_gate: batch_sh_gate, batch_sh_up: batch_sh_up,
+           batch_sh_act: batch_sh_act, batch_vocab: batch_vocab,
+           max_batch: max_batch, output_w: output.0,
            output_t: output.1, output_norm: output_norm.0, logits: logits,
            hl_v1: hl_v1, hl_i1: hl_i1, hl_v2: hl_v2, hl_i2: hl_i2,
            hl_result: hl_result, vocab: vocab, dim: dim, nh: nh, nkv: nkv,
@@ -971,30 +980,23 @@ fn m5_moe_ffn_batch_dev(f : M5TargetDev, lw : M5LayerDev,
                    (e * w.down_exps.slice_bytes).to_int64(),
                    w.down_exps.slice_bytes)
   }
-  let ksg = match m5_kernel_for(km, w.sh_gate_t) { Ok(k)=>k; Err(e)=>return Err(e) }
-  let ksu = match m5_kernel_for(km, w.sh_up_t) { Ok(k)=>k; Err(e)=>return Err(e) }
-  let ksd = match m5_kernel_for(km, w.sh_down_t) { Ok(k)=>k; Err(e)=>return Err(e) }
-  for b in 0..<bsz {
-    let xb = ptr_off(f.batch_xn, b * dim)
-    let ob = ptr_off(out_batch, b * dim)
-    let sg1 = launch_fused_gemv(ksg, w.sh_gate, xb, s.sh_gate, fe, dim, stream)
-    let sg2 = launch_fused_gemv(ksu, w.sh_up, xb, s.sh_up, fe, dim, stream)
-    guard sg1 is Ok(_) && sg2 is Ok(_) else {
-      return Err(Unsupported("m5 batch shared gate/up failed"))
-    }
-    let ss = launch(km.sigmoid, [s.sh_gate, s.sh_sig, fe.to_uint64()],
-                      grid_for(fe, block), block.reinterpret_as_uint(), stream)
-    guard ss is Ok(_) else { return Err(Unsupported("m5 batch shared sigmoid failed")) }
-    let sm1 = launch(km.mul, [s.sh_gate, s.sh_sig, s.sh_act, fe.to_uint64()],
-                       grid_for(fe, block), block.reinterpret_as_uint(), stream)
-    let sm2 = launch(km.mul, [s.sh_act, s.sh_up, s.sh_act, fe.to_uint64()],
-                       grid_for(fe, block), block.reinterpret_as_uint(), stream)
-    guard sm1 is Ok(_) && sm2 is Ok(_) else {
-      return Err(Unsupported("m5 batch shared silu failed"))
-    }
-    let sd = launch_fused_gemv(ksd, w.sh_down, s.sh_act, ob, dim, fe, stream)
-    guard sd is Ok(_) else { return Err(Unsupported("m5 batch shared down failed")) }
+  let ksg = match m5_kernel_for_batch(f.kn, w.sh_gate_t) { Ok(k)=>k; Err(e)=>return Err(e) }
+  let ksu = match m5_kernel_for_batch(f.kn, w.sh_up_t) { Ok(k)=>k; Err(e)=>return Err(e) }
+  let ksd = match m5_kernel_for_batch(f.kn, w.sh_down_t) { Ok(k)=>k; Err(e)=>return Err(e) }
+  let sg1 = launch_gemv_batch(ksg, w.sh_gate, f.batch_xn, f.batch_sh_gate,
+                                fe, dim, bsz, stream)
+  let sg2 = launch_gemv_batch(ksu, w.sh_up, f.batch_xn, f.batch_sh_up,
+                                fe, dim, bsz, stream)
+  guard sg1 is Ok(_) && sg2 is Ok(_) else {
+    return Err(Unsupported("m5 batch shared gate/up failed"))
   }
+  let ss = launch(km.silu_mul, [f.batch_sh_gate, f.batch_sh_up, f.batch_sh_act,
+                                  (bsz * fe).to_uint64()],
+                    grid_for(bsz * fe, block), block.reinterpret_as_uint(), stream)
+  guard ss is Ok(_) else { return Err(Unsupported("m5 batch shared silu failed")) }
+  let sd = launch_gemv_batch(ksd, w.sh_down, f.batch_sh_act, out_batch,
+                               dim, fe, bsz, stream)
+  guard sd is Ok(_) else { return Err(Unsupported("m5 batch shared down failed")) }
   let kge = match m5_kernel_for(km, w.gate_exps.ggml_type) { Ok(k)=>k; Err(e)=>return Err(e) }
   let kue = match m5_kernel_for(km, w.up_exps.ggml_type) { Ok(k)=>k; Err(e)=>return Err(e) }
   let kde = match m5_kernel_for(km, w.down_exps.ggml_type) { Ok(k)=>k; Err(e)=>return Err(e) }
@@ -1035,28 +1037,14 @@ fn m5_moe_ffn_batch_dev(f : M5TargetDev, lw : M5LayerDev,
         guard eg is Ok(_) && eu is Ok(_) else {
           return Err(Unsupported("m5 batch expert gate/up failed"))
         }
-        let es = launch(km.sigmoid, [s.e_gate, s.e_sig, fe.to_uint64()],
+        let es = launch(km.silu_mul, [s.e_gate, s.e_up, s.e_act, fe.to_uint64()],
                           grid_for(fe, block), block.reinterpret_as_uint(), stream)
-        guard es is Ok(_) else {
-          return Err(Unsupported("m5 batch expert sigmoid failed"))
-        }
-        let em1 = launch(km.mul, [s.e_gate, s.e_sig, s.e_act, fe.to_uint64()],
-                           grid_for(fe, block), block.reinterpret_as_uint(), stream)
-        let em2 = launch(km.mul, [s.e_act, s.e_up, s.e_act, fe.to_uint64()],
-                           grid_for(fe, block), block.reinterpret_as_uint(), stream)
-        guard em1 is Ok(_) && em2 is Ok(_) else {
-          return Err(Unsupported("m5 batch expert silu failed"))
-        }
+        guard es is Ok(_) else { return Err(Unsupported("m5 batch expert silu failed")) }
         let ed = launch_fused_gemv(kde, a_down, s.e_act, s.e_out, dim, fe, stream)
         guard ed is Ok(_) else { return Err(Unsupported("m5 batch expert down failed")) }
-        let sc = launch(km.scale, [s.e_out, s.scaled, dim.to_uint64(), f32p(wj)],
+        let sc = launch(km.scale_add, [s.e_out, ob, f32p(wj), dim.to_uint64()],
                           grid_for(dim, block), block.reinterpret_as_uint(), stream)
         guard sc is Ok(_) else {
-          return Err(Unsupported("m5 batch expert scale failed"))
-        }
-        let ad = launch(km.add, [ob, s.scaled, ob, dim.to_uint64()],
-                          grid_for(dim, block), block.reinterpret_as_uint(), stream)
-        guard ad is Ok(_) else {
           return Err(Unsupported("m5 batch expert accumulate failed"))
         }
       }
@@ -1080,6 +1068,21 @@ pub fn m5_target_forward_batch(f : M5TargetDev, toks : Array[Int],
   if start_pos + bsz > f.kv_cap {
     return Err(Unsupported("m5 batch exceeds kv_cap"))
   }
+  // Single position: the sequential path is cheaper than the batched kernels
+  // (which always execute the up-to-8-token body) and produces the same
+  // capture layout.
+  if bsz == 1 {
+    match m5_target_forward(f, toks[0], start_pos, feat_dst) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+    let t = match m5_target_lmhead_argmax(f) {
+      Ok(v) => v
+      Err(e) => return Err(e)
+    }
+    out.push(t)
+    return Ok(out)
+  }
   let stream = f.stream
   for b in 0..<bsz {
     match m5_embed_upload(f.m, f.path, toks[b],
@@ -1091,20 +1094,75 @@ pub fn m5_target_forward_batch(f : M5TargetDev, toks : Array[Int],
   let mut cur = f.batch_hA
   let mut other = f.batch_hB
   let feat_dim = f.capture_layers.length() * f.dim
+  let q_dim = f.nh * f.hd
+  let kv_dim = f.nkv * f.hd
+  let half = f.hd / 2
+  let inv_sqrt = (1.0 : Float) / @math.powf(Float::from_int(f.hd), (0.5 : Float))
+  let group = f.nh / f.nkv
   for li in 0..<f.n_layers {
     let lw = f.layers[li]
+    // Batched attention projections: weights read once for all positions.
+    let r1 = launch(f.kn.km.rms, [cur, lw.attn.attn_norm, f.batch_xn,
+                                    f.dim.to_uint64(), f32p(f.eps)],
+                      bsz.reinterpret_as_uint(), 32U, stream)
+    guard r1 is Ok(_) else { return Err(Unsupported("m5 batch attn norm failed")) }
+    let kg = match m5_kernel_for_batch(f.kn, lw.attn.gate_t) { Ok(k)=>k; Err(e)=>return Err(e) }
+    let kq = match m5_kernel_for_batch(f.kn, lw.attn.q_t) { Ok(k)=>k; Err(e)=>return Err(e) }
+    let kk = match m5_kernel_for_batch(f.kn, lw.attn.k_t) { Ok(k)=>k; Err(e)=>return Err(e) }
+    let kv = match m5_kernel_for_batch(f.kn, lw.attn.v_t) { Ok(k)=>k; Err(e)=>return Err(e) }
+    let ko = match m5_kernel_for_batch(f.kn, lw.attn.o_t) { Ok(k)=>k; Err(e)=>return Err(e) }
+    let gg = launch_gemv_batch(kg, lw.attn.attn_gate, f.batch_xn, f.batch_gate,
+                                 q_dim, f.dim, bsz, stream)
+    let gq = launch_gemv_batch(kq, lw.attn.attn_q, f.batch_xn, f.batch_q,
+                                 q_dim, f.dim, bsz, stream)
+    let gk = launch_gemv_batch(kk, lw.attn.attn_k, f.batch_xn, f.batch_k,
+                                 kv_dim, f.dim, bsz, stream)
+    let gv = launch_gemv_batch(kv, lw.attn.attn_v, f.batch_xn, f.batch_v,
+                                 kv_dim, f.dim, bsz, stream)
+    guard gg is Ok(_) && gq is Ok(_) && gk is Ok(_) && gv is Ok(_) else {
+      return Err(Unsupported("m5 batch attn qkv gemv failed"))
+    }
     for b in 0..<bsz {
-      let hb = ptr_off(cur, b * f.dim)
-      match m5_attn_dev(f.kn, lw.attn, f.asc, hb, f.kvks[li], f.kvvs[li],
-                        f.dim, f.nh, f.nkv, f.hd, start_pos + b, f.kv_cap,
-                        f.eps, stream) {
-        Ok(_) => ()
-        Err(e) => return Err(e)
-      }
-      if d2d_async(ptr_off(f.batch_a, b * f.dim), f.asc.y,
-                   (f.dim * 4).to_int64(), stream) != 0 {
-        return Err(Unsupported("m5 batch attn copy failed"))
-      }
+      let pos = start_pos + b
+      let rq = launch(f.kn.rope,
+        [ptr_off(f.batch_q, b * q_dim), ptr_off(f.batch_q, b * q_dim),
+         f.asc.cos_tab, f.asc.sin_tab, pos.to_uint64(),
+         f.hd.to_uint64(), half.to_uint64()],
+        f.nh.reinterpret_as_uint(), half.reinterpret_as_uint(), stream)
+      guard rq is Ok(_) else { return Err(Unsupported("m5 batch q rope failed")) }
+      let rk = launch(f.kn.rope,
+        [ptr_off(f.batch_k, b * kv_dim), ptr_off(f.batch_k, b * kv_dim),
+         f.asc.cos_tab, f.asc.sin_tab, pos.to_uint64(),
+         f.hd.to_uint64(), half.to_uint64()],
+        f.nkv.reinterpret_as_uint(), half.reinterpret_as_uint(), stream)
+      guard rk is Ok(_) else { return Err(Unsupported("m5 batch k rope failed")) }
+      let kw = launch(f.kn.kvwrite,
+        [f.kvks[li], f.kvvs[li], ptr_off(f.batch_k, b * kv_dim),
+         ptr_off(f.batch_v, b * kv_dim), pos.to_uint64(),
+         f.kv_cap.to_uint64(), f.hd.to_uint64()],
+        f.nkv.reinterpret_as_uint(), f.hd.reinterpret_as_uint(), stream)
+      guard kw is Ok(_) else { return Err(Unsupported("m5 batch kv write failed")) }
+    }
+    for b in 0..<bsz {
+      let pos = start_pos + b
+      let am = launch(f.kn.attn_mh,
+        [ptr_off(f.batch_q, b * q_dim), f.kvks[li], f.kvvs[li],
+         ptr_off(f.batch_gate, b * q_dim), ptr_off(f.batch_attn, b * q_dim),
+         f.asc.scores, f.asc.probs, (pos + 1).to_uint64(),
+         f.kv_cap.to_uint64(), f.hd.to_uint64(), group.to_uint64(),
+         f32p(inv_sqrt)],
+        f.nh.reinterpret_as_uint(), 32U, stream)
+      guard am is Ok(_) else { return Err(Unsupported("m5 batch fused attn failed")) }
+    }
+    let go = launch_gemv_batch(ko, lw.attn.attn_output, f.batch_attn,
+                                 f.batch_ffn, f.dim, q_dim, bsz, stream)
+    guard go is Ok(_) else { return Err(Unsupported("m5 batch o gemv failed")) }
+    let total = bsz * f.dim
+    let ad0 = launch(f.kn.km.add, [cur, f.batch_ffn, f.batch_a,
+                                     total.to_uint64()],
+                       grid_for(total, 256), 256U, stream)
+    guard ad0 is Ok(_) else {
+      return Err(Unsupported("m5 batch attn residual failed"))
     }
     if lw.is_dense {
       for b in 0..<bsz {
@@ -1122,7 +1180,6 @@ pub fn m5_target_forward_batch(f : M5TargetDev, toks : Array[Int],
         Err(e) => return Err(e)
       }
     }
-    let total = bsz * f.dim
     let ad = launch(f.kn.km.add, [f.batch_a, f.batch_ffn, other,
                                     total.to_uint64()],
                       grid_for(total, 256), 256U, stream)
@@ -1146,13 +1203,14 @@ pub fn m5_target_forward_batch(f : M5TargetDev, toks : Array[Int],
                                   f.dim.to_uint64(), f32p(f.eps)],
                     bsz.reinterpret_as_uint(), 32U, stream)
   guard rn is Ok(_) else { return Err(Unsupported("m5 batch final norm failed")) }
-  let ko = match m5_kernel_for(f.kn.km, f.output_t) { Ok(k)=>k; Err(e)=>return Err(e) }
+  let kb = match m5_kernel_for_batch(f.kn, f.output_t) { Ok(k)=>k; Err(e)=>return Err(e) }
+  let gl = launch_gemv_batch(kb, f.output_w, f.batch_normed, f.batch_vocab,
+                               f.vocab, f.dim, bsz, stream)
+  guard gl is Ok(_) else { return Err(Unsupported("m5 batch lmhead gemv failed")) }
   for b in 0..<bsz {
-    let gl = launch_fused_gemv(ko, f.output_w,
-                               ptr_off(f.batch_normed, b * f.dim),
-                               f.logits, f.vocab, f.dim, stream)
-    guard gl is Ok(_) else { return Err(Unsupported("m5 batch lmhead gemv failed")) }
-    let tok = match m5_argmax_dev(f, f.logits) { Ok(t)=>t; Err(e)=>return Err(e) }
+    let tok = match m5_argmax_dev(f, ptr_off(f.batch_vocab, b * f.vocab)) {
+      Ok(t)=>t; Err(e)=>return Err(e)
+    }
     out.push(tok)
   }
   Ok(out)
@@ -1168,7 +1226,9 @@ pub fn m5_target_free(f : M5TargetDev) -> Unit {
   for d in [f.hA, f.hB, f.ffn_buf, f.normed, f.logits, f.hl_v1, f.hl_i1,
             f.hl_v2, f.hl_i2, f.hl_result, f.batch_hA, f.batch_hB, f.batch_a,
             f.batch_ffn, f.batch_xn, f.batch_normed, f.batch_probs,
-            f.batch_sel, f.batch_logits] {
+            f.batch_sel, f.batch_logits, f.batch_q, f.batch_k, f.batch_v,
+            f.batch_gate, f.batch_attn, f.batch_sh_gate, f.batch_sh_up,
+            f.batch_sh_act, f.batch_vocab] {
     ignore(dev_free(d))
   }
   m5_attn_scratch_free(f.asc)

@@ -38,6 +38,33 @@ pub fn launch_fused_gemv(kh : KernelHandle, a_dev : UInt64, x_dev : UInt64,
   Ok(())
 }
 
+///| Launch the batched BF16 GEMV: Y[n][m] = sum_k bf16(A[m][k]) * X[n][k],
+///| with X token-major [n][k] and Y token-major [n][m] (n <= 8).
+pub fn launch_gemv_batch(kh : KernelHandle, a_dev : UInt64,
+                         x_dev : UInt64, y_dev : UInt64, m : Int,
+                         k : Int, n : Int, stream : UInt64)
+  -> Result[Unit, TransportError] {
+  let params : FixedArray[UInt64] = FixedArray::make(6, 0UL)
+  params[0] = a_dev
+  params[1] = x_dev
+  params[2] = y_dev
+  params[3] = k.to_uint64()
+  params[4] = m.to_uint64()
+  params[5] = n.to_uint64()
+  let rc = @ffi.moonku_cu_launch(kh.func, m.reinterpret_as_uint(), 1U, 1U,
+                                 32U, 1U, 1U, 0U, stream, params, 6)
+  if rc != 0 { return Err(Unsupported("batched gemv launch failed")) }
+  Ok(())
+}
+
+///| Launch the batched BF16 GEMV (alias of the generic batched launcher).
+pub fn launch_gemv_bf16_batch(kh : KernelHandle, a_dev : UInt64,
+                              x_dev : UInt64, y_dev : UInt64, m : Int,
+                              k : Int, n : Int, stream : UInt64)
+  -> Result[Unit, TransportError] {
+  launch_gemv_batch(kh, a_dev, x_dev, y_dev, m, k, n, stream)
+}
+
 ///| PTX source for the device dequantization kernel of a K-quant.
 pub fn ptx_for_dequant(kind : FusedKind) -> String {
   match kind {

@@ -29,6 +29,8 @@ pub struct MoEKernels {
   fq4k : KernelHandle
   fq6k : KernelHandle
   fbf16 : KernelHandle
+  silu_mul : KernelHandle
+  scale_add : KernelHandle
 }
 
 ///| Load every MoE kernel. Fails loudly on the first failure.
@@ -63,8 +65,15 @@ pub fn load_moe_kernels() -> Result[MoEKernels, TransportError] {
       let fbf16 = match load_kernel(ptx_for_fused(BF16), name_for_fused(BF16)) {
         Ok(h) => h; Err(_) => return Err(Unsupported("load failed: gemv_bf16"))
       }
+      let silu_mul = match load_kernel(PTX_SILU_MUL, "silu_mul_k") {
+        Ok(h) => h; Err(_) => return Err(Unsupported("load failed: silu_mul_k"))
+      }
+      let scale_add = match load_kernel(PTX_SCALE_ADD, "scale_add_k") {
+        Ok(h) => h; Err(_) => return Err(Unsupported("load failed: scale_add_k"))
+      }
       Ok({ rms: rms, gemv_f32: gemv_f32, sigmoid: sigmoid, add: add,
-           mul: mul, scale: scale, fq4k: fq4k, fq6k: fq6k, fbf16: fbf16 })
+           mul: mul, scale: scale, fq4k: fq4k, fq6k: fq6k, fbf16: fbf16,
+           silu_mul: silu_mul, scale_add: scale_add })
     }
   }
 }

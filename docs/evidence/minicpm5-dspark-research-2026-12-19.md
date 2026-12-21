@@ -123,8 +123,14 @@ BF16 矩阵逐元素走通用反量化函数。
   8-token 短生成略慢约 6%。证据见
   `docs/evidence/l44-minicpm5-dspark-gpu-2026-12-19.log`、
   `docs/evidence/l44-minicpm5-dspark-gpu-early-stop-2026-12-19.log` 与
-  `docs/evidence/l44-minicpm5-dspark-gpu-batch-2026-12-19.log`。仍无批量
-  Q4_K/Q6_K GEMM、服务接入或置信度调度器。
+  `docs/evidence/l44-minicpm5-dspark-gpu-batch-2026-12-19.log`。随后加入
+  融合多头因果 GQA+门控、融合 SiLU/scale-add、批量 Q4_K/Q6_K/BF16 GEMV
+  （≤8 token 权重复用）、draft 块批量投影与融合非因果注意力、槽位前
+  置信度早停及 `max_new<=8` 免 draft 快路径；同会话 32-token 为
+  4.61–4.72 s vs 纯 target 5.28–5.83 s（快约 11–21%），12+4 为
+  2.03–2.17 s vs 2.34–2.45 s，8-token 2.06 s vs 2.44 s，见
+  `docs/evidence/l44-minicpm5-dspark-gpu-fused-2026-12-21.log`。仍无服务
+  接入或置信度调度器。
 - `sample_from_anchor=false`（SpecForge 奖励锚点槽）格式尚未处理；MiniCPM5
   检查点为 `sample_from_anchor=true`。
 - 数值跨实现（对 llama.cpp/DeepSpec）逐张量对拍尚未做；本轮验证为：

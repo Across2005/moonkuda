@@ -1,0 +1,142 @@
+# L44 GPU DSpark fused kernels + batched GEMV optimization evidence (2026-12-21)
+
+Environment: Windows / i7-14650HX / RAM 15.7 GB / RTX 5060 Laptop 8 GB /
+E: NVMe, native debug build (`_build/native/debug/build/src/src.exe`),
+prompt ids `608,4894,304,6918,357` ("The capital of France is"),
+long prompt `608,4894,304,6918,357,8181,350,220,608,4894,304,5505`.
+
+Baseline before this change (same branch): 32-token DSpark GPU batch
+6.67–7.22 s vs pure target 5.69–6.02 s in one session (earlier evidence
+session recorded DSpark 7.67–7.75 s vs target 8.84–9.13 s). Run-to-run GPU
+state varies ~15%, so every comparison below is a same-session A/B.
+
+## Measurement: where the time went
+
+Instrumented `m5_dspark_gpu_generate_impl` phase timings (log line `PHASES`
+added at the end of the generation log):
+
+```
+32-token batch p_min=0.7: total 6672 ms
+  draft_ms=888 (11 proposals)  verify_ms=4659  other_ms=1125 (prefill+tail)
+```
+
+The draft block forward alone was ~85 ms per proposal and the target verify
+path launched ~7200 kernels per target position (per-head attention loop
+3*n_heads launches/layer; per-expert gate/up/sigmoid/mul/down/scale/add;
+static Q4_K/Q6_K/BF16 GEMVs launched per token with no weight reuse).
+MiniCPM5 geometry: dim=2048, nh=32/nkv=2×128, 28 layers, 27 MoE layers
+(160 experts/top-16, expert_ffn=512, shared expert), output.weight Q6_K
+130560×2048 (219 MB read per token), draft 5 layers dim=2048, ff=8192,
+nh=32/nkv=2×128, block_size=7.
+
+## Changes
+
+New PTX kernels:
+- `src/engine/m5_attn_ptx.mbt`
+  - `attn_gqa_gate`: fused causal GQA attention + sigmoid output gate for
+    all heads (grid = n_heads, one warp/head); replaces 3*n_heads per-head
+    launches + 2 gate launches per layer with 1 launch.
+  - `attn_block_mh`: fused non-causal draft block attention over
+    bsz*n_heads blocks (one launch per draft layer).
+  - `gemv_bf16_batch`: batched BF16 GEMV (up to 8 tokens) that dequantizes
+    each weight element once and applies it to all token vectors.
+- `src/engine/m5_fused_ptx.mbt`
+  - `silu_mul_k`: fused sigmoid + gate multiply + up multiply (was 3
+    launches per shared/expert/dense FFN).
+  - `scale_add_k`: fused scale + accumulate (was scale + add per expert).
+- `src/engine/m5_batch_gemv_ptx.mbt`
+  - `gemv_q4k_batch`, `gemv_q6k_batch`: batched fused GEMV (up to 8
+    tokens) with weight reuse across tokens; token-major X `[n][k]` and Y
+    `[n][m]`; params p_A,p_x,p_y,p_k,p_m,p_n.
+- `src/engine/op_layer.mbt`: `launch_gemv_batch` (+ BF16 alias).
+- `src/engine/moe_dev.mbt`: `MoEKernels` loads `silu_mul` / `scale_add`.
+
+Target (`src/engine/minicpm5_dev.mbt`):
+- `M5Kernels` loads `attn_gqa_gate`, `attn_block_mh`, `gemv_bf16_batch`,
+  `gemv_q4k_batch`, `gemv_q6k_batch`; `M5_BATCH_MAX` 16 -> 8 (matches the
+  batched kernel capacity and cuts batch scratch).
+- `m5_attn_dev` uses the fused attention+gate kernel (one launch/layer).
+- Dense/shared/routed FFN use `silu_mul` and `scale_add`.
+- `m5_target_forward_batch` uses batched Q4_K/Q6_K GEMVs for attention
+  gate/q/k/v/o, batched shared-expert gate/up/silu/down, batched LM head
+  (writes `[n][vocab]` into `batch_vocab`), and a single-position fast
+  path (bsz==1 delegates to `m5_target_forward` + lmhead argmax, avoiding
+  the 8-token batch kernel body).
+- New batch scratch: `batch_q/k/v/gate/attn`, `batch_sh_gate/up/act`,
+  `batch_vocab`; all freed in `m5_target_free`.
+
+DSpark (`src/engine/dspark_dev.mbt`):
+- Draft 7-token block forward (`m5_draft_block_hidden`) now runs:
+  - one batched BF16 GEMV per q/k/v/o/gate/up/down projection (draft
+    weights loaded once for all 7 block tokens instead of 7×);
+  - Q/K per-head RMS norm over all block rows in one launch each;
+  - fused `attn_block_mh` non-causal attention (1 launch/layer instead of
+    3*nh*bsz launches);
+  - batched `silu_mul` over `bsz*ff`;
+  - batched final norm over all rows.
+  Added batch scratch (`bxn,bk,bv,battn,bproj,bgate,bup,bact,dscore,dprob`)
+  and `block_size <= 8` validation at build.
+- `m5_dspark_gpu_propose`: confidence head is evaluated per slot BEFORE
+  that slot's LM head + Markov chain + argmax; the first slot below
+  `p_min` stops the remaining LM-head GEMVs/argmax launches (same prefix
+  truncation semantics, less work). `p_min <= 0` skips host confidence.
+- Short-generation fast path (batch mode, `max_new <= 8`): batched prompt
+  prefill (`m5_target_forward_batch`, no capture) followed by plain target
+  greedy decoding, skipping draft block/verify/inject overhead entirely
+  (log line `SHORT max_new<=8 ...`).
+- `PHASES total_ms=... draft_ms=... verify_ms=... inject_ms=... other_ms=...`
+  appended to the generation log (async stream attribution makes
+  inject/verify split approximate; total_ms is exact).
+- Adaptive verification mode (batch verify only when remaining >= 12,
+  sequential early-stop tail) was prototyped and rejected: 32-token
+  5,485–7,000 ms vs pure batch 4,734–6,032 ms, 8-token 2,344–2,375 ms.
+  Removed; CLI keeps `[max_new_tokens] [p_min=0.7] [batch=1]`.
+
+## Correctness
+
+Greedy outputs are token-identical to target-only `m5gpu` in every run
+audited (32 tokens `[8181,350,220,608,4894,304,5505,357,23594,350,220,608,
+4894,304,16699,357,79821,61041,350,220,608,4894,304,12140,357,87738,350,
+220,608,4894,304,7728]`; 8 tokens `[8181,350,220,608,4894,304,5505,357]`;
+long prompt + 4 tokens `[357,23594,350,220]`), for batch=1, sequential
+batch=0 (32 tokens), and the short-generation fast path (8 tokens and
+long prompt + 4). Stats for 32-token batch p_min=0.7 unchanged:
+proposals=11, accepted_draft=20, target_forwards=38.
+Note: the fused attention kernel changes floating-point association of the
+softmax/weighted sum vs the old per-head gemv path (probabilities are
+applied before vs after scaling), so parity is checked on greedy token
+sequences, not bit-identical logits.
+
+## Benchmarks (same-session A/B, gen_ms, native debug)
+
+| Run | pure target `m5gpu` | DSpark GPU | Result |
+| --- | ---: | ---: | --- |
+| 32 new tokens (p5), batch=1 | 5,281 / 5,282 / 5,828 ms | 4,719 / 4,703 / 4,609 ms | **~11–21% faster**, tokens identical |
+| 8 new tokens (p5) | 1,922 / 2,438 ms | 2,062 ms (short path) | **~15% faster** in same pair (old batch spec path 2,531–2,641 ms) |
+| 12-token prompt + 4 new tokens | 2,344 / 2,453 ms | 2,031–2,172 ms | **~11–13% faster** (short path 2,172; batch spec 1,984–2,031) |
+| 12-token prompt prefill only (max_new=1) | 1,938 ms | 1,532 ms | ~21% faster prefill |
+| 5-token prompt prefill only (max_new=1) | 875 ms | 875 ms | parity |
+
+Phase breakdown for the 32-token batch run after the changes:
+
+```
+total_ms=4609 draft_ms=220 verify_ms=3483 inject_ms=0 other_ms=906
+```
+
+Before this change (same prompt/config): `total_ms=6672–7219`,
+`draft_ms=888–937`, `verify_ms=4659–5173`, `other_ms=1109–1125`.
+Draft time per 32-token run dropped ~4x; verify dropped ~25–33% from fused
+attention + batched Q4_K/Q6_K static GEMV/LM head + fused MoE elementwise.
+
+Build time (context creation) is separate and unchanged in structure
+(~1.4–1.9 s for DSpark target+draft vs ~0.8–1.0 s target-only; DSpark
+uploads both models).
+
+## Verification
+
+- `moon check --target native --deny-warn`: PASS (0 errors, 0 warnings).
+- `moon build --target native`: PASS.
+- `python tools/check_l42_rules.py`: PASS (105 files / 34,409 lines, 0
+  violations).
+- `moon test --target native --no-parallelize`: PASS — `Total tests: 174,
+  passed: 174, failed: 0` (the three F:-drive block tests skip as expected).

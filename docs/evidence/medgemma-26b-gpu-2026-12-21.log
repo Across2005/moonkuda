@@ -1,0 +1,92 @@
+=== MoonKUDA MedGemma 2 26B-A4B-it GPU evidence ===
+date: 2026-12-21
+model: medgemma-2-26B-A4B-it-Q4_K_M.gguf
+       E:/A3.8/model_downloads/medgemma-2-26B-A4B-it-Q4_K_M.gguf
+       16,392,451,136 B; 658 tensors (F32 392, Q8_0 206, Q5_0 30, Q4_K 30)
+
+--- model layout ---
+- same Gemma 4 26B-A4B metadata as the QAT Q4_0 model: 30 layers, dim=2816,
+  vocab=262144, experts=128/top-8, expert_ffn=704, shared FFN 2112, 25 SWA
+  layers (hd=256, n_kv=8, window=1024) + 5 full layers (hd=512, n_kv=2).
+- mixed precision instead of QAT Q4_0:
+  * token_embd Q8_0 (784,334,848 B)
+  * attention / shared FFN / norms Q8_0 + F32
+  * ffn_gate_up_exps Q4_K [2816,1408,128] -> 2,230,272 B / expert slice
+  * ffn_down_exps   Q5_0 [704,2816,128]  -> 1,362,944 B / expert slice
+  * static total (token_embd + other) = 2,578,676,856 B (~2.40 GiB),
+    active expert bytes per token = 30*8*(2,230,272+1,362,944) = 862,371,840 B
+
+--- fixes found while bringing up MedGemma ---
+1. Q5_0 ggml type id is 6 (was 4) in ffi/moonkuda_stub.c, src/engine/gguf.mbt
+   (tensor_bytes), src/engine/dequant_gemv.mbt (block_geom), and
+   src/engine/gemma4_dev.mbt (g4_kernel_for).
+2. PTX gemv_q5_0 (src/engine/gemma4_ptx.mbt) caused CUDA rc=716
+   (misaligned address) on the 22-byte Q5_0 block: qh at block+2 was read with
+   ld.global.u32 even though block offsets are only 2-byte aligned. It now
+   loads the four qh bytes individually. The 5th-bit index for elements 16..31
+   was also off by 4 bits; qh bit i is now used for element i on both halves
+   (matches ggml dequantize_row_q5_0).
+3. g4gpu CLI accepts a .gguf path directly in addition to .gidx.
+4. ffn_down_exps.scale falls back to all 1.0 when absent (MedGemma has it, but
+   the fallback matches earlier Gemma4 variants).
+5. Added Q5_0 to FusedKind + CPU oracle q5_0_elem + two fused GEMV Q5_0 tests
+   (K=704 M=4 synthetic and a host-dequant-anchored real-block test).
+
+--- build / tests ---
+moon check --target native --deny-warn: exit=0 (0 errors)
+moon build --target native: exit=0
+moon test --target native --no-parallelize: exit=0; Total tests: 176, passed: 176, failed: 0
+  Q5_0REALBLOCK oracle_vs_host=0 device_vs_oracle=0
+  FUSEDREL kind=Q5_0 m=4 k=704 maxrel=0
+tools/check_l42_rules.py: PASS (scanned 109 source files / 36441 lines, violations=0)
+
+--- real weight GPU runs (native debug, via moon run --target native src) ---
+command:
+  moon run --target native src g4gpu \
+    E:/A3.8/model_downloads/medgemma-2-26B-A4B-it-Q4_K_M.gguf \
+    2,818,5279,529,7001,563 8
+output:
+  G4GPU BUILD: dim=2816 layers=30 vocab=262144 experts=128/8 fe=704 kv_cap=64 max_slice=2230272 slot=2293760 tier1=3727687680
+  G4GPU TOKENS: [9079, 236761, 106, 107, 818, 5279, 529, 9405]
+  G4GPU TIMING: build_ms=2406 gen_ms=3609 tokens=8
+  G4GPU PLANE: PLANE: tier0=0B tier1=3727527936/3727687680B tier2=0/300000000B hits1=3688 hits2=0 misses=2552 evictions=477
+  G4GPU: PASS
+
+same prompt, 32-token run:
+  G4GPU TOKENS: [9079,236761,106,107,818,5279,529,9405,563,15687,236761,107,
+    818,5279,529,11702,563,13706,236761,107,818,5279,529,14145,563,19627,
+    236761,107,818,5279,529,506]
+  G4GPU TIMING: build_ms=6829 gen_ms=7625 tokens=32
+  G4GPU PLANE: PLANE: tier0=0B tier1=3727527936/3727687680B tier2=0/300000000B hits1=14254 hits2=0 misses=3506 evictions=1431
+  G4GPU: PASS
+  decoded text: " Paris.<turn|>\nThe capital of Germany is Berlin.\n"
+                "The capital of Italy is Rome.\nThe capital of Spain is Madrid.\n"
+                "The capital of the"
+  timing: 6 prompt + 32 output tokens = 37 forwards in 7625 ms
+          (~206 ms/forward, 4.20 output tok/s)
+
+--- llama.cpp oracle parity ---
+llama-tokenize -m medgemma-2-26B-A4B-it-Q4_K_M.gguf -p "The capital of France is":
+  [2, 818, 5279, 529, 7001, 563]
+llama-completion -m ... -no-cnv --temp 0 -n 8 --simple-io --special:
+  <bos>The capital of France is Paris.<turn|>
+  (stops after EOG token 106 '<turn|>')
+GPU greedy tokens after the prompt:
+  [9079, 236761, 106, ...] -> " Paris", ".", "<turn|>"
+  => first 3 greedy tokens exact match the oracle up to and including EOG.
+  The raw g4gpu CLI does not stop on EOG, so it continues past 106 with
+  coherent text (above).
+
+--- comparison with Gemma4 QAT Q4_0 path ---
+- same GPU unified path (Tier0 resident + WeightPlane expert streaming), no
+  architecture changes needed once Q5_0 type id / kernel were fixed.
+- MedGemma Q4_K_M static footprint is ~1.0 GB larger than QAT
+  (2,578,676,856 B vs 1,577,172,088 B) because attention/shared FFN/token
+  embedding are Q8_0; measured Tier1 budget is 3,727,687,680 B (vs 4.71 GB
+  for QAT), active expert traffic is 862,371,840 B/token (vs 802,897,920 B).
+- kernel mix differs: expert gate_up uses fused Q4_K, expert down uses fused
+  Q5_0, attention/shared/token_embd use fused Q8_0 (QAT used Q4_0 + Q6_K).
+- speed is the same order as QAT on this machine (debug ~206-278 ms/forward
+  here vs ~270-310 ms/forward recorded for QAT), with more Tier1 evictions
+  because the Tier1 budget is smaller relative to the active expert set.
+- Gemma4 QAT evidence remains docs/evidence/gemma4-gpu-2026-12-21.log.

@@ -16,7 +16,7 @@ MoonKUDA 是 MoonBit 原生的本地大语言模型推理引擎核心。配置�
 | **DSpark draft**（`dflash`） | 5 层 Qwen3 骨架（dim=2048，ff=8192，nh=32/nkv=2×128）+ `fc[10240,2048]` + `markov_w1/w2[256,130560]` + confidence head，`block_size=7`，共享 target LM head | BF16 draft GGUF 862,445,472 B（GIDX） | 与 MiniCPM5 配对做贪心投机解码（`m5dspark`/`m5dsparkgpu`，`batch=0/1`，`p_min` 前缀截断）；32-token `p_min=0.7`：11 proposals / 20 accepted / 38 target forwards；证据 `docs/evidence/l44-minicpm5-gpu-storage-reader-2026-12-21.log` 等 |
 | **Qwen4-35B-A3B**（`qwen4exp`） | 40 trunk 层 MoE（含 QSA/SSM 结构；当前支持短窗口 `pos<4`） | IQ1_S 两分片共 20.5 GB（GIDX 专家切片流式） | GPU 加速前向 `q4full`，单 token 完整前向 PASS（warm 约 0.30–0.47 s/token）；`selfcheck` C1–C5 PASS；`docs/evidence/l40-*` 等 |
 | **Hy-MT3-30B-A3B**（`hy_v3`） | 48 层 MoE（top-8，Q4_K_M） | 19.5 GB GGUF（GIDX） | 主机 `hyfull` / GPU 分层常驻前向与自检 C1–C5 PASS；8 GB 主机 GPU decode 实测约 2.91 tok/s（344 ms/token，受 `E:` NVMe 流式供给限制） |
-| **gemma4 MoE**（MedGemma 2 26B-A4B 同架构） | 30 层 MoE（128 专家 / top-8，expert_ffn=704，共享 FFN 2112，融合 gate/up 布局）；25 个 SWA 层（hd=256、n_kv=8、窗口 1024）+ 5 个 full 层（hd=512、n_kv=2、rope_freqs 比例 NeoX RoPE）；Q4_0/Q6_K/F32 | GGUF（GIDX） | 主机 `gfull` 完整前向 PASS；GPU 原生 `g4gpu`/`gemma4gpu`（Tier0 常驻 attention/shared/router/token_embd + WeightPlane 专家流式 + 后台 reader 预取）：4-token 贪心输出与 llama.cpp CPU oracle（`llama-completion -no-cnv --temp 0`）逐 token 一致（`The capital of France is` → ` Paris.\n<|channel>`），debug 构建约 270–310 ms/forward；`selfcheck` 中 C2–C5 按契约 SKIPPED；元数据与 C1–C3 覆盖。限制：需 `embedding_length_per_layer_input=0`、`attention.shared_kv_layers=0`（E4B 的 PLE / 共享 KV 尚未支持） |
+| **gemma4 MoE**（Gemma4 26B-A4B QAT + MedGemma 2 26B-A4B） | 30 层 MoE（128 专家 / top-8，expert_ffn=704，共享 FFN 2112，融合 gate/up 布局）；25 个 SWA 层（hd=256、n_kv=8、窗口 1024）+ 5 个 full 层（hd=512、n_kv=2、rope_freqs 比例 NeoX RoPE）；Gemma4 QAT 为 Q4_0/Q6_K/F32，MedGemma Q4_K_M 为 Q8_0/Q4_K/Q5_0/F32 | GGUF（GIDX 或直接 `.gguf`） | 主机 `gfull` 完整前向 PASS；GPU 原生 `g4gpu`/`gemma4gpu`（Tier0 常驻 attention/shared/router/token_embd + WeightPlane 专家流式 + 后台 reader 预取）：Gemma4 QAT 4-token 贪心输出与 llama.cpp CPU oracle（`llama-completion -no-cnv --temp 0`）逐 token 一致（`The capital of France is` → ` Paris.\n<|channel>`），debug 约 270–310 ms/forward；MedGemma 2 26B-A4B Q4_K_M（16.39 GB）同一路径跑通（修复 Q5_0 类型 id=6、PTX `gemv_q5_0` 22B 块 qh 未对齐读取 rc=716 及高半 5th-bit 索引；静态 2.58 GB、Tier1 实测 3.73 GB、每 token 活跃专家 862 MB），前缀贪心 token 与 oracle 一致（` Paris` `.` `<turn|>`），32-token 连续生成连贯（37 forward 7.63 s，约 206 ms/forward，4.2 tok/s）；`selfcheck` 中 C2–C5 按契约 SKIPPED；元数据与 C1–C3 覆盖。限制：需 `embedding_length_per_layer_input=0`、`attention.shared_kv_layers=0`（E4B 的 PLE / 共享 KV 尚未支持） |
 | **Nanbeige4.3-3B** | Looped Transformer 22×2 层 | F32 MKW1 快照 / Q8_0 GGUF 4.43 GB | 主机 `nbfull`/`full`，GPU `nbgpu`（22/22 或 17/22 层常驻 + NVMe 预取）；主权重输出 `[13,13]`，tiny Q8_0 fixture 对拍 `[17,31]` |
 | **Qwen3.8-0.8B / Qwen3.5-2B 等 dense/SSM** | 24 层（18 SSM + 6 full-attention）+ MTP；Qwen3.5-2B 真实权重 | F32 MKW1 快照（`qwen08b` 3.01 GB / `qwen2b` 7.53 GB 等） | 主机完整层、统一 Host Runner 与 `full`/`bench`；设备端算子逐位对拍与 0.8B 全部 284 张量（800,881,920 B）驻留回读 0 差异（设备层循环重写进行中）；Qwen3.5-2B 真实权重前向 PASS；`selfcheck` 覆盖 |
 
@@ -31,7 +31,7 @@ MoonKUDA 是 MoonBit 原生的本地大语言模型推理引擎核心。配置�
 | 反量化 | F32、Q4_0、Q8_0、Q4_K、Q6_K、BF16、IQ1_S；专家切片按需读取 |
 | 设备算子 | 基础 PTX 算子 + 量化融合 GEMV 核（Q4_K/Q8_0/Q5_K/Q6_K/BF16/IQ1_S/IQ2_XXS/IQ2_XS/IQ1_M，设备查表）+ qwen4exp SSM delta GPU 核；量化融合核与 CPU/ggml 对拍一致 |
 | 模型覆盖 | 实测覆盖清单已前置到 `已测试模型与架构` 一节：MiniCPM5-15B-A2.5B（MoE 28 层）+ DSpark draft（GPU `m5gpu`/`m5dsparkgpu`）、Qwen4-35B-A3B（40 层 MoE）、Hy-MT3-30B-A3B（48 层 MoE）、gemma4 MoE（30 层，主机 `gfull` + GPU `g4gpu`）、Nanbeige4.3-3B（Looped Transformer 22×2）、Qwen3.8-0.8B/Qwen3.5-2B dense/SSM 与通用算子/量化融合核 |
-| 验收 | `selfcheck` 五项自洽性契约（qwen4exp / hy_v3 / gemma4moe 等全 PASS，并由 ModelSpec 输出 `SC SPEC` 与节点化 C1-C4）；174 项测试全过；`tools/check_l42_rules.py` 防回归检查 PASS；证据日志留在 `docs/evidence/` |
+| 验收 | `selfcheck` 五项自洽性契约（qwen4exp / hy_v3 / gemma4moe 等全 PASS，并由 ModelSpec 输出 `SC SPEC` 与节点化 C1-C4）；176 项测试全过；`tools/check_l42_rules.py` 防回归检查 PASS；证据日志留在 `docs/evidence/` |
 | 许可 | MIT；仅参考 KUDA 设计思想，不包含其源码 |
 
 ## 开发环境、性能边界与性能充沛主机档位（2026-12-17）
@@ -428,6 +428,14 @@ moon test --target native          # 174/174；包含 GPU 算子、qwen35 0.8B �
 # 期望：G4GPU: PASS；TOKENS=[9079,236761,107,100]（" Paris.\n<|channel>"）
 #       build≈1.2–1.6 s，gen≈2.4–2.7 s（6-token prompt + 4 输出；debug 约 270–310 ms/forward）
 
+# MedGemma 2 26B-A4B Q4_K_M（同架构，Q8_0/Q4_K/Q5_0 混合）：可直接传 .gguf
+./_build/native/debug/build/src/src.exe g4gpu \
+  E:/A3.8/model_downloads/medgemma-2-26B-A4B-it-Q4_K_M.gguf \
+  2,818,5279,529,7001,563 8
+# 期望：G4GPU: PASS；TOKENS=[9079,236761,106,107,818,5279,529,9405]
+#       （" Paris.<turn|>\nThe capital"；前 3 token 与 llama.cpp oracle 一致）
+#       静态 2.58 GB，Tier1≈3.73 GB，debug 约 206–278 ms/forward
+
 # MiniCPM5-15B-A2.5B（minicpm5_moe，28 层，160/16 MoE + gated attention）
 # 权重：models/candidates/MiniCPM5-15B-A2.5B/MiniCPM5-15B-A2.5B-Q4_K_M.gguf（9.12 GB）
 python tools/export_minicpm5_gidx.py \
@@ -548,7 +556,7 @@ debug 约 0.145 tok/s），与引擎测试中的纯 GPU 设备层循环（93 tok
 | `dvec` | 反量化向量与 Python 参考实现对拍 |
 | `hyv3 <gidx>` | hy_v3 sigmoid 路由与专家 FFN probe |
 | `gfull <gidx> <token>` | gemma4 30 层主机完整前向 |
-| `g4gpu <target.gidx> <id1,id2,...> [max_new_tokens]`（别名 `gemma4gpu`） | gemma4 GPU 原生前向/贪心生成（Tier0 常驻 + WeightPlane 专家流式；prompt token ids 需含 BOS=2） |
+| `g4gpu <target.gidx|model.gguf> <id1,id2,...> [max_new_tokens]`（别名 `gemma4gpu`） | gemma4 GPU 原生前向/贪心生成（Tier0 常驻 + WeightPlane 专家流式；prompt token ids 需含 BOS=2） |
 | `hyfull <gidx> <token>` | hy_v3 48 层完整前向 |
 | `selfcheck <gidx>` | 一次运行 C1-C5 自洽性契约 |
 | `discover --roots <a;b> --gidx-dir <dir> --out <file>` | 扫描多个根目录的 GGUF，关联 GIDX 索引，写出 catalog |
@@ -636,7 +644,7 @@ bash tools/run_batch_tests.sh \
 | 模型 | 状态 |
 | --- | --- |
 | Qwen3.8-0.8B / Qwen3.5-2B | 完整层堆叠真实权重前向通过；SSM 按 Gated Delta Net 公式在 MoonBit 侧实现 |
-| gemma4 26B A4B | 30 层、128 专家 / top-8、GELU GEGLU、共享专家 + 路由专家；25 个 SWA 层（hd=256/n_kv=8/window=1024，NeoX RoPE θ=1e4）+ 5 个 full 层（hd=512/n_kv=2，rope_freqs 比例 NeoX RoPE θ=1e6）、attention scale=1.0、Q/K/V norm、post_attention_norm、ffn_down_exps.scale[e]、layer_output_scale；主机 `gfull` 完整前向与 token 区分度通过；GPU 原生 `g4gpu`/`gemma4gpu`（Tier0 + WeightPlane 专家流式）4-token 贪心输出与 llama.cpp CPU oracle（`-no-cnv --temp 0`）逐 token 一致；GIDX v1 未定义 hy_v3 张量名，C2-C5 为 SKIPPED；E4B 的 PLE / 共享 KV 尚未支持 |
+| gemma4 26B A4B | 30 层、128 专家 / top-8、GELU GEGLU、共享专家 + 路由专家；25 个 SWA 层（hd=256/n_kv=8/window=1024，NeoX RoPE θ=1e4）+ 5 个 full 层（hd=512/n_kv=2，rope_freqs 比例 NeoX RoPE θ=1e6）、attention scale=1.0、Q/K/V norm、post_attention_norm、ffn_down_exps.scale[e]、layer_output_scale；主机 `gfull` 完整前向与 token 区分度通过；GPU 原生 `g4gpu`/`gemma4gpu`（Tier0 + WeightPlane 专家流式）对 Gemma4 QAT Q4_0 与 MedGemma 2 26B-A4B Q4_K_M 均跑通（后者使用 Q8_0 attention/shared、Q4_K expert gate_up、Q5_0 expert down，Q5_0 内核补齐并通过 host-dequant 对拍测试），4-token 贪心输出与 llama.cpp CPU oracle（`-no-cnv --temp 0`）逐 token 一致，MedGemma 32-token 连续生成连贯且前缀与 oracle 一致；GIDX v1 未定义 hy_v3 张量名，C2-C5 为 SKIPPED；E4B 的 PLE / 共享 KV 尚未支持 |
 | hy_v3 / Hy-MT3-30B-A3B | 48 层、dim=2048、heads=32/4、128 专家 / top-8、ffn_exp=768、sigmoid gating、`expert_weights_norm=1`、scale=2.826、RoPE base=11158840；`selfcheck` 全项 PASS |
 | nanbeige / Nanbeige4.3-3B | 22 物理层 ×2 圈 Looped Transformer、hidden=3072、heads=48/8、head_dim=128、full-head RoPE theta=1.2e8、SwiGLU、独立 lm_head（tie=false）、每圈后共享 RMSNorm；201 张量 4.17B BF16；MKW1 F32 快照 16.68 GB + tokenizer.mkt1；新增 `tools/export_nanbeige_gguf.py` 导出 Q8_0 GGUF/GIDX（4,430,832,320 B）与 `.spec.json`，主机 `nbfull` 与 GPU `nbgpu` 都支持 Q8_0 GIDX；GPU looped runner 复用 RMSNorm/fused Q8 GEMV/RoPE/plain GQA/SwiGLU/LM-head argmax，按 `mem_get_info` 动态规划常驻层（本机 auto 22/22；强制 `resident=17` 时 5 层经 `SliceReader` NVMe 预取），真实 Q8_0 tokens=[13,13] 与 F32 锚点一致；tiny Q8_0 fixture 输出 [17,31] 与 F32 tiny 对拍一致；HTTP 服务/catalog 接入待后续 |
 | qwen4exp / Qwen4-35B-A3B | 41 层（40 trunk + blk.40 MTP 排除）、256 专家 / top-8、RoPE dim=64；两分片下载完成；元数据、IQ1_S 切片、反量化、HC/PLE/SSM/短窗口注意力/MoE 与 selfcheck C1–C5 全 PASS。端到端已 GPU 化（`q4full` 约 0.30–0.47 s/token，相对 host 34 s/token 约 70–110×；Q4_K/Q8_0/Q5_K/IQ/BF16 融合 + MoE/共享专家批处理 + Tier0 1.46 GB 权重常驻 VRAM + PLE BF16 GPU GEMV + SSM delta 设备常驻 + HC/SSM 小算子 GPU）；QSA 长上下文 indexer（pos>=4）、剩余 host 侧 SSM/HC/MoE 编排与服务接线待后续 |
@@ -661,6 +669,7 @@ bash tools/run_batch_tests.sh \
 | `hy_v3` Hy-MT3-30B-A3B | `hy-mt3-30b-a3b-q4km.gguf`：19,502,694,048 B（19.50 GB，Q4_K_M） | VRAM Tier0 ≈2.33 GB；每 token top-8 专家 ≈1.064 GB（活跃总流量 ≈3.4 GB/token） |
 | `qwen4exp` Qwen4-35B-A3B | 两分片 9,752,076,384 + 11,520,258,240 B = 21,272,334,624 B（约 21.27 GB；文档旧口径约 20.5 GB，UD-IQ1_S） | VRAM Tier0 1.464 GB（token 无关 raw ≈1.71 GB）；每 token 活跃专家 ≈0.25 GB；SSM delta 状态 60 MiB |
 | `gemma4` 26B-A4B | `gemma-4-26B-A4B-it-QAT-Q4_0.gguf`：14,439,363,264 B（14.44 GB，QAT Q4_0） | GPU 原生 `g4gpu`：Tier0 静态 1,577,172,088 B（≈1.47 GiB：token_embd Q6_K 605,552,640 B + 其余常驻 971,619,448 B）；KV F32 450,560 B/position（kv_cap=64 约 27.5 MiB）；每 token 活跃专家 30×8×(2,230,272+1,115,136)=802,897,920 B（≈766 MiB）；Tier1 预算按空闲 VRAM（本机 4.71 GB），reader 64 槽×2.29 MB；4-token 输出与 llama.cpp oracle 一致，debug 约 270–310 ms/forward |
+| `gemma4` MedGemma 2 26B-A4B | `medgemma-2-26B-A4B-it-Q4_K_M.gguf`：16,392,451,136 B（16.39 GB，Q8_0/Q4_K/Q5_0/F32 混合） | GPU 原生 `g4gpu`：Tier0 静态 2,578,676,856 B（≈2.40 GiB：token_embd Q8_0 784,334,848 B + 其余 1,794,342,008 B）；KV F32 450,560 B/position（kv_cap=64 约 27.5 MiB）；每 token 活跃专家 30×8×(2,230,272+1,362,944)=862,371,840 B（≈822 MiB）；Tier1 实测 3,727,687,680 B，reader 64 槽×2,293,760 B；32-token 生成 37 forward 7.63 s（约 206 ms/forward，4.2 tok/s），前缀与 llama.cpp oracle 一致 |
 | `nanbeige` Nanbeige4.3-3B | MKW1 F32 快照 `nanbeige43-3b-full.bin`：16,679,202,816 B（16.68 GB）= emb 2.042 GB + lm_head 2.042 GB + 22 层 × 572.55 MB；Q8_0 导出 `nanbeige43-3b-q8_0.gguf`：**4,430,832,320 B**（4.43 GB，GIDX 13,102 B） | F32 主机：每 token 两圈读约 25.19 GB 层权重 + 2.04 GB lm_head ≈27.23 GB；Q8_0 GPU（seq_cap=8）：层 span 152.10 MB，lm_head 0.542 GB；本机 auto **22/22 层常驻**（alloc 3,893,874,692 B，free_after_fixed 6.84 GB）；强制 17/22 常驻 + 5 层 NVMe 预取时 `bytes_read=3,042,017,280 B`/2 token；Q4_K/BF16 尚未导出（估算整模型 Q4_K 2.35 GB / BF16 8.34 GB） |
 | `minicpm5_moe` MiniCPM5-15B-A2.5B | `MiniCPM5-15B-A2.5B-Q4_K_M.gguf`：9,115,883,936 B（8.49 GiB）= token_embd 150.41 MB + output 219.34 MB + 28 层 attn 415.00 MB + layer0 dense 32.65 MB + 27 层 MoE 静态 86.70 MB + 专家全量 8.21 GB（Q4_K/Q6_K/F32）；DSpark draft `MiniCPM5-15B-A2.5B-DSpark.gguf` 862,445,472 B | 主机 GIDX 流式：每 token 活跃 1,634,887,680 B（≈1.63 GB）；当前 debug 约 13–14 s/token（28 层 12.8 s + LM head 1.7 s），无 GPU Tier0 |
 | MKW1 F32 快照（本机验证） | `qwen08b-full.bin`：3,009,588,950 B（3.01 GB）；`qwen2b-full.bin`：7,527,319,259 B（7.53 GB）；Sage 2B：7,527,319,262 B（7.53 GB） | 不量化，推理按 F32 载荷读取 |
@@ -728,6 +737,7 @@ bash tools/run_batch_tests.sh \
 | L44 GPU DSpark 融合内核与批量 GEMV 优化证据 | `docs/evidence/l44-minicpm5-dspark-gpu-fused-2026-12-21.log` |
 | L44 GPU 存储/缓存审计与 reader/专家融合优化证据 | `docs/evidence/l44-minicpm5-gpu-storage-reader-2026-12-21.log` |
 | Gemma4 GPU 原生路径与 llama.cpp oracle 对拍 | `docs/evidence/gemma4-gpu-2026-12-21.log` |
+| MedGemma 2 26B-A4B Q4_K_M GPU 路径（Q5_0 修复、oracle 对拍、速度） | `docs/evidence/medgemma-26b-gpu-2026-12-21.log` |
 | DSpark 开源实现调研与 MoonKUDA 对齐 | `docs/evidence/minicpm5-dspark-research-2026-12-19.md` |
 | ModelScope 候选模型调研（2026-12-18） | `docs/evidence/modelscope-candidates-2026-12-18.md` |
 | Nanbeige4.3-3B 架构与前向 | `docs/evidence/nanbeige-research-2026-12-18.md` |

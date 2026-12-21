@@ -230,7 +230,7 @@ fn g4_kernel_for(kn : G4Kernels, t : Int) -> Result[KernelHandle, TransportError
     Ok(kn.km.gemv_f32)
   } else if t == 2 {
     Ok(kn.q4_0)
-  } else if t == 4 {
+  } else if t == 6 {
     Ok(kn.q5_0)
   } else if t == 8 {
     Ok(kn.q8_0)
@@ -654,8 +654,10 @@ fn g4_ffn_dev(f : G4TargetDev, lw : G4LayerDev, attn_out : UInt64,
     let rg = launch(km.gemv_f32, [lw.router, s.r_tmp, s.r_logits, dim.to_uint64()],
                       f.n_exp.reinterpret_as_uint(), 32U, stream)
     guard rg is Ok(_) else { return Err(Unsupported("g4 router gemv failed")) }
-    if stream_sync(stream) != 0 {
-      return Err(Unsupported("g4 router sync failed"))
+    let router_sync_rc = stream_sync(stream)
+    if router_sync_rc != 0 {
+      return Err(Unsupported("g4 router sync failed rc=" +
+        router_sync_rc.to_string()))
     }
     let logits = read_f32_dev(s.r_logits, f.n_exp)
     let probs = g4_softmax_host(logits)
@@ -727,7 +729,11 @@ fn g4_ffn_dev(f : G4TargetDev, lw : G4LayerDev, attn_out : UInt64,
           "g4 expert down fetch failed: " + transport_error_string(er)))
       }
       let gu = launch_fused_gemv(kgu, a_gu, s.r_x, s.e_gu, 2 * fe, dim, stream)
-      guard gu is Ok(_) else { return Err(Unsupported("g4 expert gu gemv failed")) }
+      match gu {
+        Ok(_) => ()
+        Err(e) => return Err(Unsupported("g4 expert gu gemv failed " + lp +
+          ": " + transport_error_string(e)))
+      }
       let ep = launch(f.kn.gelu_mul, [s.e_gu, ptr_off(s.e_gu, fe), s.e_act,
                                          fe.to_uint64()],
                         grid_for(fe, block), block.reinterpret_as_uint(), stream)
@@ -1120,8 +1126,7 @@ pub fn g4_target_gpu_build(gguf_path : String, kv_cap : Int)
               Ok(v) => v
               Err(e) => return Err(e)
             }
-            None => return Err(Unsupported("missing tensor: " +
-              pre + "ffn_down_exps.scale"))
+            None => FixedArray::make(n_exp_raw, (1.0 : Float))
           }
           if dsi.length() < n_exp_raw {
             return Err(Unsupported("bad ffn_down_exps.scale length: " +

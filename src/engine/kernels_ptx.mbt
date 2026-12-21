@@ -18,6 +18,7 @@ pub fn ptx_for_fused(kind : FusedKind) -> String {
   match kind {
     Q6K => PTX_GEMV_Q6K
     Q4K => PTX_GEMV_Q4K
+    Q5_0 => PTX_GEMV_Q5_0
     BF16 => PTX_GEMV_BF16
     Q8_0 => PTX_GEMV_Q8_0
   }
@@ -28,6 +29,7 @@ pub fn name_for_fused(kind : FusedKind) -> String {
   match kind {
     Q6K => "gemv_q6k"
     Q4K => "gemv_q4k"
+    Q5_0 => "gemv_q5_0"
     BF16 => "gemv_bf16"
     Q8_0 => "gemv_q8_0"
   }
@@ -42,10 +44,13 @@ pub fn kind_q8_0() -> FusedKind { Q8_0 }
 pub fn kind_q6k() -> FusedKind { Q6K }
 
 pub fn kind_q4k() -> FusedKind { Q4K }
+
+pub fn kind_q5_0() -> FusedKind { Q5_0 }
 ///| Kernel kinds with a fused dequant path (R1-02).
 pub enum FusedKind {
   Q6K
   Q4K
+  Q5_0
   BF16
   Q8_0
 }
@@ -56,6 +61,7 @@ pub fn fused_geom(kind : FusedKind) -> (Int, Int) {
   match kind {
     Q6K => (256, 210)
     Q4K => (256, 144)
+    Q5_0 => (32, 22)
     BF16 => (1, 2)
     Q8_0 => (32, 34)
   }

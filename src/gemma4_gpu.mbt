@@ -3,21 +3,25 @@
 pub fn run_gemma4_gpu(gidx_path : String, prompt : Array[Int],
                       max_new : Int) -> Bool {
   println("=== MoonKUDA Gemma4 GPU target ===")
-  let snap = match load_gguf_direct(gidx_path) {
-    Some(s) => s
+  let gguf_path = match load_gguf_direct(gidx_path) {
+    Some(s) => s.path
     None => {
-      println("G4GPU: cannot load GIDX")
-      return false
+      if gidx_path.has_suffix(".gguf") {
+        gidx_path
+      } else {
+        println("G4GPU: cannot load GIDX (pass a .gidx or .gguf path)")
+        return false
+      }
     }
   }
-  if snap.path.length() == 0 {
-    println("G4GPU: GIDX has no GGUF path")
+  if gguf_path.length() == 0 {
+    println("G4GPU: empty GGUF path")
     return false
   }
   let need = prompt.length() + max_new + 8
   let kv_cap = if need > 64 { need } else { 64 }
   let t0 = @ffi.moonku_time_ms()
-  let f = match @engine.g4_target_gpu_build(snap.path, kv_cap) {
+  let f = match @engine.g4_target_gpu_build(gguf_path, kv_cap) {
     Ok(x) => x
     Err(e) => {
       println("G4GPU: build failed: " + @engine.transport_error_string(e))

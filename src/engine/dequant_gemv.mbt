@@ -7,7 +7,7 @@
 pub fn block_geom(ggml_type : Int) -> (Int, Int) {
   match ggml_type {
     2 => (32, 18)     // Q4_0
-    4 => (32, 22)     // Q5_0
+    6 => (32, 22)     // Q5_0
     12 => (256, 144)  // Q4_K
     14 => (256, 210)  // Q6_K
     30 => (1, 2)      // BF16
@@ -95,6 +95,19 @@ fn q4k_scale_min(w : FixedArray[Byte], scb : Int, j : Int) -> (Int, Int) {
     (s, m)
   }
 }
+///| Q5_0: fp16 scale at +0, qh[4] at +2 (bit e is the 5th bit of element e),
+///| qs[16] at +6 (low nibble = element j, high nibble = element j+16).
+fn q5_0_elem(w : FixedArray[Byte], blk : Int, e : Int) -> Float {
+  let d = fp16_to_f32((ubu(w, blk) & 0xFFU) | ((ubu(w, blk + 1) & 0xFFU) << 8))
+  let qh = (ubu(w, blk + 2) & 0xFFU) | ((ubu(w, blk + 3) & 0xFFU) << 8) |
+           ((ubu(w, blk + 4) & 0xFFU) << 16) | ((ubu(w, blk + 5) & 0xFFU) << 24)
+  let j = e % 16
+  let qb = ub(w, blk + 6 + j)
+  let nib = if e < 16 { qb & 0xF } else { (qb >> 4) & 0xF }
+  let q = nib | (((qh >> e) & 1U).reinterpret_as_int() << 4)
+  d * Float::from_int(q - 16)
+}
+
 ///| BF16: f32 bits are the bf16 bits shifted left by 16.
 fn bf16_elem(w : FixedArray[Byte], blk : Int, e : Int) -> Float {
   let bits = ((ubu(w, blk + e * 2) & 0xFFU) | ((ubu(w, blk + e * 2 + 1) & 0xFFU) << 8)) << 16
@@ -114,6 +127,7 @@ pub fn oracle_dequant_one(w : FixedArray[Byte], blk : Int, e : Int, ggml_type : 
   match ggml_type {
     14 => q6k_elem(w, blk, e)
     12 => q4k_elem(w, blk, e)
+    6 => q5_0_elem(w, blk, e)
     30 => bf16_elem(w, blk, e)
     8 => q8_0_elem(w, blk, e)
     _ => 0.0

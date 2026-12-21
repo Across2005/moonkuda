@@ -34,7 +34,7 @@ pub fn launch_fused_gemv(kh : KernelHandle, a_dev : UInt64, x_dev : UInt64,
   params[3] = k.to_uint64()
   let rc = @ffi.moonku_cu_launch(kh.func, m.reinterpret_as_uint(), 1U, 1U, 32U, 1U, 1U, 0U,
                                 stream, params, 4)
-  if rc != 0 { return Err(Unsupported("kernel launch failed")) }
+  if rc != 0 { return Err(Unsupported("kernel launch failed rc=" + rc.to_string())) }
   Ok(())
 }
 
@@ -107,6 +107,7 @@ pub fn ptx_for_dequant(kind : FusedKind) -> String {
   match kind {
     Q6K => PTX_DEQUANT_Q6K
     Q4K => PTX_DEQUANT_Q4K
+    Q5_0 => ""
     BF16 => ""
     Q8_0 => ""
   }
@@ -117,6 +118,7 @@ pub fn name_for_dequant(kind : FusedKind) -> String {
   match kind {
     Q6K => "dequant_q6k"
     Q4K => "dequant_q4k"
+    Q5_0 => ""
     BF16 => ""
     Q8_0 => ""
   }

@@ -45,8 +45,8 @@
 |---|---|---|---|
 | `hy_v3` Hy-MT3-30B-A3B | Tier0 常驻 ≈2.33 GB（显存） | top-8 专家 ≈1.064 GB raw；活跃总流量 ≈3.4 GB/token | GIDX 按专家切片读 NVMe；实测约 2.9 tok/s（受 E: 读链限制） |
 | `qwen4exp` Qwen4-35B-A3B | Tier0 1.464 GB（token 无关 raw ≈1.71 GB）；SSM delta 状态 30 层 × 2 MiB = 60 MiB | 活跃专家 ≈0.25 GB/token raw | token 无关切片常驻后，每 token 只流式取专家；算力等价 F32 计算量不是真实显存流量 |
-| `gemma4` 26B-A4B | Tier0 静态 1,577,172,088 B（≈1.47 GiB：token_embd Q6_K 605,552,640 B + 其余常驻 971,619,448 B）；KV F32 450,560 B/position（kv_cap=64 约 27.5 MiB）；`g4gpu` 专家 Tier1 上限 5.2 GB（本机实际 4.71 GB） | 每 token 活跃专家 30×8×(2,230,272+1,115,136) = 802,897,920 B（≈766 MiB）；Tier1 命中率决定 NVMe 流量 | 权重文件 14.44 GB；QAT Q4_0；25 SWA + 5 full 层；debug 约 270–310 ms/forward |
-| `gemma4` MedGemma 2 26B-A4B Q4_K_M | Tier0 静态 2,578,676,856 B（≈2.40 GiB：token_embd Q8_0 784,334,848 B + 其余 1,794,342,008 B）；KV F32 450,560 B/position（kv_cap=64 约 27.5 MiB）；Tier1 实测 3,727,687,680 B；reader 64 槽×2,293,760 B | 每 token 活跃专家 30×8×(2,230,272+1,362,944) = 862,371,840 B（≈822 MiB）；32-token 运行 hits1=14254 / misses=3506 / evictions=1431 | 权重文件 16.39 GB；Q8_0/Q4_K/Q5_0 混合；32-token 7.63 s（37 forward，约 206 ms/forward，4.2 tok/s）；前缀与 llama.cpp oracle 一致 |
+| `gemma4` 26B-A4B | Tier0 静态 1,577,172,088 B（≈1.47 GiB：token_embd Q6_K 605,552,640 B + 其余常驻 971,619,448 B）；KV F32 450,560 B/position（kv_cap=64 约 27.5 MiB）；`g4gpu` 专家 Tier1 上限 5.2 GB（本机实际 4.71 GB） | 每 token 活跃专家 30×8×(2,230,272+1,115,136) = 802,897,920 B（≈766 MiB）；Tier1 命中率决定 NVMe 流量 | 权重文件 14.44 GB；QAT Q4_0；25 SWA + 5 full 层；debug 约 270–310 ms/forward；`G4GPU MODEL: gemma4-qat-q4_0` |
+| `gemma4` MedGemma 2 26B-A4B Q4_K_M | Tier0 静态 2,578,676,856 B（≈2.40 GiB：token_embd Q8_0 784,334,848 B + 其余 1,794,342,008 B）；KV F32 450,560 B/position（kv_cap=64 约 27.5 MiB）；Tier1 实测 3,727,687,680 B；reader 64 槽×2,293,760 B | 每 token 活跃专家 30×8×(2,230,272+1,362,944) = 862,371,840 B（≈822 MiB）；32-token 运行 hits1=14254 / misses=3506 / evictions=1431 | 权重文件 16.39 GB；Q8_0/Q4_K/Q5_0 混合；32-token 7.63 s（37 forward，约 206 ms/forward，4.2 tok/s）；前缀与 llama.cpp oracle 一致；`G4GPU MODEL: medgemma-2-26b-a4b-q4_k_m` |
 
 ---
 

@@ -1401,10 +1401,54 @@ pub fn g4_target_plane_stats(f : G4TargetDev) -> String {
 
 ///| Free the Gemma4 context (idempotent).
 pub fn g4_target_free(f : G4TargetDev) -> Unit {
+
   if f.freed { return }
   f.freed = true
   for d in f.static_devs { ignore(dev_free(d)) }
   for d in f.scratch_devs { ignore(dev_free(d)) }
   plane_free(f.plane)
   ignore(stream_destroy(f.stream))
+}
+
+fn g4_type_label(t : Int) -> String {
+  match t {
+    0 => "F32"
+    1 => "F16"
+    2 => "Q4_0"
+    6 => "Q5_0"
+    8 => "Q8_0"
+    12 => "Q4_K"
+    13 => "Q5_K"
+    14 => "Q6_K"
+    30 => "BF16"
+    _ => "T" + t.to_string()
+  }
+}
+
+///| Identify which Gemma4-family checkpoint/quant mix is loaded so the
+///| Gemma 4 QAT Q4_0 and MedGemma 2 26B-A4B Q4_K_M paths stay distinct.
+pub fn g4_target_variant(f : G4TargetDev) -> String {
+  let mut gu = 0
+  let mut de = 0
+  let mut sh = 0
+  let mut found = false
+  for lw in f.layers {
+    if lw.is_moe && !found {
+      gu = lw.gate_up_exps.ggml_type
+      de = lw.down_exps.ggml_type
+      sh = lw.gate_t
+      found = true
+    }
+  }
+  let fam = if f.token_embd_t == 14 && gu == 2 && de == 2 && sh == 2 {
+    "gemma4-qat-q4_0"
+  } else if f.token_embd_t == 8 && gu == 12 && de == 6 && sh == 8 {
+    "medgemma-2-26b-a4b-q4_k_m"
+  } else {
+    "gemma4-mixed"
+  }
+  fam + " (token_embd=" + g4_type_label(f.token_embd_t) +
+    ", shared_ffn=" + g4_type_label(sh) +
+    ", expert_gate_up=" + g4_type_label(gu) +
+    ", expert_down=" + g4_type_label(de) + ")"
 }

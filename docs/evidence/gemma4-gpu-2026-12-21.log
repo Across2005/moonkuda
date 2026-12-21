@@ -97,4 +97,20 @@ tested variant here.
 --- regressions ---
 moon test --target native --no-parallelize: exit=0; Total tests: 174, passed: 174, failed: 0.
 tools/check_l42_rules.py: PASS (after removing the arch string guard from gemma4_dev.mbt;
+
+--- re-verification after MedGemma 2 26B-A4B support (commit 3321fba + variant reporting) ---
+The MedGemma bring-up changed the Q5_0 type id/kernel and generic Gemma4 GPU
+plumbing. Old Gemma 4 26B-A4B QAT Q4_0 path re-run:
+command:
+  moon run --target native src g4gpu \
+    docs/evidence/moonkuda/weights/gemma4moe.gidx 2,818,5279,529,7001,563 4
+output:
+  G4GPU BUILD: dim=2816 layers=30 vocab=262144 experts=128/8 fe=704 kv_cap=64 max_slice=2230272 slot=2293760 tier1=4713349120
+  G4GPU MODEL: gemma4-qat-q4_0 (token_embd=Q6_K, shared_ffn=Q4_0, expert_gate_up=Q4_0, expert_down=Q4_0)
+  G4GPU TOKENS: [9079, 236761, 107, 100]
+  G4GPU TIMING: build_ms=1219 gen_ms=1672 tokens=4
+  G4GPU PLANE: PLANE: tier0=0B tier1=3626422272/4713349120B tier2=0/300000000B hits1=2152 hits2=0 misses=2168 evictions=0
+  G4GPU: PASS
+=> tokens/tier1/hit counters unchanged vs baseline; model variant line now makes
+   the old Gemma 4 QAT Q4_0 path distinct from MedGemma 2 26B-A4B Q4_K_M.
   architecture entry points stay explicit CLI/spec surfaces as required by L42)

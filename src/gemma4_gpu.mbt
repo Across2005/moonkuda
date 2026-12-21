@@ -29,6 +29,7 @@ pub fn run_gemma4_gpu(gidx_path : String, prompt : Array[Int],
     }
   }
   let t1 = @ffi.moonku_time_ms()
+  println("G4GPU MODEL: " + @engine.g4_target_variant(f))
   let res = @engine.g4_target_gpu_generate(f, prompt, max_new)
   let t2 = @ffi.moonku_time_ms()
   match res {

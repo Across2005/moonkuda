@@ -77,6 +77,22 @@ GPU greedy tokens after the prompt:
   The raw g4gpu CLI does not stop on EOG, so it continues past 106 with
   coherent text (above).
 
+--- model variant reporting (distinguishes old Gemma 4 QAT vs MedGemma) ---
+G4GPU now prints a model variant line derived from the loaded tensor quant mix
+and reports it separately from the old Gemma 4 26B-A4B QAT Q4_0 checkpoint:
+  command: g4gpu <medgemma.gguf> 2,818,5279,529,7001,563 4
+  output:
+    G4GPU BUILD: dim=2816 layers=30 vocab=262144 experts=128/8 fe=704 kv_cap=64 max_slice=2230272 slot=2293760 tier1=3727687680
+    G4GPU MODEL: medgemma-2-26b-a4b-q4_k_m (token_embd=Q8_0, shared_ffn=Q8_0, expert_gate_up=Q4_K, expert_down=Q5_0)
+    G4GPU TOKENS: [9079, 236761, 106, 107]
+    G4GPU TIMING: build_ms=2688 gen_ms=3062 tokens=4
+    G4GPU PLANE: PLANE: tier0=0B tier1=3727527936/3727687680B tier2=0/300000000B hits1=2164 hits2=0 misses=2156 evictions=81
+    G4GPU: PASS
+old Gemma 4 QAT checkpoint reports:
+    G4GPU MODEL: gemma4-qat-q4_0 (token_embd=Q6_K, shared_ffn=Q4_0, expert_gate_up=Q4_0, expert_down=Q4_0)
+and remains PASS with unchanged tokens [9079,236761,107,100] (see
+docs/evidence/gemma4-gpu-2026-12-21.log re-verification section).
+
 --- comparison with Gemma4 QAT Q4_0 path ---
 - same GPU unified path (Tier0 resident + WeightPlane expert streaming), no
   architecture changes needed once Q5_0 type id / kernel were fixed.

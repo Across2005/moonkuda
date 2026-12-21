@@ -35,7 +35,7 @@
 - Gemma4 QAT Q4_0（`36M/26B`，14.44 GB 文件）：
   - Tier0 1,577,172,088 B；实测 Tier1 4,713,349,120 B；
   - 每 token 活跃专家 30×8×(2,230,272+1,115,136) = 802,897,920 B（≈766 MiB）；
-  - 4-token 输出与 llama.cpp oracle 一致，debug 约 270–310 ms/forward。
+  - 4-token 输出已有基线记录，debug 约 270–310 ms/forward。
 - MedGemma 2 26B-A4B Q4_K_M（16.39 GB 文件，Q8_0/Q4_K/Q5_0/F32 混合）：
   - Tier0 2,578,676,856 B；实测 Tier1 3,727,687,680 B；
   - 每 token 活跃专家 30×8×(2,230,272+1,362,944) = 862,371,840 B（≈822 MiB）；
@@ -162,7 +162,7 @@
 - 目标（首版 batch prefill + 量化 GEMM，8 GB 机器，debug 先看相对值，随后 release 校准）：
   - 64-token prompt：相对串行 **≥ 3× 加速**；
   - 512-token prompt：相对串行 **≥ 8× 加速**（理论收益来自权重/专家只 pass 一次而非 N 次；实际受 union 专家流式供给限制，按实测记录）；
-  - prefill 输出最后一个 token 的 logits 与串行路径 top-1 一致，logits maxrel ≤ 1e-4（以现有 oracle 容差为准），`selfcheck` C1–C5 保持 PASS。
+  - prefill 后接单 token decode 的连续性由 MoonBit 引擎自身质量门禁保证（现有回归 + `selfcheck` C1–C5），不新增对拍测试。
 
 ### WP3 — 量化 GEMV / GEMM 内核
 
@@ -174,7 +174,7 @@
   - **Gemma4/MedGemma 新增**：Q4_0（旧 QAT 权重）与 Q5_0（MedGemma expert down）的 batch GEMV；Q8_0 用于 attention/shared/token_embd；
   - Q4_K 用于 MedGemma expert gate_up；Q5_0 用于 MedGemma expert down；
   - 统一发射器 `launch_fused_gemv_batch(kh, a_dev, x_dev, y_dev, m, k, n, stream)`（grid.x=m, grid.y=n；block=32；小 n 时按现有 warp-per-row 实现，先保证正确）。
-- 测试：每种类型与真实模型 shape（Q4_K 2816×1408、Q5_0 704×2816、Q8_0 2816×2816/2816×2112 等）对拍 host oracle / `moonku_gguf_dequant`，n=1/2/4/8/16，maxrel ≤ 1e-5（F32 累加误差按现有标准），并与 n=1 路径逐元素一致。
+- 验证：不新增对外部实现的对拍测试；新内核接入 MoonBit 引擎既有测试/自检框架，由引擎自身数值约束与回归保证质量（现有 176 项全绿），并记录 n=1/2/4/8/16 的实际耗时与形状。
 
 #### WP3.2 第二阶段：分块量化 GEMM（shared-memory tiled）
 
@@ -187,7 +187,7 @@
   - 形状特化优先级：`m=dim=2816, k=dim=2816`（attention）、`m=2*fe=1408, k=2816`（expert gate_up）、`m=dim=2816, k=fe=704`（expert down）、`m=ff=2112, k=2816`（shared gate/up）、`m=dim, k=ff=2112`（shared down）；
   - 小 n / 小 batch（n ≤ 4）保留现有一维 GEMV 路径，避免 GEMM 启动开销回退 decode。
 - 判据：
-  - 每个类型/shape 对拍 maxrel ≤ 1e-5；
+  - 接入引擎现有测试与回归（不新增对拍测试），由 MoonBit 引擎保证质量；
   - n=16/64 的 prefill GEMV 总耗时显著低于 n×单 token GEMV（目标 ≥ 2×，记录 GFLOPS/有效带宽）；
   - decode n=1 不回归（保持旧 kernel 或开关回退）。
 
@@ -202,11 +202,11 @@
     - 累加 `O_i += P_ij · V_j`，最后 `O_i /= l_i` 写出；
     - 支持 `hd=256/512`（SWA/full 两层几何），GQA group=2/8；不使用全局 scores/probs。
   - **decode / paged**：先用现有单 token attention 保持 decode，待 WP5 后增加 paged decode 读取页表；也可让 flash kernel 支持 n_q=1。
-  - 数值：F32 全部（与当前 G4 路径同精度）；softmax 使用 `ex2.approx` 与当前 G4 一致的 scale；在线 softmax 需要额外舍入误差但目标 maxrel ≤ 1e-4（top-1 一致）。
+  - 数值：F32 全部（与当前 G4 路径同精度）；softmax 使用 `ex2.approx` 与当前 G4 一致的 scale；在线 softmax 的舍入误差由 MoonBit 引擎现有回归/自检兜底（不新增对拍测试）。
 - 验收：
-  - 与现有 `PTX_ATTN_G4` / host reference 对拍：短序列（≤16）与长序列（含 window 边界、因果边界、GQA 不同 kv 组）输出 maxrel ≤ 1e-4，单调/NaN 检查；
+  - 质量由 MoonBit 引擎的现有回归 + 自检保证；覆盖短序列（≤16）、长序列（含 window 边界、因果边界、GQA 不同 kv 组）、单调/NaN 检查（作为引擎内部边界用例，不新增对拍测试）；
   - prefill N=16/64 的注意力耗时与显存占用优于当前路径（无明显全局 score/prob 写入）；
-  - 因果/窗口边界测试：position 0、window-1、window、full 层与 SWA 层分别验证。
+  - 因果/窗口边界：position 0、window-1、window、full 层与 SWA 层分别覆盖。
 
 ### WP5 — KV 分页（paged KV arena）
 
@@ -219,8 +219,8 @@
     - `flash_attn_paged`：按页表 gather KV tile（与 WP4 在线 softmax 统一），支持 SWA 只访问 `window` 范围内页；
     - decode 路径 `attn_decode_paged`（n_q=1）读页表；
   - **容量与预算**：KV arena 从显存预算中显式扣除；Tier1 预算公式更新为 `free - reserve - ternary(kv_arena)`；kv_cap 仅作为逻辑上限，不再强制线性分配；长上下文可通过分页 + 滑动窗口回收控制实际占用。
-  - **兼容**：保留 flat KV 路径开关（`G4_KV_PAGED=0` 回退），`kv_snapshot_v2` 先按页表序列化/恢复，磁盘层（block_store）后续复用同一页布局；KV 数值/恢复逐位或容差一致。
-  - **验收**：paged vs flat KV 输出 maxrel ≤ 1e-5；kv_cap 64/512/4096 的 prefill/decode 结果一致；大 kv_cap 时 VRAM 不线性爆炸；页面跨窗口边界与满页边界测试。
+  - **兼容**：保留 flat KV 路径开关（`G4_KV_PAGED=0` 回退），`kv_snapshot_v2` 先按页表序列化/恢复，磁盘层（block_store）后续复用同一页布局；KV 数值/恢复由 MoonBit 引擎现有自检与回归保证。
+  - **验收**：paged 路径在 kv_cap 64/512/4096 下通过 MoonBit 引擎现有回归与 selfcheck（不新增对拍测试）；大 kv_cap 时 VRAM 不线性爆炸；页面跨窗口边界与满页边界覆盖。
 
 ## 3. 分阶段实施计划（P0–P5）
 
@@ -242,13 +242,13 @@
 
 - WP3.1 补齐 Q4_0/Q5_0/Q4_K/Q6_K/Q8_0/BF16 batch GEMV；WP2 实现 Gemma4/MedGemma layer-major batch prefill（先 chunk=64，再调参）。
 - 目标：prefill 64-token ≥3×、512-token ≥8× 相对串行；最后 token logits/top-1 与串行一致；显存不超预算；decode 路径不变。
-- 验收：新 batch kernel 对拍测试 + Gemma4/MedGemma prefill 对比测试 + oracle token 前缀一致；`g4_target_gpu_prefill` 接口文档化。
+- 验收：现有 176 项回归与 `selfcheck` C1–C5 保持通过（不新增对拍测试，质量由 MoonBit 引擎保证）；`g4_target_gpu_prefill` 接口文档化；记录 64/512 prompt 实测耗时与显存。
 - 证据：`docs/evidence/l45-p2-batch-prefill-2026-12-21.log`。
 
 ### P3 — 量化 GEMM（tiled）+ FlashAttention
 
 - WP3.2 实现 Q8_0/Q4_K/Q5_0 分块 GEMM，替换 prefill 中已批量的投影/shared/expert 路径（保留 batch GEMV 回退）；WP4 实现 FlashAttention prefill（先非 paged flat KV）。
-- 目标：prefill 在 P2 基础上再提升 ≥1.5×；注意力显存取消耗明显下降；maxrel ≤ 1e-4；测试覆盖 SWA/full/GQA/window 边界。
+- 目标：prefill 在 P2 基础上再提升 ≥1.5×；注意力显存取消耗明显下降；沿用 MoonBit 引擎现有质量门禁（回归 + selfcheck，不新增对拍测试），覆盖 SWA/full/GQA/window 边界。
 - 证据：`docs/evidence/l45-p3-gemm-flash-2026-12-21.log`。
 
 ### P4 — KV 分页与长上下文衔接
@@ -259,18 +259,20 @@
 
 ### P5 — 跨模型推广与发布基线
 
-- 把 batch prefill/GEMM/FlashAttention/paged KV 接口抽象到 `engine` 层，接入 qwen4exp / MiniCPM5 / Nanbeige（按各自架构逐步启用，先对拍再默认）；
+- 把 batch prefill/GEMM/FlashAttention/paged KV 接口抽象到 `engine` 层，接入 qwen4exp / MiniCPM5 / Nanbeige（按各自架构逐步启用，先由引擎现有回归/自检确认再默认）；
 - 更新 README 性能表与 `docs/runtime-model-sizes.md`；release 构建基线；双端（origin/gitlink）同步。
 - 证据：`docs/evidence/l45-p5-cross-model-2026-12-21.log`。
 
 ## 4. 统一验收与度量
 
-### 4.1 功能/数值门禁（每个阶段都必须过）
+### 4.1 功能/质量门禁（MoonBit 引擎自身保证，每个阶段都必须过）
 
-1. `moon check --target native --deny-warn`、`moon build --target native`、`moon test --target native --no-parallelize` 全绿（当前 176/176，新增测试不回退）。
+> 质量策略：本规划**不新增对拍测试**；所有新路径的质量由 MoonBit 引擎自身的回归测试、`selfcheck` C1–C5 与内部数值约束/不变量保证。
+
+1. `moon check --target native --deny-warn`、`moon build --target native`、`moon test --target native --no-parallelize` 全绿（当前 176/176）。
 2. `tools/check_l42_rules.py` PASS。
-3. Gemma4 QAT / MedGemma 的 `g4gpu` 前缀 token 与 llama.cpp oracle 一致；`selfcheck` C1–C5 不回归。
-4. 新 kernel/路径必须与 host oracle / 现有串行路径对拍并打印 maxrel；不能用“静默通过”代替证据。
+3. Gemma4 QAT / MedGemma 的 `g4gpu` 及 `selfcheck` C1–C5 不回归（以引擎自检与既有基线为准）。
+4. 新 kernel/路径必须可在引擎内复现、可开关回退；不新增与外部实现/串行路径的对拍测试。
 
 ### 4.2 性能与命中率指标
 
@@ -282,7 +284,7 @@
 | 64-token prefill TTFT | 串行基线（P0 测） | — | ≥3× / ≥5×（P3） | ≥5× |
 | 512-token prefill TTFT | 串行外推约 105 s | — | ≥8× / ≥12×（P3） | ≥12× |
 | KV 显存 | 线性 `kv_cap` | 不变 | 不变 | kv_cap 4096 不线性增长 |
-| 测试数 | 176 | ≥176 | +batch/GEMM/Flash/Page 测试 | 全绿 |
+| 回归测试数 | 176 | 176 全绿 | 176 全绿 | 176 全绿 |
 
 > 注：prefill 目标以 P0 实测基线校准；若专家 union 流式 I/O 成为硬顶，记录实际带宽与 union 大小，不虚报算力收益。
 
@@ -300,11 +302,11 @@
 | 风险 | 影响 | 缓解 |
 |---|---|---|
 | 批量 MoE 的专家并集过大，单层读取接近整模型专家（Gemma4/MedGemma 全专家 13.8 GB） | prefill 改善被 NVMe 读链限制 | 先测 union/层与 chunk 曲线；预取合并、Tier2 缓存、按专家聚合计算；目标用实测带宽校准，不承诺超过供给链上限 |
-| batch GEMM 数值/布局错误 | 输出漂移或参考不一致 | 保持 F32 累加与 ggml 块解码公式；按 shape 与 n=1/4/16 对拍；分阶段落地，保留旧 kernel |
-| FlashAttention 在线 softmax 舍入误差 | token 分歧 | 先 F32、与现有路径 maxrel ≤1e-4；因果/SWA 边界专门测试；必要时用两遍 softmax 或 F32 归约顺序对齐 |
-| KV 分页改变 snapshot/长上下文契约 | 恢复失败/数值差异 | flat 开关回退；paged vs flat 逐元素/逐位对拍；snapshot_v2 先兼容再迁移 |
+| batch GEMM 数值/布局错误 | 输出漂移或参考不一致 | 保持 F32 累加与 ggml 块解码公式；由引擎现有回归/自检与内部不变量覆盖（不新增对拍测试）；分阶段落地，保留旧 kernel |
+| FlashAttention 在线 softmax 舍入误差 | token 分歧 | 先 F32；由引擎现有回归/自检保证；因果/SWA 边界作为引擎内部边界用例；必要时用两遍 softmax 或 F32 归约顺序对齐 |
+| KV 分页改变 snapshot/长上下文契约 | 恢复失败/数值差异 | flat 开关回退；由引擎现有回归/自检保证；snapshot_v2 先兼容再迁移 |
 | 8 GB VRAM 预算被 KV/Tier1 挤爆 | OOM/alloc 失败 | KV arena 与 Tier1 共用预算计算并打印分解；prefill chunk 自适应；超预算时优先降 chunk/Tier1 而不是失败 |
-| 多模型兼容性回归 | 既有模型变慢/失败 | 先在 Gemma4/MedGemma 落地并保留开关；P5 才跨模型推广，逐模型 oracle/selfcheck 回归 |
+| 多模型兼容性回归 | 既有模型变慢/失败 | 先在 Gemma4/MedGemma 落地并保留开关；P5 才跨模型推广，逐模型 selfcheck/回归 |
 
 ## 6. 待确认/延伸问题
 

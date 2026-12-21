@@ -1,0 +1,67 @@
+=== L45 P0 — Tier1 baseline profile & policy experiments ===
+date: 2026-12-21
+baseline: 89d14c3 (profile/policy instrumentation added in working tree)
+host: i7-14650HX / 15.7 GB RAM / RTX 5060 Laptop 8 GB / E: NVMe
+
+--- instrumentation added ---
+- src/engine/plane_dev.mbt:
+  * PlaneEntry: group (slice key minus final ".part"), uses
+  * WeightPlane: pair_aware (default off), lfu (default off), freq map,
+    miss_bytes, evict_bytes
+  * plane_stats now appends:
+    hit1_pct, miss_bytes, evict_bytes, first_miss, replay_miss
+  * public switches: plane_set_pair_aware(p, Bool), plane_set_lfu(p, Bool)
+  * pair-aware LRU and LFU victim selectors are available but disabled by
+    default because the measurements below showed no gain / regression.
+
+--- MedGemma 2 26B-A4B Q4_K_M 32-token baseline (default LRU) ---
+command:
+  moon run --target native src g4gpu \
+    E:/A3.8/model_downloads/medgemma-2-26B-A4B-it-Q4_K_M.gguf \
+    2,818,5279,529,7001,563 32
+output:
+  G4GPU BUILD: ... tier1=3727687680
+  G4GPU MODEL: medgemma-2-26b-a4b-q4_k_m (...)
+  G4GPU TOKENS: (same 32 tokens as 89d14c3 baseline; begins
+    [9079,236761,106,107,818,5279,529,9405,563,15687,...])
+  G4GPU TIMING: build_ms=3375 gen_ms=10015 tokens=32
+  G4GPU PLANE: PLANE: tier0=0B tier1=3727527936/3727687680B
+    tier2=0/300000000B hits1=14254 hits2=0 misses=3506 evictions=1431
+    hit1_pct=80 miss_bytes=6298907648 evict_bytes=2571379712
+    first_miss=3198 replay_miss=308
+  G4GPU: PASS
+
+profile arithmetic:
+  total lookups = hits1 + misses = 17760 (37 forwards * 30 layers * 8 experts
+    * 2 slices)
+  observed Tier1 hit rate = 14254 / 17760 = 80.26%
+  first_miss = 3198 => ceiling with unlimited Tier1 = (17760-3198)/17760
+    = 82.00%
+  replay_miss = 308 => max possible policy-only gain is 308/17760 = 1.73 pp
+  average miss slice = 6298907648 / 3506 ~= 1.797 MB; unique missed bytes
+    ~= 3198 * 1.797 MB ~= 5.75 GB > Tier1 budget 3.73 GB
+  => 85% hit-rate target on this 32-token run is not physically reachable
+     with the current 3.73 GB Tier1; revised P1 target: hit1 >= 81%,
+     replay_miss <= 150, and lower miss/evict bytes + wait.
+
+--- policy experiments on the same 32-token run ---
+1. pair-aware group LRU (plane_set_pair_aware / default experiment):
+   hits1=14254 misses=3506 evictions=1431 hit1_pct=80
+   first_miss=3198 replay_miss=308
+   => identical hit/miss/eviction counts (gemma4 touches gu+down together and
+      sorts experts ascending, so the paired order matches plain LRU);
+      disabled by default to avoid extra per-eviction scan overhead.
+2. LFU (plane_set_lfu):
+   hits1=13810 misses=3950 evictions=1875 hit1_pct=77
+   first_miss=3198 replay_miss=752
+   => worse (more replay misses); disabled by default.
+
+--- conclusion / next step ---
+- P0 shows decode Tier1 hit rate is already near its cache-capacity ceiling
+  on the 8 GB card (80.3% vs 82.0% ceiling); raw hit-rate micro-tuning has
+  very small headroom.
+- Highest-impact next work is L45 P2 (batch prefill / quantized GEMM): process
+  layer-major token chunks so experts are fetched once per layer union
+  instead of once per token, plus the planned FlashAttention/paged KV path.
+- Policy switches remain available for future traces/models; default is the
+  verified plain LRU path.

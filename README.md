@@ -751,6 +751,7 @@ bash tools/run_batch_tests.sh \
 | L44 GPU 存储/缓存审计与 reader/专家融合优化证据 | `docs/evidence/l44-minicpm5-gpu-storage-reader-2026-12-21.log` |
 | Gemma4 GPU 原生路径与 llama.cpp oracle 对拍 | `docs/evidence/gemma4-gpu-2026-12-21.log` |
 | MedGemma 2 26B-A4B Q4_K_M GPU 路径（Q5_0 修复、oracle 对拍、速度） | `docs/evidence/medgemma-26b-gpu-2026-12-21.log` |
+| L45 P0 Tier1 baseline 与策略实验（pair-aware / LFU） | `docs/evidence/l45-p0-baseline-2026-12-21.log` |
 | 多语言文档页（README → HTML + translate.js） | `docs/index.html`、`tools/build_i18n_docs.py` |
 | DSpark 开源实现调研与 MoonKUDA 对齐 | `docs/evidence/minicpm5-dspark-research-2026-12-19.md` |
 | ModelScope 候选模型调研（2026-12-18） | `docs/evidence/modelscope-candidates-2026-12-18.md` |

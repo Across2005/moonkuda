@@ -229,12 +229,13 @@
 - 增加 `PLANE PROFILE`（按层/专家 hits/misses/evictions/wait、union 大小）与 prefill 计时（embed/rms/attn/FFN/MoE/attention/KV）。
 - 跑 4 个模型基线（Gemma4 QAT、MedGemma、MiniCPM5、Hy-MT3）的 32-token 与 prompt 64/512 串行测试；记录 release 与 debug 差异。
 - 产出 `docs/evidence/l45-p0-baseline-2026-12-21.log`。
+- **P0 已完成结论（2026-12-21）**：MedGemma 32-token hits1=80.3%（14254/17760），`first_miss=3198`（唯一新切片，理论命中上限 82.0%），`replay_miss=308`（策略最多可优化 1.7 pp）；`miss_bytes=6,298,907,648`、`evict_bytes=2,571,379,712`；pair-aware 与 LFU 实验分别无变化/回退（77%、replay_miss=752），默认保留 plain LRU（开关保留）。因此 decode 命中率已接近容量上限，最大收益应转向 P2 批处理 prefill。
 - 退出条件：profile 可复现；新 instrumentation 对数值/现有 176 测试无影响。
 
 ### P1 — Tier1 命中率优化（先做低风险收益）
 
 - WP1.1 指标 + WP1.2 专家成对 + WP1.3 可切换缓存策略（先实现 SLRU/warm 参数化） + WP1.4 预取去重/排序/合并 + WP1.5 Tier2 试验。
-- 目标：MedGemma 32-token hits1 ≥ 85%（当前 80.3%），misses/evictions 明显下降；Gemma4 QAT 4/8-token 命中提升且输出 token 不变；hy-mt3 2.91 tok/s 不回归（争取提升）。
+- 目标（按 P0 上限校准）：8 GB 卡当前预算下 MedGemma 32-token hit1 ≥ 81%、replay_miss ≤ 150、miss_bytes / evict_bytes 下降；Gemma4 QAT 4/8-token 基线不回归且输出 token 不变；hy-mt3 2.91 tok/s 不回归（争取提升）。
 - 验收：`moon test` 176/176；`PLANE` 对比表；数值输出与基线 token 一致；开关可回退。
 - 证据：`docs/evidence/l45-p1-tier1-2026-12-21.log`。
 
@@ -278,8 +279,9 @@
 
 | 指标 | 基线（当前） | P1 目标 | P2/P3 目标 | P4 目标 |
 |---|---|---|---|---|
-| MedGemma 32-token Tier1 hits1 | 80.3% (14254/17760) | ≥85% | ≥85%（prefill 内统计单独记录） | ≥85% |
-| evictions（32-token 运行） | 1431 | ≤1000（−30%） | 观察不回归 | 观察不回归 |
+| MedGemma 32-token Tier1 hits1 | 80.3% (14254/17760；上限 82.0%) | ≥81%，replay_miss ≤150 | ≥81%（prefill 内统计单独记录） | ≥81% |
+| evictions（32-token 运行） | 1431 | 不回归（replay_miss ≤150） | 观察不回归 | 观察不回归 |
+| miss_bytes / evict_bytes | 6.30 GB / 2.57 GB | 下降（replay 改善） | 无回归 | 无回归 |
 | Gemma4/MedGemma decode ms/forward | 270–310 / 206 ms | 不回归（±3%） | 不回归 | 不回归 |
 | 64-token prefill TTFT | 串行基线（P0 测） | — | ≥3× / ≥5×（P3） | ≥5× |
 | 512-token prefill TTFT | 串行外推约 105 s | — | ≥8× / ≥12×（P3） | ≥12× |

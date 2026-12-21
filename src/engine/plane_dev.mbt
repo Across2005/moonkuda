@@ -33,6 +33,10 @@ pub struct PlaneEntry {
   bytes : Int
   ///| Last use tick (for the LRU order).
   tick : Int
+  ///| Cache group (paired slices such as L0.e7.gu / L0.e7.down).
+  group : String
+  ///| Number of times this slice was reused while resident.
+  uses : Int
 }
 
 ///| The tiered weight plane of one model.
@@ -67,6 +71,15 @@ pub struct WeightPlane {
   mut evictions : Int
   ///| L25-Z: keep-warm protection flag (forward contexts opt in).
   mut warm : Bool
+  ///| Group-aware LRU eviction (paired expert slices stay together).
+  mut pair_aware : Bool
+  ///| Frequency-aware eviction (LFU with LRU tie-break; optional policy).
+  mut lfu : Bool
+  ///| Lifetime lookup frequency per slice key (diagnostics / LFU policy).
+  freq : Map[String, Int]
+  ///| Profile counters: bytes requested on Tier1 misses and bytes evicted.
+  mut miss_bytes : Int64
+  mut evict_bytes : Int64
   ///| L25-Y background reader handle (0 = not attached) and slot records.
   mut reader : Int64
   mut r_slot_off : Array[Int64]
@@ -110,6 +123,11 @@ pub fn plane_new64(tier1_budget : Int64, tier2_budget : Int64) -> WeightPlane {
     misses: 0,
     evictions: 0,
     warm: false,
+    pair_aware: false,
+    lfu: false,
+    freq: Map([], capacity=512),
+    miss_bytes: 0L,
+    evict_bytes: 0L,
     reader: 0L,
     r_slot_off: [],
     r_slot_len: [],
@@ -118,6 +136,16 @@ pub fn plane_new64(tier1_budget : Int64, tier2_budget : Int64) -> WeightPlane {
     first_miss: 0,
     replay_miss: 0,
   }
+}
+
+///| Group name of a slice key: strip the final `.part` component when
+///| present so paired slices (gate_up + down) share a group.
+fn plane_group_of_key(key : String) -> String {
+  let mut last = -1
+  for i in 0..<key.length() {
+    if key[i] == '.' { last = i }
+  }
+  if last <= 0 { key } else { key[:last].to_owned() }
 }
 
 ///| Register a token independent tensor as device resident.
@@ -145,7 +173,8 @@ pub fn plane_preload_tier2(p : WeightPlane, key : String,
     ignore(pinned_release(ph))
     return
   }
-  p.tier2.set(key, { dev: 0UL, pinned: ph, bytes: n, tick: p.tick })
+  p.tier2.set(key, { dev: 0UL, pinned: ph, bytes: n, tick: p.tick,
+                     group: plane_group_of_key(key), uses: 0 })
     p.tier2_bytes = p.tier2_bytes + n.to_int64()
   }
 }
@@ -187,6 +216,62 @@ fn plane_lru_take(m : Map[String, PlaneEntry]) -> (String, PlaneEntry?) {
   (victim, Some(ent))
 }
 
+///| Group-aware LRU victim selection: evict from the coldest group (the
+///| group whose most-recent member has the smallest tick), then the oldest
+///| member of that group. Single-member groups (keys without a dot) behave
+///| exactly like plain LRU.
+fn plane_lru_take_pair(m : Map[String, PlaneEntry]) -> (String, PlaneEntry?) {
+  let gmax : Map[String, Int] = Map([])
+  for (k, e) in m {
+    ignore(k)
+    match gmax.get(e.group) {
+      Some(t) => if e.tick > t { gmax.set(e.group, e.tick) }
+      None => gmax.set(e.group, e.tick)
+    }
+  }
+  let mut victim = ""
+  let mut victim_tick = 0
+  let mut victim_gmax = 0
+  let mut first = true
+  for (k, e) in m {
+    let gm = match gmax.get(e.group) { Some(x) => x; None => e.tick }
+    if first || gm < victim_gmax ||
+       (gm == victim_gmax && e.tick < victim_tick) {
+      victim = k
+      victim_tick = e.tick
+      victim_gmax = gm
+      first = false
+    }
+  }
+  if victim == "" { return ("", None) }
+  let ent = match m.get(victim) { Some(x) => x; None => return ("", None) }
+  m.remove(victim)
+  (victim, Some(ent))
+}
+
+///| Frequency-aware victim: lowest lifetime lookup count, then oldest tick.
+fn plane_lru_take_lfu(p : WeightPlane, m : Map[String, PlaneEntry])
+  -> (String, PlaneEntry?) {
+  let mut victim = ""
+  let mut victim_freq = 0
+  let mut victim_tick = 0
+  let mut first = true
+  for (k, e) in m {
+    let f = match p.freq.get(k) { Some(x) => x; None => 0 }
+    if first || f < victim_freq ||
+       (f == victim_freq && e.tick < victim_tick) {
+      victim = k
+      victim_freq = f
+      victim_tick = e.tick
+      first = false
+    }
+  }
+  if victim == "" { return ("", None) }
+  let ent = match m.get(victim) { Some(x) => x; None => return ("", None) }
+  m.remove(victim)
+  (victim, Some(ent))
+}
+
 ///| L25-Z keep-warm victim choice: within the protected byte allowance,
 ///| skip Tier 1 entries whose key was activated in a previous step (hist)
 ///| - replay misses measured 6153/10947 on hy-mt3 (56%), all of them
@@ -212,9 +297,9 @@ fn plane_lru_take_warm(p : WeightPlane, m : Map[String, PlaneEntry],
     }
   }
   if victim == "" {
-    // everything fits in the allowance: fall back to plain LRU so the
-    // pool can still rotate under a fully-hot working set
-    return plane_lru_take(m)
+    // everything fits in the allowance: fall back to plain/pair-aware LRU
+    // so the pool can still rotate under a fully-hot working set
+    return if p.pair_aware { plane_lru_take_pair(m) } else { plane_lru_take(m) }
   }
   let ent = match m.get(victim) { Some(x) => x; None => return ("", None) }
   m.remove(victim)
@@ -230,21 +315,30 @@ pub fn plane_evict_tier1(p : WeightPlane) -> (String, Int) {
   plane_evict_tier1_free(p)
 }
 
+///| Pick a Tier1 victim honouring warm protection and group-aware LRU.
+fn plane_take_tier1_victim(p : WeightPlane) -> (String, PlaneEntry?) {
+  if p.warm {
+    plane_lru_take_warm(p, p.tier1, p.tier1_budget * 75L / 100L)
+  } else if p.lfu {
+    plane_lru_take_lfu(p, p.tier1)
+  } else if p.pair_aware {
+    plane_lru_take_pair(p.tier1)
+  } else {
+    plane_lru_take(p.tier1)
+  }
+}
+
 ///| Device buffers held by legacy (non-ring) tier1 entries must also be
 ///| released at eviction, not only at plane_free, or long runs grow VRAM
 ///| monotonically until an allocation fails mid-generation.
 fn plane_evict_tier1_free(p : WeightPlane) -> (String, Int) {
-  let (victim, eo) =
-    if p.warm {
-      plane_lru_take_warm(p, p.tier1, p.tier1_budget * 75L / 100L)
-    } else {
-      plane_lru_take(p.tier1)
-    }
+  let (victim, eo) = plane_take_tier1_victim(p)
   match eo {
     Some(e) => {
       if e.dev != 0UL { ignore(dev_free(e.dev)) }
       p.tier1_bytes = p.tier1_bytes - e.bytes.to_int64()
       p.evictions = p.evictions + 1
+      p.evict_bytes = p.evict_bytes + e.bytes.to_int64()
       (victim, e.bytes)
     }
     None => ("", 0)
@@ -257,7 +351,8 @@ fn plane_evict_tier1_free(p : WeightPlane) -> (String, Int) {
 ///| preceding device work finishes, so a DMA can never read freed memory).
 ///| The long decode runs (P2-8) exhaust the OS pinned budget without it.
 pub fn plane_evict_tier2(p : WeightPlane) -> (String, Int) {
-  let (victim, eo) = plane_lru_take(p.tier2)
+  let (victim, eo) =
+    if p.pair_aware { plane_lru_take_pair(p.tier2) } else { plane_lru_take(p.tier2) }
   match eo {
     Some(e) => {
       if e.pinned != 0UL { ignore(pinned_release(e.pinned)) }
@@ -286,9 +381,14 @@ pub fn plane_fetch_expert(p : WeightPlane, path : String, key : String,
     return Err(Unsupported("expert slice exceeds tier1 budget: " + key))
   }
   p.tick = p.tick + 1
+  if p.lfu {
+    let f = match p.freq.get(key) { Some(x) => x + 1; None => 1 }
+    p.freq.set(key, f)
+  }
   match p.tier1.get(key) {
     Some(e) => {
-      let ne = { dev: e.dev, pinned: e.pinned, bytes: e.bytes, tick: p.tick }
+      let ne = { dev: e.dev, pinned: e.pinned, bytes: e.bytes, tick: p.tick,
+                 group: e.group, uses: e.uses + 1 }
       p.tier1.set(key, ne)
       p.hits1 = p.hits1 + 1
       return Ok(e.dev)
@@ -303,12 +403,14 @@ pub fn plane_fetch_expert(p : WeightPlane, path : String, key : String,
   match p.tier2.get(key) {
     Some(e) => {
       src_pin = e.pinned
-      let ne = { dev: 0UL, pinned: e.pinned, bytes: e.bytes, tick: p.tick }
+      let ne = { dev: 0UL, pinned: e.pinned, bytes: e.bytes, tick: p.tick,
+                 group: e.group, uses: e.uses }
       p.tier2.set(key, ne)
       p.hits2 = p.hits2 + 1
     }
     None => {
       p.misses = p.misses + 1
+      p.miss_bytes = p.miss_bytes + slice_bytes.to_int64()
       if p.hist.contains(key) { p.replay_miss = p.replay_miss + 1 }
       else { p.first_miss = p.first_miss + 1; p.hist.set(key, true) }
       if p.reader != 0L {
@@ -375,7 +477,8 @@ pub fn plane_fetch_expert(p : WeightPlane, path : String, key : String,
           return Err(Unsupported("tier2 pinned write failed"))
         }
         src_pin = ph
-        p.tier2.set(key, { dev: 0UL, pinned: ph, bytes: slice_bytes, tick: p.tick })
+        p.tier2.set(key, { dev: 0UL, pinned: ph, bytes: slice_bytes, tick: p.tick,
+                           group: plane_group_of_key(key), uses: 0 })
         p.tier2_bytes = p.tier2_bytes + slice_bytes.to_int64()
       }
       }
@@ -395,7 +498,7 @@ pub fn plane_fetch_expert(p : WeightPlane, path : String, key : String,
       match ring.free.pop() {
         Some(i) => slot_idx = i
         None => {
-          let (victim, eo) = plane_lru_take(p.tier1)
+          let (victim, eo) = plane_take_tier1_victim(p)
           let vdev = match eo { Some(e) => e.dev; None => 0UL }
           if victim == "" {
             return Err(Unsupported("slot ring full with no tier1 entry"))
@@ -404,6 +507,7 @@ pub fn plane_fetch_expert(p : WeightPlane, path : String, key : String,
             Some(e) => {
               p.tier1_bytes = p.tier1_bytes - e.bytes.to_int64()
               p.evictions = p.evictions + 1
+              p.evict_bytes = p.evict_bytes + e.bytes.to_int64()
             }
             None => ()
           }
@@ -428,7 +532,8 @@ pub fn plane_fetch_expert(p : WeightPlane, path : String, key : String,
       }
       if src_slot >= 0 { ignore(@ffi.moonku_reader_sent(p.reader, src_slot)) }
       ring.owner.set(slot_idx, key)
-      p.tier1.set(key, { dev: dst, pinned: 0UL, bytes: slice_bytes, tick: p.tick })
+      p.tier1.set(key, { dev: dst, pinned: 0UL, bytes: slice_bytes, tick: p.tick,
+                         group: plane_group_of_key(key), uses: 0 })
       p.tier1_bytes = p.tier1_bytes + slice_bytes.to_int64()
       Ok(dst)
     }
@@ -453,7 +558,8 @@ pub fn plane_fetch_expert(p : WeightPlane, path : String, key : String,
         return Err(Unsupported("expert slice H2D failed"))
       }
       if src_slot >= 0 { ignore(@ffi.moonku_reader_sent(p.reader, src_slot)) }
-      p.tier1.set(key, { dev: out[0], pinned: 0UL, bytes: slice_bytes, tick: p.tick })
+      p.tier1.set(key, { dev: out[0], pinned: 0UL, bytes: slice_bytes, tick: p.tick,
+                         group: plane_group_of_key(key), uses: 0 })
       p.tier1_bytes = p.tier1_bytes + slice_bytes.to_int64()
       Ok(out[0])
     }
@@ -513,11 +619,18 @@ pub fn plane_free_tier0(p : WeightPlane) -> Unit {
 
 ///| One line residency report.
 pub fn plane_stats(p : WeightPlane) -> String {
+  let total = p.hits1 + p.misses
+  let pct = if total > 0 { p.hits1 * 100 / total } else { 0 }
   "PLANE: tier0=" + p.tier0_bytes.to_string() + "B tier1=" + p.tier1_bytes.to_string() +
   "/" + p.tier1_budget.to_string() + "B tier2=" + p.tier2_bytes.to_string() +
   "/" + p.tier2_budget.to_string() + "B hits1=" + p.hits1.to_string() +
   " hits2=" + p.hits2.to_string() + " misses=" + p.misses.to_string() +
-  " evictions=" + p.evictions.to_string()
+  " evictions=" + p.evictions.to_string() +
+  " hit1_pct=" + pct.to_string() +
+  " miss_bytes=" + p.miss_bytes.to_string() +
+  " evict_bytes=" + p.evict_bytes.to_string() +
+  " first_miss=" + p.first_miss.to_string() +
+  " replay_miss=" + p.replay_miss.to_string()
 }
 
 ///| The path bytes for a file path (local helper for the slice reader).
@@ -671,6 +784,16 @@ pub fn plane_replay_report(p : WeightPlane) -> (Int, Int) {
 ///| turns it on; all other planes keep plain LRU semantics).
 pub fn plane_enable_warm(p : WeightPlane) -> Unit {
   p.warm = true
+}
+
+///| Toggle group-aware LRU eviction (default off; on keeps paired slices together).
+pub fn plane_set_pair_aware(p : WeightPlane, on : Bool) -> Unit {
+  p.pair_aware = on
+}
+
+///| Toggle frequency-aware (LFU with LRU tie-break) Tier1 eviction.
+pub fn plane_set_lfu(p : WeightPlane, on : Bool) -> Unit {
+  p.lfu = on
 }
 
 ///| Supply counters for the Z-3 keep-warm gate: (tier1 hits, tier1 misses).

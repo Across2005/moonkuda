@@ -49,6 +49,7 @@ pub struct HyForward {
   n_layers : Int
   scale : Float
   eps : Float
+  mut freed : Bool
 }
 
 ///| Build the full forward: upload Tier 0, build every layer, allocate KV
@@ -225,7 +226,7 @@ pub fn hy_forward_build(m : GgufMeta, path : String, n_layers : Int,
        hl_result: hl_result, vocab: vocab,
        dim: dim, nh: nh, nkv: nkv,
        hd: hd, fe: fe, ff: ff, n_exp: n_exp, topk: topk, kv_cap: kv_cap,
-       n_layers: n_layers, scale: scale, eps: eps })
+       n_layers: n_layers, scale: scale, eps: eps, freed: false })
 }
 
 ///| KV dim helper.
@@ -428,6 +429,8 @@ pub fn hy_kv_reset(f : HyForward, stream : UInt64) -> Unit {
 
 ///| Free the whole forward context (Tier 0 + scratch + KV + ring).
 pub fn hy_forward_free(f : HyForward) -> Unit {
+  if f.freed { return }
+  f.freed = true
   hy_attn_scratch_free(f.asc)
   moe_scratch_free(f.msc)
   hy_dense_scratch_free(f.dsc)

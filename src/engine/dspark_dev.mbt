@@ -79,6 +79,7 @@ pub struct M5DSparkGpu {
   kv_cap : Int
   eps : Float
   draft_devs : Array[UInt64]
+  mut freed : Bool
 }
 
 fn m5_sigmoid_f(x : Float) -> Float {
@@ -116,6 +117,9 @@ pub fn m5_dspark_gpu_build(target_path : String, draft_path : String,
   let block_size = gguf_int(draft_m, dpfx + "block_size")
   if block_size <= 0 || block_size > 64 {
     return Err(Unsupported("invalid draft block_size"))
+  }
+  if block_size + 1 > M5_BATCH_MAX {
+    return Err(Unsupported("draft block_size exceeds batch capacity"))
   }
   let mut mask_token_id = gguf_int(draft_m, "tokenizer.ggml.mask_token_id")
   if mask_token_id < 0 { mask_token_id = 5 }
@@ -277,7 +281,7 @@ pub fn m5_dspark_gpu_build(target_path : String, draft_path : String,
     block_size: block_size, mask_token_id: mask_token_id,
     target_layers: target_layers, draft_layers_n: dl, dim: dim, nh: nh,
     nkv: nkv, hd: hd, qdim: qdim, kvdim: kvdim, ff: ff, feat_dim: feat_dim,
-    kv_cap: kv_cap, eps: eps, draft_devs: draft_devs,
+    kv_cap: kv_cap, eps: eps, draft_devs: draft_devs, freed: false,
   })
 }
 
@@ -731,6 +735,8 @@ pub fn m5_dspark_gpu_generate_batch(f : M5DSparkGpu, prompt : Array[Int],
 
 ///| Free GPU DSpark context (target + draft).
 pub fn m5_dspark_gpu_free(f : M5DSparkGpu) -> Unit {
+  if f.freed { return }
+  f.freed = true
   m5_target_free(f.target)
   for d in f.draft_devs { ignore(dev_free(d)) }
   for d in f.dkv_k { ignore(dev_free(d)) }

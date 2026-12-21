@@ -38,7 +38,7 @@ pub struct PlaneEntry {
 ///| The tiered weight plane of one model.
 pub struct WeightPlane {
   ///| Tier 0: token independent tensors, device resident.
-  tier0 : Map[String, UInt64]
+  mut tier0 : Map[String, UInt64]
   ///| Tier 0 byte counter (Int64: residency exceeds 2 GiB).
   mut tier0_bytes : Int64
   ///| Tier 1: device LRU of expert slices.
@@ -225,20 +225,9 @@ fn plane_lru_take_warm(p : WeightPlane, m : Map[String, PlaneEntry],
 ///| buffer). Returns the evicted key and its byte length, or an empty string
 ///| when nothing had to be evicted.
 pub fn plane_evict_tier1(p : WeightPlane) -> (String, Int) {
-  let (victim, eo) =
-    if p.warm {
-      plane_lru_take_warm(p, p.tier1, p.tier1_budget * 75L / 100L)
-    } else {
-      plane_lru_take(p.tier1)
-    }
-  match eo {
-    Some(e) => {
-      p.tier1_bytes = p.tier1_bytes - e.bytes.to_int64()
-      p.evictions = p.evictions + 1
-      (victim, e.bytes)
-    }
-    None => ("", 0)
-  }
+  // Keep the historical public name but always release the device buffer;
+  // the old variant leaked VRAM whenever called.
+  plane_evict_tier1_free(p)
 }
 
 ///| Device buffers held by legacy (non-ring) tier1 entries must also be
@@ -475,16 +464,27 @@ pub fn plane_fetch_expert(p : WeightPlane, path : String, key : String,
 pub fn plane_free(p : WeightPlane) -> Unit {
   if p.reader != 0L { ignore(@ffi.moonku_reader_free(p.reader)); p.reader = 0L }
   match p.ring {
-    Some(ring) => slot_ring_free(ring)
-    None => ()
-  }
-  // Legacy (non-ring) tier1 entries are dev_alloc buffers: they must be
-  // freed here regardless of whether a ring was attached (the old code
-  // skipped them whenever a ring existed, leaking GBs in long runs —
-  // exposed by the L21 1.9 GiB hot pool where several contexts chain).
-  for (k, e) in p.tier1 {
-    ignore(k)
-    if e.dev != 0UL { ignore(dev_free(e.dev)) }
+    Some(ring) => {
+      // Tier1 entries backed by ring slots must NOT be dev_free'd here;
+      // slot_ring_free releases every ring slot exactly once.  Legacy
+      // (dev_alloc) entries that may coexist with a ring are freed only when
+      // their pointer is not one of the ring slots.
+      let ring_devs : Map[UInt64, Bool] = Map([])
+      for d in ring.slots { ring_devs.set(d, true) }
+      for (k, e) in p.tier1 {
+        ignore(k)
+        if e.dev != 0UL && !ring_devs.contains(e.dev) {
+          ignore(dev_free(e.dev))
+        }
+      }
+      slot_ring_free(ring)
+    }
+    None => {
+      for (k, e) in p.tier1 {
+        ignore(k)
+        if e.dev != 0UL { ignore(dev_free(e.dev)) }
+      }
+    }
   }
   p.ring = None
   for (k, e) in p.tier2 {
@@ -495,6 +495,10 @@ pub fn plane_free(p : WeightPlane) -> Unit {
   p.tier1_bytes = 0L
   p.tier2 = Map([], capacity=16)
   p.tier2_bytes = 0L
+  // Tier 0 ownership stays explicit with the caller (plane_free_tier0) so a
+  // shared plane used by multiple forward contexts does not have its weights
+  // freed under a sibling context. plane_free_tier0 clears its map, making
+  // repeated calls safe.
 }
 
 ///| Free every Tier 0 device buffer (token independent weights).
@@ -503,6 +507,7 @@ pub fn plane_free_tier0(p : WeightPlane) -> Unit {
     ignore(k)
     ignore(dev_free(d))
   }
+  p.tier0 = Map([], capacity=16)
   p.tier0_bytes = 0L
 }
 
@@ -528,7 +533,7 @@ fn plane_path_bytes(path : String) -> FixedArray[Byte] {
 ///| R3-04: K * slot_bytes <= 256 MiB and a single allocation <= 256 MiB.
 pub struct SlotRing {
   ///| The K preallocated device buffers.
-  slots : Array[UInt64]
+  mut slots : Array[UInt64]
   ///| Bytes per slot.
   slot_bytes : Int
   ///| Free slot indices (stack).
@@ -558,9 +563,11 @@ pub fn slot_ring_new(k : Int, slot_bytes : Int) -> Result[SlotRing, TransportErr
        owner: Map([], capacity=k) })
 }
 
-///| Free every slot of the ring.
+///| Free every slot of the ring. Idempotent: slots is cleared so a repeat
+///| call (e.g. plane_free followed by a caller holding the ring) is a no-op.
 pub fn slot_ring_free(r : SlotRing) -> Unit {
   for d in r.slots { ignore(dev_free(d)) }
+  r.slots = []
   r.free = []
   r.owner = Map([], capacity=8)
 }

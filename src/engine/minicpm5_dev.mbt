@@ -83,6 +83,8 @@ struct M5AttnScratch {
   sin_tab : UInt64
 }
 
+const M5_BATCH_MAX : Int = 16
+
 ///| The target MiniCPM5 GPU context.
 pub struct M5TargetDev {
   m : GgufMeta
@@ -134,6 +136,7 @@ pub struct M5TargetDev {
   eps : Float
   stream : UInt64
   static_devs : Array[UInt64]
+  mut freed : Bool
 }
 
 fn m5_load_kernels() -> Result[M5Kernels, TransportError] {
@@ -701,7 +704,7 @@ pub fn m5_target_gpu_build(gguf_path : String, kv_cap : Int,
       let hB = match m5_alloc_zero(dim, stream) { Ok(x)=>x; Err(e)=>return Err(e) }
       let ffn_buf = match m5_alloc_zero(dim, stream) { Ok(x)=>x; Err(e)=>return Err(e) }
       let normed = match m5_alloc_zero(dim, stream) { Ok(x)=>x; Err(e)=>return Err(e) }
-      let max_batch = 16
+      let max_batch = M5_BATCH_MAX
       let batch_hA = match m5_alloc_zero(max_batch * dim, stream) { Ok(x)=>x; Err(e)=>return Err(e) }
       let batch_hB = match m5_alloc_zero(max_batch * dim, stream) { Ok(x)=>x; Err(e)=>return Err(e) }
       let batch_a = match m5_alloc_zero(max_batch * dim, stream) { Ok(x)=>x; Err(e)=>return Err(e) }
@@ -747,7 +750,7 @@ pub fn m5_target_gpu_build(gguf_path : String, kv_cap : Int,
            hl_result: hl_result, vocab: vocab, dim: dim, nh: nh, nkv: nkv,
            hd: hd, ff: ff, fe: fe, n_exp: n_exp, topk: topk, kv_cap: kv_cap,
            n_layers: n_layers, capture_layers: capture_layers, scale: scale,
-           eps: eps, stream: stream, static_devs: static_devs })
+           eps: eps, stream: stream, static_devs: static_devs, freed: false })
     }
   }
 }
@@ -1157,6 +1160,8 @@ pub fn m5_target_forward_batch(f : M5TargetDev, toks : Array[Int],
 
 ///| Free target device buffers/plane/scratch.
 pub fn m5_target_free(f : M5TargetDev) -> Unit {
+  if f.freed { return }
+  f.freed = true
   for d in f.static_devs { ignore(dev_free(d)) }
   for d in f.kvks { ignore(dev_free(d)) }
   for d in f.kvvs { ignore(dev_free(d)) }

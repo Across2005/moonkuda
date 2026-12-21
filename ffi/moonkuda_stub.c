@@ -461,9 +461,9 @@ static DWORD WINAPI mkr_worker(LPVOID arg) {
                 r->head++;
             }
             if (found) break;
-            LeaveCriticalSection(&r->cs);
+            /* Caller owns r->cs here; SleepConditionVariableCS atomically
+             * releases it while waiting and reacquires it before returning. */
             SleepConditionVariableCS(&r->cv, &r->cs, 20);
-            EnterCriticalSection(&r->cs);
         }
         LeaveCriticalSection(&r->cs);
         r->meta[job.slot].state = 1;
@@ -519,7 +519,13 @@ int64_t moonku_reader_init_n(const uint8_t *path, int path_len, int nslots,
         if (!r->th[t]) {
             r->quit = 1;
             WakeAllConditionVariable(&r->cv);
-            for (int s = 0; s < t; s++) WaitForSingleObject(r->th[s], 2000);
+            for (int s = 0; s < t; s++) {
+                if (r->th[s]) {
+                    WaitForSingleObject(r->th[s], INFINITE);
+                    CloseHandle(r->th[s]);
+                    r->th[s] = NULL;
+                }
+            }
             for (int i = 0; i < nslots; i++) p_cuMemFreeHost(r->buf[i]);
             DeleteCriticalSection(&r->cs);
             free(r); g_mkr[rid] = NULL;
@@ -644,7 +650,15 @@ int moonku_reader_free(int64_t h) {
     r->quit = 1;
     WakeAllConditionVariable(&r->cv);
     LeaveCriticalSection(&r->cs);
-    for (int t = 0; t < r->nthreads; t++) if (r->th[t]) WaitForSingleObject(r->th[t], 3000);
+    /* Wait for every worker to exit before freeing the reader: a timed-out
+     * wait would leave workers touching freed memory (intermittent crash). */
+    for (int t = 0; t < r->nthreads; t++) {
+        if (r->th[t]) {
+            WaitForSingleObject(r->th[t], INFINITE);
+            CloseHandle(r->th[t]);
+            r->th[t] = NULL;
+        }
+    }
     if (p_cuMemFreeHost) for (int i = 0; i < r->nslots; i++) p_cuMemFreeHost(r->buf[i]);
     DeleteCriticalSection(&r->cs);
     g_mkr[idx] = NULL;

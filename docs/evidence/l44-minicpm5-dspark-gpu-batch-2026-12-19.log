@@ -107,4 +107,29 @@ further.
 
 Verification: `moon check --target native --deny-warn`,
 `moon build --target native`, `python tools/check_l42_rules.py`, and
-`moon test --target native --no-parallelize` (172/172) all pass.
+`moon test --target native --no-parallelize` (172/172) all pass after the
+follow-up concurrency/resource fixes below.
+
+## Post-review notes (2026-12-21)
+
+- The initial batch commit (`d58db4c`) was recorded while the full suite was
+  intermittently crashing in `engine.blackbox_test.exe` (`0xc0000005`, ntdll
+  offset 0x1a12d). Root causes fixed in the follow-up commit:
+  - `plane_free` double-freed ring-backed Tier-1 entries (ring slot pointers
+    were passed to `dev_free` after `slot_ring_free`);
+  - background reader `mkr_worker` manually `LeaveCriticalSection`d before
+    and `EnterCriticalSection`d after `SleepConditionVariableCS`, corrupting
+    the critical section; `moonku_reader_free` also freed the reader after a
+    3 s timed wait (worker UAF);
+  - context free functions (`hy_forward_free`, `m5_target_free`,
+    `m5_dspark_gpu_free`, `slot_ring_free`) are now idempotent; reader thread
+    handles are closed on all paths; draft `block_size+1 <= max_batch` is
+    validated at build.
+- Batched MoE associates the shared expert before routed experts, whereas the
+  sequential path adds the shared expert last; both paths produce identical
+  token sequences on the tested prompts, but are not guaranteed bit-identical
+  in floating-point association. (Argmax parity is what the greedy contract
+  checks.)
+- No automated unit test currently exercises `m5_target_forward_batch` /
+  `m5_dspark_gpu_generate_batch` directly; validation is the manual CLI A/B
+  above plus `moon test` regression of existing engine tests.

@@ -6,6 +6,8 @@
 ///| ggml block geometry: (elements per block, bytes per block).
 pub fn block_geom(ggml_type : Int) -> (Int, Int) {
   match ggml_type {
+    2 => (32, 18)     // Q4_0
+    4 => (32, 22)     // Q5_0
     12 => (256, 144)  // Q4_K
     14 => (256, 210)  // Q6_K
     30 => (1, 2)      // BF16

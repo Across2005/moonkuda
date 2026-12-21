@@ -1,0 +1,100 @@
+=== MoonKUDA Gemma4 GPU unified path evidence ===
+date: 2026-12-21
+model: gemma-4-26B-A4B-it-QAT-Q4_0.gguf
+       E:/model/bionic/lmstudio-community/gemma-4-26B-A4B-it-QAT-GGUF/gemma-4-26B-A4B-it-QAT-Q4_0.gguf
+       14,439,363,264 B; 658 tensors (Q4_0 265, Q6_K 1, F32 392)
+
+--- implementation ---
+- src/engine/gemma4_ptx.mbt
+  * fused Q4_0 GEMV (block 18 B: fp16 d + 16 packed nibbles; low nibble = elems 0..15,
+    high nibble = elems 16..31; subtract 8 fixed)
+  * fused Q5_0 GEMV (block 22 B: fp16 d + qh[4] + qs[16]; qh high-bit indexing fixed
+    to ggml j+12 for elems 16..31)
+  * GELU(tanh)*up fused kernel, windowed causal GQA attention without output gate
+- src/engine/gemma4_dev.mbt
+  * per-layer geometry read from the GGUF: 25 SWA layers (hd=256, n_kv=8) +
+    5 full layers (hd=512, n_kv=2), all n_head=16, sliding_window=1024
+  * NeoX RoPE tables: SWA layers theta=10000 standard; full layers theta=1e6
+    with global rope_freqs.weight frequency factors
+  * attention scale 1.0; per-head Q/K RMSNorm (learned weights) + plain V RMSNorm;
+    post_attention_norm before residual add; full layers reuse attn_k as V projection
+    when attn_v.weight is absent (matches llama.cpp gemma4)
+  * token embedding row dequant + sqrt(dim) scale; tied Q6_K token_embd LM head;
+    final logit softcap (30*tanh(x/30)) skipped only for argmax (monotonic)
+  * shared FFN (ffn_norm -> gate/up Q4_0 -> GELU*up -> down -> post_ffw_norm_1)
+  * routed MoE: router on raw attn_out (plain RMSNorm * 1/sqrt(dim) *
+    ffn_gate_inp.scale -> ffn_gate_inp F32 GEMV -> host softmax + top-8 +
+    sum normalization); 8 experts per layer fetched as one gate_up slice
+    (2816x1408 Q4_0, 2,230,272 B) and one down slice (704x2816 Q4_0, 1,115,136 B);
+    output scaled by ffn_down_exps.scale[e] before router weight;
+    post_ffw_norm_2, shared+routed add, post_ffw_norm, attn_out residual,
+    layer_output_scale
+  * Tier 0 resident: token_embd 605,552,640 B + all attention/shared/router/norm
+    tensors 971,619,448 B = 1,577,172,088 B (~1.47 GiB); KV F32 450,560 B/position
+    (kv_cap=64 -> 27.5 MiB); WeightPlane Tier1 budget = free VRAM - 768 MiB capped
+    at 5.2 GB (measured 4,713,349,120 B); 64 reader slots x 2,293,760 B x 4 workers;
+    token_embd uploaded in 32 MiB chunks
+- src/gemma4_gpu.mbt + src/main.mbt
+  * CLI: g4gpu (alias gemma4gpu) <target.gidx> <id1,id2,...> [max_new_tokens]
+
+--- build / check ---
+moon check --target native --deny-warn: exit=0 (0 errors)
+moon build --target native: exit=0
+
+--- real weight GPU run (standalone, native debug) ---
+command:
+  _build/native/debug/build/src/src.exe g4gpu \
+    docs/evidence/moonkuda/weights/gemma4moe.gidx 2,818,5279,529,7001,563 4
+output:
+  G4GPU BUILD: dim=2816 layers=30 vocab=262144 experts=128/8 fe=704 kv_cap=64 max_slice=2230272 slot=2293760 tier1=4713349120
+  G4GPU TOKENS: [9079, 236761, 107, 100]
+  G4GPU TIMING: build_ms=1532 gen_ms=2687 tokens=4
+  G4GPU PLANE: PLANE: tier0=0B tier1=3626422272/4713349120B tier2=0/300000000B hits1=2152 hits2=0 misses=2168 evictions=0
+  G4GPU: PASS
+
+same prompt, 8-token output:
+  G4GPU TOKENS: [9079, 236761, 107, 100, 236770, 107, 236778, 107]
+  G4GPU TIMING: build_ms=1594 gen_ms=4015 tokens=8
+  G4GPU PLANE: PLANE: tier0=0B tier1=4502919168/4713349120B tier2=0/300000000B hits1=3548 hits2=0 misses=2692 evictions=0
+  G4GPU: PASS
+
+prompt "a" (4 tokens):
+  G4GPU TOKENS: [3324, 236772, 1788, 1788]
+  G4GPU TIMING: build_ms=1172 gen_ms=1234 tokens=4
+  decode_sp -> " upon-nessness"
+
+--- llama.cpp oracle parity ---
+oracle binaries: E:/A3.8/llama_oracle/bin (llama-tokenize.exe and llama-completion.exe
+linked from the existing llama.cpp oracle build; raw completion mode uses -no-cnv).
+
+prompt "The capital of France is":
+  llama-tokenize --ids -> [2, 818, 5279, 529, 7001, 563]
+  llama-completion -no-cnv --temp 0 -n 4 -> " Paris.\n<|channel>"
+  GPU tokens [9079, 236761, 107, 100] -> decode_sp " Paris.\n<|channel>"
+  => 4/4 greedy tokens exact match.
+
+prompt "a":
+  llama-tokenize --ids -> [2, 236746]
+  llama-completion -no-cnv --temp 0 -n 4 -> " upon-nessness"
+  GPU tokens [3324, 236772, 1788, 1788] -> decode_sp " upon-nessness"
+  => 4/4 greedy tokens exact match.
+
+longer continuation sensitivity note:
+  after the `<|channel>` token on "The capital of France is", two oracle configurations
+  themselves diverge at token 5 (default F16 KV + batched -> "3/14"; -ctk f32 -ctv f32
+  -b 1 -ub 1 -fa off -> "5555"), while the GPU F32-KV sequential path produces
+  "1\n2\n". The first four tokens agree across all three; token 5 sits in a near-tied
+  digit distribution, so the divergence is numerical sensitivity, not a structural
+  mismatch.
+
+--- MedGemma 2 E4B note ---
+google/medgemma-2-E4B-it shares the gemma4 architecture family but is a 42-layer
+dense variant with per-layer input embeddings (PLE) and shared-KV layers. No local
+E4B GGUF is present in E:/model, and g4_target_gpu_build explicitly rejects non-zero
+embedding_length_per_layer_input or attention.shared_kv_layers; 26B-A4B is the
+tested variant here.
+
+--- regressions ---
+moon test --target native --no-parallelize: exit=0; Total tests: 174, passed: 174, failed: 0.
+tools/check_l42_rules.py: PASS (after removing the arch string guard from gemma4_dev.mbt;
+  architecture entry points stay explicit CLI/spec surfaces as required by L42)

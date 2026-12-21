@@ -1166,16 +1166,39 @@ static float ku_fp16_to_fp32(uint16_t h) {
     return out;
 }
 
-/* GGML Q4_0: 32 values per 18 bytes, fp16 scale + signed nibbles. */
+/* GGML Q4_0: 32 values per 18 bytes, fp16 scale + low/high nibble halves.
+ * ggml layout: for j in [0,16), low nibble qs[j] is element j and high
+ * nibble qs[j] is element j+16. */
 static int ku_dequant_q4_0(const uint8_t *raw, float *out, int n) {
     if (n % 32 != 0) return -1;
     const uint16_t *d16 = (const uint16_t *)raw;
     float d = ku_fp16_to_fp32(d16[0]);
     const uint8_t *qs = raw + 2;
-    for (int j = 0; j < 32; j++) {
-        uint8_t q = qs[j >> 1];
-        int v = (j & 1) ? (q >> 4) : (q & 0x0F);
-        out[j] = (float)(v - 8) * d;
+    for (int j = 0; j < 16; j++) {
+        uint8_t q = qs[j];
+        out[j]      = (float)((q & 0x0F) - 8) * d;
+        out[j + 16] = (float)((q >> 4) - 8) * d;
+    }
+    return 32;
+}
+
+/* GGML Q5_0: 32 values per 22 bytes: d(fp16) + qh[4] + qs[16].
+ * Element j (0..15) = (qs[j]&15 | ((qh>>j)&1)<<4) - 16;
+ * element j+16       = (qs[j]>>4 | ((qh>>(j+12))&1)<<4) - 16. */
+static int ku_dequant_q5_0(const uint8_t *raw, float *out, int n) {
+    if (n % 32 != 0) return -1;
+    const uint16_t *d16 = (const uint16_t *)raw;
+    float d = ku_fp16_to_fp32(d16[0]);
+    uint32_t qh = (uint32_t)raw[2] | ((uint32_t)raw[3] << 8) |
+                  ((uint32_t)raw[4] << 16) | ((uint32_t)raw[5] << 24);
+    const uint8_t *qs = raw + 6;
+    for (int j = 0; j < 16; j++) {
+        int xh0 = (int)(((qh >> (j + 0)) << 4) & 0x10);
+        int xh1 = (int)(((qh >> (j + 12))) & 0x10);
+        int x0 = ((qs[j] & 0x0F) | xh0) - 16;
+        int x1 = ((qs[j] >> 4) | xh1) - 16;
+        out[j]      = (float)x0 * d;
+        out[j + 16] = (float)x1 * d;
     }
     return 32;
 }
@@ -2667,6 +2690,7 @@ static int ku_block_geom(int ggml_type, int *elems, int *bytes) {
     switch (ggml_type) {
         case 0:  *elems = 1;   *bytes = 4;   return 0;   /* F32 */
         case 2:  *elems = 32;  *bytes = 18;  return 0;   /* Q4_0 */
+        case 4:  *elems = 32;  *bytes = 22;  return 0;   /* Q5_0 */
         case 8:  *elems = 32;  *bytes = 34;  return 0;   /* Q8_0 */
         case 12: *elems = 256; *bytes = 144; return 0;   /* Q4_K */
         case 14: *elems = 256; *bytes = 210; return 0;   /* Q6_K */
@@ -2684,6 +2708,7 @@ static int ku_block_geom(int ggml_type, int *elems, int *bytes) {
 static int ku_dequant_block(int ggml_type, const uint8_t *raw, float *out) {
     switch (ggml_type) {
         case 2:  return ku_dequant_q4_0(raw, out, 32);
+        case 4:  return ku_dequant_q5_0(raw, out, 32);
         case 8:  return ku_dequant_q8_0(raw, out, 32);
         case 12: return ku_dequant_q4_k(raw, out, 256);
         case 14: return ku_dequant_q6_k(raw, out, 256);
@@ -2985,6 +3010,7 @@ static int mk_dequant_row(int t, const uint8_t *src, float *dst,
     }
     switch (t) {
         case 2:  MK_BLOCK_LOOP(ku_dequant_q4_0); break;
+        case 4:  MK_BLOCK_LOOP(ku_dequant_q5_0); break;
         case 8:  MK_BLOCK_LOOP(ku_dequant_q8_0); break;
         case 12: MK_BLOCK_LOOP(ku_dequant_q4_k); break;
         case 14: MK_BLOCK_LOOP(ku_dequant_q6_k); break;

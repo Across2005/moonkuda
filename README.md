@@ -6,6 +6,15 @@ MoonKUDA 是 MoonBit 原生的本地大语言模型推理引擎核心。配置�
 
 仓库地址：GitHub <https://github.com/Across2005/moonkuda> · GitLink <https://gitlink.org.cn/Across2005/moonkuda>
 
+## 🌐 多语言支持（感谢 translate.js）
+
+感谢 [translate.js](https://github.com/xnx3/translate) 作者 **管雷鸣（xnx3）** 对 MoonKUDA 项目的关注与宣传帮助。
+
+- **它能做什么**：translate.js 是面向网页的开源 AI i18n 插件（npm 包 `i18n-jsautotranslate`），只需在页面中加入几行 JavaScript，即可自动扫描 DOM，将中文页面翻译为上百种语言，无需改造页面、无需语言配置文件、无需申请 API Key；支持浏览器语言自动识别、翻译术语/区域定制、缓存预加载、SEO 友好与私有化部署。
+- **开源许可**：**MIT License**（Copyright (c) 2025 xnx3）— 永久开源免费，允许使用、修改、分发与商业使用；本仓库保留了上游许可原文 `docs/vendor/translate.js/LICENSE`。
+- **项目仓库路径**：<https://github.com/xnx3/translate>（Gitee 镜像：<https://gitee.com/mail_osc/translate>）
+- **本仓库如何接入**：文档页 `docs/index.html` 由 `tools/build_i18n_docs.py` 从 `README.md` 自动生成，页面底部已引入 translate.js（本地副本 `docs/vendor/translate.js/translate.js`，配置本地语种 `chinese_simplified`、翻译通道 `client.edge`）；启用 GitHub Pages（仓库 `/docs` 目录）后，海外开发者可直接在浏览器底部切换外文阅读。README 更新后可运行 `python tools/build_i18n_docs.py` 重新生成该页面。
+
 ## 已测试模型与架构（实测覆盖）
 
 下列为仓库内已有真实权重或 tiny fixture 实测覆盖的模型与架构（截至 2026-12-21；权重文件不随仓库分发，索引与路径见 `docs/evidence/moonkuda/weights/` 及各证据日志）：
@@ -741,6 +750,7 @@ bash tools/run_batch_tests.sh \
 | L44 GPU 存储/缓存审计与 reader/专家融合优化证据 | `docs/evidence/l44-minicpm5-gpu-storage-reader-2026-12-21.log` |
 | Gemma4 GPU 原生路径与 llama.cpp oracle 对拍 | `docs/evidence/gemma4-gpu-2026-12-21.log` |
 | MedGemma 2 26B-A4B Q4_K_M GPU 路径（Q5_0 修复、oracle 对拍、速度） | `docs/evidence/medgemma-26b-gpu-2026-12-21.log` |
+| 多语言文档页（README → HTML + translate.js） | `docs/index.html`、`tools/build_i18n_docs.py` |
 | DSpark 开源实现调研与 MoonKUDA 对齐 | `docs/evidence/minicpm5-dspark-research-2026-12-19.md` |
 | ModelScope 候选模型调研（2026-12-18） | `docs/evidence/modelscope-candidates-2026-12-18.md` |
 | Nanbeige4.3-3B 架构与前向 | `docs/evidence/nanbeige-research-2026-12-18.md` |
@@ -756,6 +766,7 @@ MoonKUDA 自有代码采用 MIT 许可（见仓库根目录 `LICENSE`）。以�
 | [ggml](https://github.com/ggml-org/ggml) | MIT，(c) 2023-2024 The ggml authors | `ffi/moonkuda_stub.c` 的 IQ1_S 查表 `ku_iq1s_grid[2048*8]` 取自 `ggml/src/ggml-common.h`；Q4_0 / Q8_0 / Q4_K / Q6_K / BF16 / IQ1_S 的块反量化实现遵循 `ggml/src/ggml-quants.c` 的块几何与结构；`tools/export_gguf_weights.py` 的 `dequant_*` 与 fp16 转换对齐 `dequantize_row_*` 与 `ggml_fp16_to_fp32` |
 | [llama.cpp](https://github.com/ggml-org/llama.cpp) | MIT，(c) 2023-2024 The ggml authors | `src/ssm.mbt`、`src/stack.mbt`、`src/moe.mbt`、`src/gemma4.mbt`、`src/hy_v3.mbt` 的前向算法（Gated Delta Net 递推、RoPE 配置、GQA 缩放、SwiGLU 门控、MoE 路由）按上游公开规范独立实现，**未内嵌任何 llama.cpp 源文件** |
 | [ewokos](https://github.com/MisaZhu/ewokos) | Apache-2.0 | 仅作 KUDA 句柄式 API 风格与 CPU 仿真并置分层的**设计参考**，仓库内不含其源码 |
+| [translate.js](https://github.com/xnx3/translate) | **MIT**，(c) 2025 xnx3 | 文档多语言翻译；`docs/index.html` 通过 `docs/vendor/translate.js/translate.js` 接入（MIT 原文见 `docs/vendor/translate.js/LICENSE`），引擎代码不依赖该脚本 |
 
 上游 MIT 条款要求「版权声明与许可声明应包含在软件的所有副本或实质性部分中」，因此 `tools/export_gguf_weights.py` 与 `ffi/moonkuda_stub.c` 的文件头均已附上 ggml 的完整版权与许可声明，`LICENSE.ggml` 亦保留了同一份文本。
 

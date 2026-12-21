@@ -65,6 +65,43 @@ pub fn launch_gemv_bf16_batch(kh : KernelHandle, a_dev : UInt64,
   launch_gemv_batch(kh, a_dev, x_dev, y_dev, m, k, n, stream)
 }
 
+///| Launch fused dual Q4_K GEMV: y0 = A0*x and y1 = A1*x in one launch
+///| (gate + up sharing the input vector x). grid.x = M rows.
+pub fn launch_fused_gemv_dual(kh : KernelHandle, a0_dev : UInt64,
+                              a1_dev : UInt64, x_dev : UInt64,
+                              y0_dev : UInt64, y1_dev : UInt64, m : Int,
+                              k : Int, stream : UInt64)
+  -> Result[Unit, TransportError] {
+  let params : FixedArray[UInt64] = FixedArray::make(6, 0UL)
+  params[0] = a0_dev
+  params[1] = a1_dev
+  params[2] = x_dev
+  params[3] = y0_dev
+  params[4] = y1_dev
+  params[5] = k.to_uint64()
+  let rc = @ffi.moonku_cu_launch(kh.func, m.reinterpret_as_uint(), 1U, 1U,
+                                 32U, 1U, 1U, 0U, stream, params, 6)
+  if rc != 0 { return Err(Unsupported("dual gemv launch failed")) }
+  Ok(())
+}
+
+///| Launch Q6_K GEMV fused with scale + accumulate: y += w * A*x.
+pub fn launch_fused_gemv_scaled_add(kh : KernelHandle, a_dev : UInt64,
+                                    x_dev : UInt64, y_dev : UInt64, m : Int,
+                                    k : Int, w : Float, stream : UInt64)
+  -> Result[Unit, TransportError] {
+  let params : FixedArray[UInt64] = FixedArray::make(5, 0UL)
+  params[0] = a_dev
+  params[1] = x_dev
+  params[2] = y_dev
+  params[3] = k.to_uint64()
+  params[4] = w.reinterpret_as_uint().to_uint64()
+  let rc = @ffi.moonku_cu_launch(kh.func, m.reinterpret_as_uint(), 1U, 1U,
+                                 32U, 1U, 1U, 0U, stream, params, 5)
+  if rc != 0 { return Err(Unsupported("scaled-add gemv launch failed")) }
+  Ok(())
+}
+
 ///| PTX source for the device dequantization kernel of a K-quant.
 pub fn ptx_for_dequant(kind : FusedKind) -> String {
   match kind {

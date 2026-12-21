@@ -365,6 +365,7 @@ int moonku_cu_host_write(uint64_t host_ptr, const uint8_t *src, size_t bytes) {
     return 0;
 }
 
+
 /* Async H2D of a byte range out of the pinned staging buffer. */
 int moonku_cu_host_h2d_async(uint64_t host_ptr, uint64_t dst, size_t bytes,
                              uint64_t stream) {
@@ -409,8 +410,8 @@ int moonku_cu_memset(uint64_t ptr, size_t offset, unsigned char value,
  * threads fill pre-pinned slots from the GGUF file. No CUDA call happens
  * in these threads: slots are ordinary pinned host memory and the H2D is
  * enqueued by the main thread after the slot reaches filled state. ----- */
-#define MKR_MAXSLOT 64
-#define MKR_NJOBS 256
+#define MKR_MAXSLOT 256
+#define MKR_NJOBS 1024
 #define MKR_MAXREADERS 4
 #define MKR_MAXTHREADS 16
 
@@ -428,6 +429,7 @@ typedef struct {
     int slot_bytes;
     char path[32768];
     void *buf[MKR_MAXSLOT];
+    void *bigbuf;
     mkr_slot_t meta[MKR_MAXSLOT];
 } mkr_reader_t;
 static mkr_reader_t *g_mkr[MKR_MAXREADERS];
@@ -503,16 +505,22 @@ int64_t moonku_reader_init_n(const uint8_t *path, int path_len, int nslots,
     r->nthreads = nworkers;
     InitializeCriticalSection(&r->cs);
     InitializeConditionVariable(&r->cv);
-    for (int i = 0; i < nslots; i++) {
+    /* One pinned allocation sliced into page-aligned slots: a single
+     * cuMemHostAlloc instead of nslots calls keeps context creation fast
+     * and lets the slot count grow to 256 without 256 driver round-trips. */
+    {
         void *hp = NULL;
-        if (p_cuMemHostAlloc(&hp, (size_t)slot_bytes, 0x01) != 0 || !hp) {
-            while (i > 0) { i--; p_cuMemFreeHost(r->buf[i]); }
+        size_t total = (size_t)nslots * (size_t)slot_bytes;
+        if (p_cuMemHostAlloc(&hp, total, 0x01) != 0 || !hp) {
             DeleteCriticalSection(&r->cs);
             free(r); g_mkr[rid] = NULL;
             return -3;
         }
-        r->buf[i] = hp;
-        ptrs_out[i] = (uint64_t)(uintptr_t)hp;
+        r->bigbuf = hp;
+        for (int i = 0; i < nslots; i++) {
+            r->buf[i] = (void *)((char *)hp + (size_t)i * (size_t)slot_bytes);
+            ptrs_out[i] = (uint64_t)(uintptr_t)r->buf[i];
+        }
     }
     for (int t = 0; t < nworkers; t++) {
         r->th[t] = CreateThread(NULL, 0, mkr_worker, r, 0, NULL);
@@ -526,7 +534,7 @@ int64_t moonku_reader_init_n(const uint8_t *path, int path_len, int nslots,
                     r->th[s] = NULL;
                 }
             }
-            for (int i = 0; i < nslots; i++) p_cuMemFreeHost(r->buf[i]);
+            if (r->bigbuf) p_cuMemFreeHost(r->bigbuf);
             DeleteCriticalSection(&r->cs);
             free(r); g_mkr[rid] = NULL;
             return -4;
@@ -659,7 +667,7 @@ int moonku_reader_free(int64_t h) {
             r->th[t] = NULL;
         }
     }
-    if (p_cuMemFreeHost) for (int i = 0; i < r->nslots; i++) p_cuMemFreeHost(r->buf[i]);
+    if (p_cuMemFreeHost && r->bigbuf) p_cuMemFreeHost(r->bigbuf);
     DeleteCriticalSection(&r->cs);
     g_mkr[idx] = NULL;
     free(r);

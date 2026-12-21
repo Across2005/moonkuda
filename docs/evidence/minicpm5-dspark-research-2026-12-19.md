@@ -129,7 +129,13 @@ BF16 矩阵逐元素走通用反量化函数。
   置信度早停及 `max_new<=8` 免 draft 快路径；同会话 32-token 为
   4.61–4.72 s vs 纯 target 5.28–5.83 s（快约 11–21%），12+4 为
   2.03–2.17 s vs 2.34–2.45 s，8-token 2.06 s vs 2.44 s，见
-  `docs/evidence/l44-minicpm5-dspark-gpu-fused-2026-12-21.log`。仍无服务
+  `docs/evidence/l44-minicpm5-dspark-gpu-fused-2026-12-21.log`。随后又做
+  存储/缓存与专家融合优化（markov_w1 移出显存、Tier1 5.2 GB 无 eviction、
+  reader 256 槽×4 worker 单次 pinned 分配、staging 224/72 MiB、
+  `gemv_q4k_dual` / `gemv_q6k_scaled_add`）：同会话 32-token DSpark
+  3.36–3.38 s vs 纯 target 4.27–4.39 s（快约 21–24%），12+4 1.44 vs
+  2.05 s，8-token 1.48 vs 1.81 s，build 1.64→1.38 s，见
+  `docs/evidence/l44-minicpm5-gpu-storage-reader-2026-12-21.log`。仍无服务
   接入或置信度调度器。
 - `sample_from_anchor=false`（SpecForge 奖励锚点槽）格式尚未处理；MiniCPM5
   检查点为 `sample_from_anchor=true`。

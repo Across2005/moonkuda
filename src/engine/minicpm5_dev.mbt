@@ -64,7 +64,8 @@ struct M5Kernels {
   fbf16_batch : KernelHandle
   fq4k_batch : KernelHandle
   fq6k_batch : KernelHandle
-  embed_bf16 : KernelHandle
+  fq4k_dual : KernelHandle
+  fq6k_scaled_add : KernelHandle
   a1 : KernelHandle
   a2 : KernelHandle
   a3 : KernelHandle
@@ -180,8 +181,11 @@ fn m5_load_kernels() -> Result[M5Kernels, TransportError] {
       let fq6k_batch = match load_kernel(PTX_GEMV_Q6K_BATCH, "gemv_q6k_batch") {
         Ok(h) => h; Err(_) => return Err(Unsupported("load failed: gemv_q6k_batch"))
       }
-      let embed_bf16 = match load_kernel(PTX_BF16_EMBED_ROW, "bf16_embed_row") {
-        Ok(h) => h; Err(_) => return Err(Unsupported("load failed: bf16_embed_row"))
+      let fq4k_dual = match load_kernel(PTX_GEMV_Q4K_DUAL, "gemv_q4k_dual") {
+        Ok(h) => h; Err(_) => return Err(Unsupported("load failed: gemv_q4k_dual"))
+      }
+      let fq6k_scaled_add = match load_kernel(PTX_GEMV_Q6K_SCALED_ADD, "gemv_q6k_scaled_add") {
+        Ok(h) => h; Err(_) => return Err(Unsupported("load failed: gemv_q6k_scaled_add"))
       }
       let a1 = match load_kernel(PTX_ARGMAX_SCAN1, "argmax_scan1") {
         Ok(h) => h; Err(_) => return Err(Unsupported("load failed: argmax_scan1"))
@@ -195,7 +199,8 @@ fn m5_load_kernels() -> Result[M5Kernels, TransportError] {
       Ok({ km: km, rope: rope, kvwrite: kvwrite,
            attn_mh: attn_mh, attn_blk: attn_blk, fbf16_batch: fbf16_batch,
            fq4k_batch: fq4k_batch, fq6k_batch: fq6k_batch,
-           embed_bf16: embed_bf16, a1: a1, a2: a2, a3: a3 })
+           fq4k_dual: fq4k_dual, fq6k_scaled_add: fq6k_scaled_add,
+           a1: a1, a2: a2, a3: a3 })
     }
   }
 }
@@ -483,21 +488,38 @@ fn m5_moe_ffn_dev(kn : M5Kernels, plane : WeightPlane, path : String,
     let kge = match m5_kernel_for(km, w.gate_exps.ggml_type) { Ok(k)=>k; Err(e)=>return Err(e) }
     let kue = match m5_kernel_for(km, w.up_exps.ggml_type) { Ok(k)=>k; Err(e)=>return Err(e) }
     let kde = match m5_kernel_for(km, w.down_exps.ggml_type) { Ok(k)=>k; Err(e)=>return Err(e) }
-    let eg = launch_fused_gemv(kge, a_gate, s.xn, s.e_gate, fe, dim, stream)
-    let eu = launch_fused_gemv(kue, a_up, s.xn, s.e_up, fe, dim, stream)
-    guard eg is Ok(_) && eu is Ok(_) else {
-      return Err(Unsupported("m5 expert gate/up failed"))
+    if w.gate_exps.ggml_type == 12 && w.up_exps.ggml_type == 12 {
+      let ggu = launch_fused_gemv_dual(kn.fq4k_dual, a_gate, a_up, s.xn,
+                                         s.e_gate, s.e_up, fe, dim, stream)
+      guard ggu is Ok(_) else {
+        return Err(Unsupported("m5 expert gate/up dual failed"))
+      }
+    } else {
+      let eg = launch_fused_gemv(kge, a_gate, s.xn, s.e_gate, fe, dim, stream)
+      let eu = launch_fused_gemv(kue, a_up, s.xn, s.e_up, fe, dim, stream)
+      guard eg is Ok(_) && eu is Ok(_) else {
+        return Err(Unsupported("m5 expert gate/up failed"))
+      }
     }
     let es = launch(km.silu_mul, [s.e_gate, s.e_up, s.e_act, fe.to_uint64()],
                       grid_for(fe, block), block.reinterpret_as_uint(), stream)
     guard es is Ok(_) else { return Err(Unsupported("m5 expert silu failed")) }
-    let ed = launch_fused_gemv(kde, a_down, s.e_act, s.e_out, dim, fe, stream)
-    guard ed is Ok(_) else { return Err(Unsupported("m5 expert down failed")) }
     if j == 0 {
+      let ed = launch_fused_gemv(kde, a_down, s.e_act, s.e_out, dim, fe, stream)
+      guard ed is Ok(_) else { return Err(Unsupported("m5 expert down failed")) }
       let sc0 = launch(km.scale, [s.e_out, s.acc, dim.to_uint64(), f32p(wj)],
                          grid_for(dim, block), block.reinterpret_as_uint(), stream)
       guard sc0 is Ok(_) else { return Err(Unsupported("m5 expert scale failed")) }
+    } else if w.down_exps.ggml_type == 14 {
+      let eda = launch_fused_gemv_scaled_add(kn.fq6k_scaled_add, a_down,
+                                               s.e_act, s.acc, dim, fe, wj,
+                                               stream)
+      guard eda is Ok(_) else {
+        return Err(Unsupported("m5 expert scaled-add down failed"))
+      }
     } else {
+      let ed = launch_fused_gemv(kde, a_down, s.e_act, s.e_out, dim, fe, stream)
+      guard ed is Ok(_) else { return Err(Unsupported("m5 expert down failed")) }
       let adj = launch(km.scale_add, [s.e_out, s.acc, f32p(wj), dim.to_uint64()],
                          grid_for(dim, block), block.reinterpret_as_uint(), stream)
       guard adj is Ok(_) else { return Err(Unsupported("m5 expert accumulate failed")) }
@@ -577,7 +599,7 @@ pub fn m5_target_gpu_build(gguf_path : String, kv_cap : Int,
       let q_dim = nh * hd
       let kv_dim = nkv * hd
       let half = hd / 2
-      let staging_bytes = 268435456 // 256 MiB > output.weight 209 MiB
+      let staging_bytes = 234881024 // 224 MiB > output.weight 209 MiB
       let staging = match pinned_alloc(staging_bytes.to_int64(), 0U,
                                        FixedArray::make(1, 0UL)) {
         Ok(x) => x
@@ -692,10 +714,10 @@ pub fn m5_target_gpu_build(gguf_path : String, kv_cap : Int,
         kvks.push(kk)
         kvvs.push(vv)
       }
-      // attach background reader sized for max expert slice (aligned 64K)
+      // background reader slot geometry (attached after the staging buffer
+      // is released so peak pinned host memory is not staging + ring at once)
       let slot_b = ((max_slice + 65535) / 65536 * 65536)
       let slot_b = if slot_b < 131072 { 131072 } else { slot_b }
-      ignore(plane_attach_reader(plane, gguf_path, 64, slot_b))
       let hA = match m5_alloc_zero(dim, stream) { Ok(x)=>x; Err(e)=>return Err(e) }
       let hB = match m5_alloc_zero(dim, stream) { Ok(x)=>x; Err(e)=>return Err(e) }
       let ffn_buf = match m5_alloc_zero(dim, stream) { Ok(x)=>x; Err(e)=>return Err(e) }
@@ -732,6 +754,10 @@ pub fn m5_target_gpu_build(gguf_path : String, kv_cap : Int,
       let hl_i2 = match hl_alloc(1024) { Ok(x)=>x; Err(e)=>return Err(e) }
       let hl_result = match hl_alloc(1) { Ok(x)=>x; Err(e)=>return Err(e) }
       ignore(pinned_release(staging))
+      // 256 pinned slots cover the largest per-layer expert union (~237
+      // slices at B=8) so a layer can be prefetched without mid-layer sync;
+      // 4 reader workers overlap NVMe/page-cache reads with compute.
+      ignore(plane_attach_reader_n(plane, gguf_path, 256, slot_b, 4))
       // dynamic expert cache budget from real free VRAM
       let gf = FixedArray::make(1, 0UL)
       let gt = FixedArray::make(1, 0UL)
@@ -739,8 +765,10 @@ pub fn m5_target_gpu_build(gguf_path : String, kv_cap : Int,
       let pool =
         if grc == 0 {
           let free64 = gf[0].reinterpret_as_int64()
-          let avail = if free64 > 536870912L { free64 - 536870912L } else { 0L }
-          if avail > 4200000000L { 4200000000L } else { avail }
+          // Keep 768 MiB of headroom for the desktop/WDDM; the expert cache
+          // cap is 5.2 GB (was 4.2 GB) so 8 GB cards use the leftover VRAM.
+          let avail = if free64 > 805306368L { free64 - 805306368L } else { 0L }
+          if avail > 5600000000L { 5600000000L } else { avail }
         } else { 1200000000L }
       plane_set_tier1_budget(plane, pool)
       Ok({ m: m, path: gguf_path, kn: kn, plane: plane, asc: asc, msc: msc,
@@ -1032,20 +1060,37 @@ fn m5_moe_ffn_batch_dev(f : M5TargetDev, lw : M5LayerDev,
       if selected {
         let xb = ptr_off(f.batch_xn, b * dim)
         let ob = ptr_off(out_batch, b * dim)
-        let eg = launch_fused_gemv(kge, a_gate, xb, s.e_gate, fe, dim, stream)
-        let eu = launch_fused_gemv(kue, a_up, xb, s.e_up, fe, dim, stream)
-        guard eg is Ok(_) && eu is Ok(_) else {
-          return Err(Unsupported("m5 batch expert gate/up failed"))
+        if w.gate_exps.ggml_type == 12 && w.up_exps.ggml_type == 12 {
+          let ggu = launch_fused_gemv_dual(f.kn.fq4k_dual, a_gate, a_up, xb,
+                                             s.e_gate, s.e_up, fe, dim, stream)
+          guard ggu is Ok(_) else {
+            return Err(Unsupported("m5 batch expert gate/up dual failed"))
+          }
+        } else {
+          let eg = launch_fused_gemv(kge, a_gate, xb, s.e_gate, fe, dim, stream)
+          let eu = launch_fused_gemv(kue, a_up, xb, s.e_up, fe, dim, stream)
+          guard eg is Ok(_) && eu is Ok(_) else {
+            return Err(Unsupported("m5 batch expert gate/up failed"))
+          }
         }
         let es = launch(km.silu_mul, [s.e_gate, s.e_up, s.e_act, fe.to_uint64()],
                           grid_for(fe, block), block.reinterpret_as_uint(), stream)
         guard es is Ok(_) else { return Err(Unsupported("m5 batch expert silu failed")) }
-        let ed = launch_fused_gemv(kde, a_down, s.e_act, s.e_out, dim, fe, stream)
-        guard ed is Ok(_) else { return Err(Unsupported("m5 batch expert down failed")) }
-        let sc = launch(km.scale_add, [s.e_out, ob, f32p(wj), dim.to_uint64()],
-                          grid_for(dim, block), block.reinterpret_as_uint(), stream)
-        guard sc is Ok(_) else {
-          return Err(Unsupported("m5 batch expert accumulate failed"))
+        if w.down_exps.ggml_type == 14 {
+          let eda = launch_fused_gemv_scaled_add(f.kn.fq6k_scaled_add,
+                                                  a_down, s.e_act, ob, dim, fe,
+                                                  wj, stream)
+          guard eda is Ok(_) else {
+            return Err(Unsupported("m5 batch expert scaled-add down failed"))
+          }
+        } else {
+          let ed = launch_fused_gemv(kde, a_down, s.e_act, s.e_out, dim, fe, stream)
+          guard ed is Ok(_) else { return Err(Unsupported("m5 batch expert down failed")) }
+          let sc = launch(km.scale_add, [s.e_out, ob, f32p(wj), dim.to_uint64()],
+                            grid_for(dim, block), block.reinterpret_as_uint(), stream)
+          guard sc is Ok(_) else {
+            return Err(Unsupported("m5 batch expert accumulate failed"))
+          }
         }
       }
     }
@@ -1214,6 +1259,11 @@ pub fn m5_target_forward_batch(f : M5TargetDev, toks : Array[Int],
     out.push(tok)
   }
   Ok(out)
+}
+
+///| WeightPlane residency/reuse counters for the target model (diagnostics).
+pub fn m5_target_plane_stats(f : M5TargetDev) -> String {
+  plane_stats(f.plane)
 }
 
 ///| Free target device buffers/plane/scratch.

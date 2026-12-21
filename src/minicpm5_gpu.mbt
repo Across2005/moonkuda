@@ -26,6 +26,7 @@ pub fn run_minicpm5_gpu(gidx_path : String, prompt : Array[Int],
       println("M5GPU TOKENS: \{@debug.to_string(toks)}")
       println("M5GPU TIMING: build_ms=\{t1 - t0} gen_ms=\{t2 - t1} " +
               "tokens=\{toks.length()}")
+      println("M5GPU PLANE: " + @engine.m5_target_plane_stats(f))
       @engine.m5_target_free(f)
       println("M5GPU: PASS")
       true
@@ -77,6 +78,11 @@ pub fn run_minicpm5_dspark_gpu_mode(target_gidx : String, draft_gidx : String,
     }
   }
   let t1 = @ffi.moonku_time_ms()
+  let gf = FixedArray::make(1, 0UL)
+  let gt = FixedArray::make(1, 0UL)
+  let fr_build = if @engine.mem_get_info(gf, gt) == 0 {
+    "free=\{gf[0].reinterpret_as_int64() / 1048576L}MiB total=\{gt[0].reinterpret_as_int64() / 1048576L}MiB"
+  } else { "unavailable" }
   let res = if use_batch {
     @engine.m5_dspark_gpu_generate_batch(f, prompt, max_new_tokens, p_min)
   } else {
@@ -92,6 +98,8 @@ pub fn run_minicpm5_dspark_gpu_mode(target_gidx : String, draft_gidx : String,
         " target_forwards=\{r.target_forwards} build_ms=\{t1 - t0}" +
         " gen_ms=\{t2 - t1}",
       )
+      println("M5DSPARKGPU VRAM: after_build free=\{fr_build}")
+      println("M5DSPARKGPU PLANE: " + @engine.m5_dspark_gpu_plane_stats(f))
       @engine.m5_dspark_gpu_free(f)
       println("M5DSPARKGPU: PASS")
       true

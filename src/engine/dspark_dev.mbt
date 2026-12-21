@@ -40,7 +40,6 @@ pub struct M5DSparkGpu {
   fc : UInt64
   enc_norm : UInt64
   out_norm : UInt64
-  markov_w1 : UInt64
   markov_w2 : UInt64
   markov_w1_off : Int64
   markov_w1_type : Int
@@ -53,7 +52,6 @@ pub struct M5DSparkGpu {
   dkv_k : Array[UInt64]
   dkv_v : Array[UInt64]
   dasc : M5AttnScratch
-  ddsc : HyDenseScratch
   dhA : UInt64
   dhB : UInt64
   dhidden : UInt64
@@ -63,6 +61,7 @@ pub struct M5DSparkGpu {
   mbias : UInt64
   mcol : UInt64
   mvec : UInt64
+  mvec_pin : UInt64
   vf : UInt64
   bxn : UInt64
   bk : UInt64
@@ -164,7 +163,7 @@ pub fn m5_dspark_gpu_build(target_path : String, draft_path : String,
   }
   let feat_dim = target_layers.length() * target.dim
   // upload draft tensors (all Tier 0 resident)
-  let staging_bytes = 134217728 // 128 MiB (largest draft tensor 66.8 MB)
+  let staging_bytes = 75497472 // 72 MiB > largest uploaded draft tensor 66.8 MB
   let staging = match pinned_alloc(staging_bytes.to_int64(), 0U,
                                    FixedArray::make(1, 0UL)) {
     Ok(x) => x
@@ -177,7 +176,8 @@ pub fn m5_dspark_gpu_build(target_path : String, draft_path : String,
   let fcu = match up(draft_m, "fc.weight") { Ok(x)=>x; Err(e)=>return Err(e) }
   let enc_norm = match up(draft_m, "enc.output_norm.weight") { Ok(x)=>x; Err(e)=>return Err(e) }
   let out_norm = match up(draft_m, "output_norm.weight") { Ok(x)=>x; Err(e)=>return Err(e) }
-  let mw1 = match up(draft_m, "markov_w1.weight") { Ok(x)=>x; Err(e)=>return Err(e) }
+  // markov_w1 stays on disk: only one 256-value row (512 B BF16) is needed
+  // per proposal slot, dequantized on the host and copied into f.mvec.
   let mw2 = match up(draft_m, "markov_w2.weight") { Ok(x)=>x; Err(e)=>return Err(e) }
   let mw1_t = match gguf_tensor(draft_m, "markov_w1.weight") {
     Some(t) => t
@@ -247,7 +247,6 @@ pub fn m5_dspark_gpu_build(target_path : String, draft_path : String,
     Ok(_) => ()
     Err(e) => return Err(e)
   }
-  let ddsc = match hy_dense_scratch_alloc(dim, ff) { Ok(x)=>x; Err(e)=>return Err(e) }
   let dkv_k : Array[UInt64] = []
   let dkv_v : Array[UInt64] = []
   for _ in 0..<dl {
@@ -266,6 +265,10 @@ pub fn m5_dspark_gpu_build(target_path : String, draft_path : String,
   let mbias = match m5_alloc_zero(target.vocab, stream) { Ok(x)=>x; Err(e)=>return Err(e) }
   let mcol = match m5_alloc_zero(target.vocab, stream) { Ok(x)=>x; Err(e)=>return Err(e) }
   let mvec = match m5_alloc_zero(markov_rank, stream) { Ok(x)=>x; Err(e)=>return Err(e) }
+  let mvec_pin = match pinned_alloc((markov_rank * 4).to_int64(), 0U,
+                                    FixedArray::make(1, 0UL)) {
+    Ok(x)=>x; Err(e)=>return Err(e)
+  }
   let vf = match m5_alloc_zero((block_size + 1) * feat_dim, stream) {
     Ok(x)=>x; Err(e)=>return Err(e)
   }
@@ -286,21 +289,23 @@ pub fn m5_dspark_gpu_build(target_path : String, draft_path : String,
   let gt = FixedArray::make(1, 0UL)
   if mem_get_info(gf, gt) == 0 {
     let free64 = gf[0].reinterpret_as_int64()
-    let avail = if free64 > 536870912L { free64 - 536870912L } else { 0L }
-    let pool = if avail > 4200000000L { 4200000000L } else { avail }
+    // Keep 768 MiB of headroom for the desktop/WDDM and use the rest of the
+    // free VRAM for the target expert cache (was capped at 4.2 GB).
+    let avail = if free64 > 805306368L { free64 - 805306368L } else { 0L }
+    let pool = if avail > 5600000000L { 5600000000L } else { avail }
     plane_set_tier1_budget(target.plane, pool)
   }
   Ok({
     target: target, draft_m: draft_m, draft_path: draft_path,
     fc: fcu.0, enc_norm: enc_norm.0, out_norm: out_norm.0,
-    markov_w1: mw1.0, markov_w2: mw2.0,
+    markov_w2: mw2.0,
     markov_w1_off: tensor_file_offset(draft_m, mw1_t),
     markov_w1_type: tensor_ggml_type(mw1_t),
     markov_w1_row_bytes: mw1_row_bytes, markov_rank: markov_rank,
     conf_w: conf_w, conf_b: conf_b, has_conf: has_conf, dlayers: dlayers,
-    dkv_k: dkv_k, dkv_v: dkv_v, dasc: dasc, ddsc: ddsc,
+    dkv_k: dkv_k, dkv_v: dkv_v, dasc: dasc,
     dhA: dhA, dhB: dhB, dhidden: dhidden, qbuf: qbuf, enc: enc, enc2: enc2,
-    mbias: mbias, mcol: mcol, mvec: mvec, vf: vf,
+    mbias: mbias, mcol: mcol, mvec: mvec, mvec_pin: mvec_pin, vf: vf,
     bxn: bxn, bk: bk, bv: bv, battn: battn, bproj: bproj,
     bgate: bgate, bup: bup, bact: bact, dscore: dscore, dprob: dprob,
     block_size: block_size, mask_token_id: mask_token_id,
@@ -482,8 +487,7 @@ fn m5_dspark_gpu_propose(f : M5DSparkGpu, start_pos : Int, anchor : Int,
     Err(e) => return Err(e)
   }
   let stream = f.target.stream
-  let kn = f.target.kn
-  let km = kn.km
+  let km = f.target.kn.km
   let vocab = f.target.vocab
   let want = if max_drafts < f.block_size { max_drafts } else { f.block_size }
   let ko = match m5_kernel_for(km, f.target.output_t) { Ok(k)=>k; Err(e)=>return Err(e) }
@@ -497,14 +501,17 @@ fn m5_dspark_gpu_propose(f : M5DSparkGpu, start_pos : Int, anchor : Int,
     FixedArray::make(1, (0.0 : Float))
   }
   for i in 0..<want {
+    // One host dequant per slot feeds both the confidence head and (via a
+    // 512 B pinned upload) the markov_w2 GEMV; the full 66.8 MB markov_w1
+    // tensor is no longer uploaded to device memory.
+    let mrow = match m5_host_dequant_row(f.draft_path, f.markov_w1_off,
+                                          f.markov_w1_type, prev,
+                                          f.markov_w1_row_bytes,
+                                          f.markov_rank) {
+      Some(x) => x
+      None => return Err(Unsupported("markov_w1 host row failed"))
+    }
     if use_conf {
-      let mrow = match m5_host_dequant_row(f.draft_path, f.markov_w1_off,
-                                            f.markov_w1_type, prev,
-                                            f.markov_w1_row_bytes,
-                                            f.markov_rank) {
-        Some(x) => x
-        None => return Err(Unsupported("markov_w1 host row failed"))
-      }
       let mut dot : Float = f.conf_b
       for j in 0..<f.dim { dot = dot + hbuf[i * f.dim + j] * f.conf_w[j] }
       for j in 0..<f.markov_rank {
@@ -512,14 +519,17 @@ fn m5_dspark_gpu_propose(f : M5DSparkGpu, start_pos : Int, anchor : Int,
       }
       if m5_sigmoid_f(dot) < p_min { break }
     }
+    if pinned_write_f32(f.mvec_pin, mrow, (f.markov_rank * 4).to_int64()) != 0 {
+      return Err(Unsupported("markov row pinned write failed"))
+    }
+    if pinned_h2d_async(f.mvec_pin, f.mvec,
+                        (f.markov_rank * 4).to_int64(), stream) != 0 {
+      return Err(Unsupported("markov row H2D failed"))
+    }
     let hid = ptr_off(f.dhidden, i * f.dim)
     let gl = launch_fused_gemv(ko, f.target.output_w, hid, f.target.logits,
                                  vocab, f.dim, stream)
     guard gl is Ok(_) else { return Err(Unsupported("draft lmhead gemv failed")) }
-    let gm = launch(kn.embed_bf16, [f.markov_w1, f.mvec, prev.to_uint64(),
-                                       f.markov_rank.to_uint64()],
-                      1U, 256U, stream)
-    guard gm is Ok(_) else { return Err(Unsupported("draft markov w1 row failed")) }
     let gb = launch_fused_gemv(km.fbf16, f.markov_w2, f.mvec, f.mbias,
                                  vocab, f.markov_rank, stream)
     guard gb is Ok(_) else { return Err(Unsupported("draft markov w2 gemv failed")) }
@@ -788,6 +798,11 @@ pub fn m5_dspark_gpu_generate_batch(f : M5DSparkGpu, prompt : Array[Int],
   m5_dspark_gpu_generate_impl(f, prompt, max_new, p_min, true)
 }
 
+///| WeightPlane residency/reuse counters for the combined context.
+pub fn m5_dspark_gpu_plane_stats(f : M5DSparkGpu) -> String {
+  plane_stats(f.target.plane)
+}
+
 ///| Free GPU DSpark context (target + draft).
 pub fn m5_dspark_gpu_free(f : M5DSparkGpu) -> Unit {
   if f.freed { return }
@@ -801,6 +816,6 @@ pub fn m5_dspark_gpu_free(f : M5DSparkGpu) -> Unit {
             f.bproj, f.bgate, f.bup, f.bact, f.dscore, f.dprob] {
     ignore(dev_free(d))
   }
+  ignore(pinned_release(f.mvec_pin))
   m5_attn_scratch_free(f.dasc)
-  hy_dense_scratch_free(f.ddsc)
 }

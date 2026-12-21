@@ -1,0 +1,159 @@
+# L44 GPU storage footprint audit + reader/cache/expert optimizations (2026-12-21)
+
+Environment: Windows / i7-14650HX / RAM 15.7 GB / RTX 5060 Laptop 8 GB
+(total reported 8,123 MiB) / E: NVMe, native debug build,
+`MiniCPM5-15B-A2.5B-Q4_K_M.gguf` 9,115,883,936 B + DSpark draft
+862,445,472 B, prompt `608,4894,304,6918,357`, default `p_min=0.7,
+batch=1`.
+
+## 1. Repository / disk storage footprint
+
+Measured with a walk of `E:/A3.8/release/moonkuda`:
+
+| Area | Size | Files | Notes |
+| --- | ---: | ---: | --- |
+| Total worktree | 105.65 GB (98.4 GiB) | 2,118 | |
+| `models/` | 85.3 GiB | 62 | gitignored `/models/` |
+| `docs/` | 13.05 GiB | 232 | almost all is gitignored ignored weight blobs under `docs/evidence/moonkuda/weights/` |
+| `_build/` | 69.6 MiB | 315 | gitignored build cache |
+| `src/` | 1.7 MiB | 141 | |
+| `.git/` | 4.6 MiB | 1,315 | tracked repo remains small |
+| `ffi/ tools/ tests/` | 0.6 MiB | 45 | |
+
+Largest files (all gitignored, not in git history):
+
+- `models/moe/hy-mt3-30b-a3b-q4km.gguf` 18,599 MiB
+- `models/candidates/Nanbeige4.3-3B/nanbeige43-3b-full.bin` 15,906 MiB
+- `models/moe/qwen4-35b-a3b-iq1s-0000{1,2}-of-00002.gguf` 10,987 + 9,300 MiB
+- `models/candidates/MiniCPM5-15B-A2.5B/MiniCPM5-15B-A2.5B-Q4_K_M.gguf` 8,694 MiB
+  (+ DSpark draft 822.5 MiB)
+- `models/candidates/Sage-Decision-1.5-2B/sage-decision-1.5-2b-full.bin` 7,179 MiB
+- `docs/evidence/moonkuda/weights/qwen2b-full.bin` 7,179 MiB
+- `docs/evidence/moonkuda/weights/gemma4moe-layer0.bin` 3,106 MiB
+- `docs/evidence/moonkuda/weights/qwen08b-full.bin` 2,870 MiB
+- `docs/evidence/moonkuda/weights/gemma4moe.bin` 201 MiB
+
+Tracked source/evidence text is only a few MiB; the 98+ GiB are local
+model/evidence weight files. The three large `docs/evidence/moonkuda/weights`
+blobs (~13.0 GiB) are regenerable from `tools/export_*` scripts and can be
+deleted if disk pressure matters (not deleted here because local CLI examples
+reference them).
+
+## 2. Runtime storage footprint (MiniCPM5 target / DSpark GPU, 8 GB card)
+
+Before this change:
+
+- VRAM weights (Tier 0): target static ~754 MB (attention 415 MB, layer-0 dense
+  32.6 MB, MoE static/router/shared 86.7 MB, output.weight Q6_K 219.3 MB) +
+  draft ~862 MB (all 62 tensors uploaded) = ~1.62 GB.
+- Scratch/KV/batch: ~20 MB (target KV 7.3 MB, draft KV 1.3 MB, batch buffers
+  incl. `batch_vocab` 4.18 MB, argmax/logits/scratch).
+- Target expert Tier1 cache budget: 4.2 GB cap; measured DSpark run filled
+  4.199 GB, hits1=22887 misses=7821 evictions=1218; 1218 device-free /
+  re-alloc cycles during one 32-token generation. Target-only run: 4.200 GB,
+  hits1=39369 misses=7287 evictions=685.
+- Host pinned: reader ring 64 × 884,736 B = 54.0 MiB (64 separate
+  `cuMemHostAlloc` calls); build staging target 256 MiB + draft 128 MiB
+  (sequential; target staging overlapped reader attach).
+- After build free VRAM measured 5,355 MiB (5.25 GiB), i.e. 1.16 GiB left
+  unused beyond the 4.2 GB cap + 512 MiB reserve.
+
+After this change:
+
+- Draft Tier-0 upload drops `markov_w1.weight` (66,846,720 B): only one
+  256-value host-dequantized row is uploaded per proposal slot (512 B into
+  `f.mvec`), so draft VRAM is ~796 MB (−66.8 MB). Unused draft `ddsc`
+  scratch (~0.15 MB) is no longer allocated.
+- Expert Tier1 budget re-derived after uploads: reserve 768 MiB for
+  desktop/WDDM, cap raised 4.2 → 5.2 GB; DSpark measured budget 4,876,926,976 B
+  (4.54 GiB) and filled 4,852,580,352 B with **evictions=0**;
+  target-only filled 4,601,438,208 B / 5.6 GB budget, evictions=0.
+- Background reader: 256 pre-pinned slots (single `cuMemHostAlloc` of
+  216.0 MiB, sliced per slot) + 4 worker threads; covers the largest observed
+  per-layer expert union (~237 slices at B=8) so a layer can prefetch without
+  mid-layer sync/reclaim. (Host pinned trade-off: +162 MiB; host RAM is 15.7 GB.)
+- Peak pinned during build reduced by releasing the 224 MiB (was 256 MiB)
+  target staging before attaching the reader ring, and shrinking draft
+  staging 128 → 72 MiB (largest uploaded draft tensor 66.8 MB).
+- Runtime weights after change: target 754 MB + draft ~796 MB = ~1.55 GB;
+  non-weight VRAM ~20 MB; Tier1 cache up to ~4.54 GiB; measured 768 MiB free
+  VRAM headroom retained after build.
+
+## 3. Changes
+
+- `ffi/moonkuda_stub.c`
+  - reader `MKR_MAXSLOT` 64 → 256, job ring 256 → 1024;
+  - one pinned allocation (`bigbuf`) sliced into slots instead of one
+    `cuMemHostAlloc` per slot (build init faster, enables 256 slots).
+- `src/engine/plane_dev.mbt`
+  - `plane_attach_reader_n(p, path, nslots, slot_bytes, nworkers)`;
+    existing `plane_attach_reader` forwards with 2 workers.
+- `src/engine/minicpm5_dev.mbt`
+  - attaches 256 reader slots with 4 workers;
+  - Tier1 budget reserve 768 MiB, cap 5.2 GB (target and draft-after-upload);
+  - staging buffers 224 MiB target / 72 MiB draft; reader attached after
+    staging release;
+  - new expert kernels `gemv_q4k_dual` (gate+up in one launch with shared x)
+    and `gemv_q6k_scaled_add` (down + scale + accumulate in one launch) used
+    in both sequential MoE FFN and batch MoE FFN (fallback to the previous
+    separate kernels for other quant type combinations);
+  - diagnostics: `m5_target_plane_stats`.
+- `src/engine/dspark_dev.mbt`
+  - `markov_w1` not uploaded; host dequant row reused for confidence and
+    copied into `f.mvec` through a 1 KiB pinned buffer; removed `embed_bf16`
+    dependency; removed unused `ddsc` scratch;
+  - Tier1 budget same new formula; diagnostics `m5_dspark_gpu_plane_stats`.
+- `src/engine/m5_expert_ptx.mbt` (new): `PTX_GEMV_Q4K_DUAL`,
+  `PTX_GEMV_Q6K_SCALED_ADD`.
+- `src/engine/op_layer.mbt`: `launch_fused_gemv_dual`,
+  `launch_fused_gemv_scaled_add`.
+- `src/minicpm5_gpu.mbt`: prints `M5GPU PLANE:`, `M5DSPARKGPU VRAM:` and
+  `M5DSPARKGPU PLANE:` diagnostics with build/gen timings.
+
+## 4. Correctness
+
+Greedy outputs remain token-identical to target-only `m5gpu` in all audited
+runs (32 tokens, 8 tokens, 12-token prompt + 4 tokens; batch=1 and sequential
+batch=0), including the host-markov-row upload path and both fused expert
+kernels. `proposals=11 accepted_draft=20 target_forwards=38` unchanged for
+32-token p_min=0.7. Fused expert kernels preserve the original lane stride,
+shuffle reduction order, and scale-then-add association, so the GEMM results
+are bit-identical; the earlier fused attention association note remains.
+
+## 5. Benchmarks (same-session A/B, native debug, gen_ms)
+
+Immediately before this round (commit c8b7472, same session): target `m5gpu`
+32-token 6,016 ms, DSpark 32-token 4,188 ms (draft 221 / verify 3,186 /
+other 781), DSpark plane hits1=22,887 misses=7,821 evictions=1,218.
+
+Intermediate after reader/tier1/markov changes (before expert kernel fusion):
+target 4,797 / 4,718 ms; DSpark 3,734 / 3,828 ms (draft 250 / verify
+2,859–2,921), evictions=0, build_ms 1,375–1,437 (was ~1,640).
+
+Final after expert kernel fusion + staging/reader ordering:
+
+| Run | pure target `m5gpu` | DSpark GPU | Result |
+| --- | ---: | ---: | --- |
+| 32 new tokens (p5) | 4,266 / 4,391 ms | 3,375 / 3,359 ms (draft 187–203 / verify 2,578–2,594 / other 578) | **~21–24% faster**, tokens identical |
+| 8 new tokens (p5) | 1,813 ms | 1,484 ms (short path) | ~18% faster |
+| 12-token prompt + 4 | 2,046 ms | 1,438 ms (short path) | ~30% faster |
+
+Build time: DSpark 1,375 ms (was 1,640–1,755 ms), target-only 781–844 ms
+(was ~875–1,000 ms). Plane counters for 32-token DSpark:
+`tier1=4,852,580,352/4,876,926,976B hits1=23073 misses=7635 evictions=0`
+(target-only `tier1=4,601,438,208/5,600,000,000B hits1=39417 misses=7239
+evictions=0`); VRAM after build free=5,419 MiB / total 8,123 MiB.
+
+Comparison to commit c8b7472 final numbers: DSpark 32-token absolute
+generation dropped from 3,359–3,375 ms (this round final) vs 4,609–4,719 ms
+(previous commit, same machine but different thermal state), and the
+same-session DSpark-vs-target advantage rose from ~11–21% to ~21–24% on
+32 tokens (and 18–30% on short/12+4 runs).
+
+## 6. Verification
+
+- `moon check --target native --deny-warn`: PASS.
+- `moon build --target native`: PASS.
+- `python tools/check_l42_rules.py`: PASS.
+- `moon test --target native --no-parallelize`: PASS — `Total tests: 174,
+  passed: 174, failed: 0` (three F:-drive block tests skip as expected).

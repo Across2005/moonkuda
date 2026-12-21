@@ -354,15 +354,23 @@ Q4_K/Q6_K/BF16 GEMV（≤8 token 权重跨 token 复用，`M5_BATCH_MAX=8`）、
 draft 块批量 BF16 投影与融合非因果注意力、槽位前置信度早停（省去被截断
 槽位的 LM head/argmax），并为 `max_new<=8` 短生成加入批量 prompt prefill
 + 纯 target 贪心快路径（跳过 draft）；自适应验证（尾部切顺序 early-stop）
-实测更慢已移除。同会话 A/B（native debug）：32-token DSpark 4.61–4.72 s
-vs 纯 target 5.28–5.83 s（快约 11–21%，输出逐 token 一致）；12-token
-prompt + 4 新 token 2.03–2.17 s vs 2.34–2.45 s；8-token 2.06 s vs
-2.44 s；12-token prompt prefill 1.53 s vs 1.94 s。当前仍仅贪心验证
+实测更慢已移除。随后做存储/缓存审计与优化：draft `markov_w1`（66.8 MB）
+移出显存，改为每槽位 host 反量化后上传 512 B 行到 `mvec`；expert Tier1
+预算由 4.2 GB 上限改为保留 768 MiB 后上限 5.2 GB（32-token DSpark 实测
+tier1=4.85 GB、evictions 1218→0）；后台 reader 由 64 槽/2 worker/64 次
+pinned 分配改为 256 槽/4 worker/单次 216 MiB pinned 分配（覆盖最大同层
+专家并集，避免层内 sync）；target/draft staging 256+128→224+72 MiB；
+MoE expert 新增 `gemv_q4k_dual`（gate+up 1 launch）与
+`gemv_q6k_scaled_add`（down+scale+accumulate 1 launch）。同会话 A/B
+（native debug）：32-token DSpark 3.36–3.38 s vs 纯 target 4.27–4.39 s
+（快约 21–24%，输出逐 token 一致）；12-token prompt + 4 新 token 1.44 s
+vs 2.05 s；8-token 1.48 s vs 1.81 s；build 1.64→1.38 s。当前仍仅贪心验证
 （无概率拒绝采样/置信度调度器/服务接入）。详见
 `docs/evidence/l44-minicpm5-dspark-deploy-2026-12-19.log`、
 `docs/evidence/l44-minicpm5-dspark-spec-2026-12-19.log`、
 `docs/evidence/l44-minicpm5-dspark-gpu-2026-12-19.log`、
 `docs/evidence/l44-minicpm5-dspark-gpu-early-stop-2026-12-19.log`、
 `docs/evidence/l44-minicpm5-dspark-gpu-batch-2026-12-19.log` 与
-`docs/evidence/l44-minicpm5-dspark-gpu-fused-2026-12-21.log`；
+`docs/evidence/l44-minicpm5-dspark-gpu-fused-2026-12-21.log` 与
+`docs/evidence/l44-minicpm5-gpu-storage-reader-2026-12-21.log`；
 研究对齐记录见 `docs/evidence/minicpm5-dspark-research-2026-12-19.md`。

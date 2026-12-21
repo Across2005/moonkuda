@@ -586,11 +586,18 @@ pub fn slot_ring_free_count(r : SlotRing) -> Int {
 ///| by two C threads. On init failure the plane keeps the old behaviour.
 pub fn plane_attach_reader(p : WeightPlane, path : String, nslots : Int,
                             slot_bytes : Int) -> Bool {
+  plane_attach_reader_n(p, path, nslots, slot_bytes, 2)
+}
+
+///| Reader variant with an explicit worker thread count (NVMe prefetch).
+pub fn plane_attach_reader_n(p : WeightPlane, path : String, nslots : Int,
+                              slot_bytes : Int, nworkers : Int) -> Bool {
   if p.reader != 0L { return true }
   let pb = FixedArray::make(path.length(), (0 : Byte))
   for i in 0..<path.length() { pb[i] = path[i].to_byte() }
   let ptrs = FixedArray::make(nslots, 0UL) // slot base addrs; live queries use moonku_reader_ptr
-  let h = @ffi.moonku_reader_init(pb, path.length(), nslots, slot_bytes, ptrs)
+  let h = @ffi.moonku_reader_init_n(pb, path.length(), nslots, slot_bytes,
+                                     nworkers, ptrs)
   if h <= 0L { return false }
   p.reader = h
   p.r_slot_off = Array::make(nslots, 0L)

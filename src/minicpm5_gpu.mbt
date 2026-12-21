@@ -42,6 +42,14 @@ pub fn run_minicpm5_gpu(gidx_path : String, prompt : Array[Int],
 pub fn run_minicpm5_dspark_gpu(target_gidx : String, draft_gidx : String,
                               prompt : Array[Int], max_new_tokens : Int,
                               p_min : Float) -> Bool {
+  run_minicpm5_dspark_gpu_mode(target_gidx, draft_gidx, prompt,
+                               max_new_tokens, p_min, false)
+}
+
+///| Same runner with explicit batch-verification switch.
+pub fn run_minicpm5_dspark_gpu_mode(target_gidx : String, draft_gidx : String,
+                                   prompt : Array[Int], max_new_tokens : Int,
+                                   p_min : Float, use_batch : Bool) -> Bool {
   println("=== MoonKUDA MiniCPM5 + DSpark GPU speculative decode ===")
   let ts = match load_gguf_direct(target_gidx) {
     Some(s) => s
@@ -69,7 +77,11 @@ pub fn run_minicpm5_dspark_gpu(target_gidx : String, draft_gidx : String,
     }
   }
   let t1 = @ffi.moonku_time_ms()
-  let res = @engine.m5_dspark_gpu_generate(f, prompt, max_new_tokens, p_min)
+  let res = if use_batch {
+    @engine.m5_dspark_gpu_generate_batch(f, prompt, max_new_tokens, p_min)
+  } else {
+    @engine.m5_dspark_gpu_generate(f, prompt, max_new_tokens, p_min)
+  }
   let t2 = @ffi.moonku_time_ms()
   match res {
     Ok(r) => {

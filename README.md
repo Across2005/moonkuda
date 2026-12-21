@@ -384,13 +384,14 @@ python tools/export_gguf_weights.py \
   docs/evidence/moonkuda/weights/minicpm5-moe.gidx \
   docs/evidence/moonkuda/weights/minicpm5-dspark.gidx 608,4894,304,6918,357 4
 # 期望：M5DSPARK: PASS；tokens=[8181,350,220,608] 与无 draft 的 m5prompt 一致
-# GPU 原生路径（target + draft 均在设备；draft/上下文 KV/Markov 设备执行）
+# GPU 原生路径（target + draft 均在设备；默认 batch=1 + p_min=0.7）
 ./_build/native/debug/build/src/src.exe m5dsparkgpu \
   docs/evidence/moonkuda/weights/minicpm5-moe.gidx \
-  docs/evidence/moonkuda/weights/minicpm5-dspark.gidx 608,4894,304,6918,357 8
-# 期望：M5DSPARKGPU: PASS；tokens=[8181,350,220,608,4894,304,5505,357]
-#       proposals=3 accepted_draft=3 target_forwards=12（early-stop，gen≈4.1 s）
-#       可选第 6 个参数 p_min（如 0.5）控制置信度前缀截断
+  docs/evidence/moonkuda/weights/minicpm5-dspark.gidx 608,4894,304,6918,357 32
+# 期望：M5DSPARKGPU: PASS；32-token 与 m5gpu 32-token 逐 token 一致
+#       proposals=11 accepted_draft=20 target_forwards=38（gen≈7.7 s）
+# 纯 target m5gpu 32-token 约 8.8–9.1 s；batched DSpark 快约 14%
+# 可选参数 [p_min] [batch]：batch=0 用顺序 early-stop，p_min 控制置信度截断
 # 主机流式 debug 约 13–14 s/token（target），8-token DSpark 471 s；GPU 路径快约 50 倍
 ```
 
@@ -467,7 +468,7 @@ debug 约 0.145 tok/s），与引擎测试中的纯 GPU 设备层循环（93 tok
   `engine_scope=single-full-attention-layer`，不要将其等同于 CLI 的 GPU 加速前向。
 - qwen4exp 目前仅支持短窗口 `pos<4`；QSA 长上下文 indexer、服务接线与并发批处理仍是后续 T5 项。
 - Nanbeige4.3-3B 目前只走 CLI `nbfull`/`full` 主机 F32 流式前向（无 GPU kernel、无量化快照、无服务/catalog 接入）；单 token 需流式读取约 27 GB F32 权重，属于正确性冒烟口径。
-- MiniCPM5-15B-A2.5B 提供主机 GIDX 流式（`m5full`/`m5gen`/`m5prompt`/`m5dspark`，本机 debug 目标约 13–14 s/token）与 GPU 原生路径（`m5gpu`/`m5dsparkgpu`：target Tier0 常驻 + WeightPlane 专家流式，draft 与上下文 KV/Markov 链在设备执行；`m5dsparkgpu` 已实现首个不匹配 early-stop 与尾部优化，32-token 生成 11.7–11.9 s vs 纯 target 11.2–11.3 s（都是 36 次 target forward，输出逐 token 一致），仍比纯 target 慢约 3–5%）。顺序单 token 验证的上限是 1 token/forward，尚未实现批量验证；因此 DSpark 目前与 target 基本持平但未实现净加速。仍无 HTTP 服务接入；DSpark 仅贪心验证，无概率拒绝采样/置信度调度器，且 `sample_from_anchor=false` 格式未处理。
+- MiniCPM5-15B-A2.5B 提供主机 GIDX 流式（`m5full`/`m5gen`/`m5prompt`/`m5dspark`，本机 debug 目标约 13–14 s/token）与 GPU 原生路径（`m5gpu`/`m5dsparkgpu`：target Tier0 常驻 + WeightPlane 专家流式，draft 与上下文 KV/Markov 链在设备执行）。`m5dsparkgpu` 已实现批量验证（layer-major，B 个验证位置共享静态权重与并集专家切片加载）+ 批量 prompt prefill + early-stop 顺序回退，默认 `p_min=0.7, batch=1`；32-token 生成 7.67–7.75 s vs 纯 target 8.84–9.13 s（快约 14%，输出逐 token 一致），12-token prompt+4 token 快约 26%，8-token 短生成略慢约 6%。仍无 HTTP 服务接入；DSpark 仅贪心验证，无概率拒绝采样/置信度调度器，且 `sample_from_anchor=false` 格式未处理。
 
 ## CLI 验收入口
 
@@ -495,7 +496,7 @@ debug 约 0.145 tok/s），与引擎测试中的纯 GPU 设备层循环（93 tok
 | `m5prompt <model.gidx> <id1,id2,...> [steps]` | MiniCPM5-15B-A2.5B 主机贪心生成（逗号分隔 prompt token ids） |
 | `m5gpu <target.gidx> <id1,id2,...> [max_new_tokens]` | MiniCPM5-15B-A2.5B GPU 原生前向/贪心生成（Tier0 常驻 + WeightPlane 专家流式） |
 | `m5dspark <target.gidx> <draft.gidx> <id1,id2,...> [max_new_tokens] [p_min]` | MiniCPM5-15B-A2.5B + DSpark 原生主机贪心投机解码（目标层 hidden → draft 7-token 块 → Markov/Confidence → 目标验证） |
-| `m5dsparkgpu <target.gidx> <draft.gidx> <id1,id2,...> [max_new_tokens] [p_min]` | MiniCPM5-15B-A2.5B + DSpark GPU 原生贪心投机解码（target 与 draft 均在设备执行，early-stop 验证，可选置信度阈值 `p_min`） |
+| `m5dsparkgpu <target.gidx> <draft.gidx> <id1,id2,...> [max_new_tokens] [p_min] [batch]` | MiniCPM5-15B-A2.5B + DSpark GPU 原生贪心投机解码（target 与 draft 均在设备执行；默认 `p_min=0.7, batch=1` 批量验证与并集专家共享加载，`batch=0` 为顺序 early-stop 验证） |
 | `wbscan --roots <a;b> --depth <n> --timeout <ms> --cache <file>` | 全盘模型检索：多盘符、限深、限时、结果落缓存 |
 | `bench <snapshot.bin\|gidx> --tokens <n> --rounds <r>` | 完整层生成度量：tokens/s、每 token 权重字节、有效带宽 |
 
@@ -528,6 +529,7 @@ SKIPPED 表示该架构的对应契约尚未定义；引擎不对其下结论，
 | L44 Nanbeige Q8_0 GPU | `export_nanbeige_gguf.py` 导出 Q8_0 GGUF 4,430,832,320 B + GIDX；主机/GPU looped 前向均输出 `[13,13]`；`nbgpu` 自动 22/22 层常驻或强制 17/22 常驻 + 5 层 NVMe 预取；tiny Q8_0 fixture 对拍 `[17,31]`；169/169 | `docs/evidence/l44-nanbeige-q8-gpu-2026-12-19.log` |
 | L44 MiniCPM5-15B-A2.5B / DSpark | Q4_K_M 9,115,883,936 B + DSpark draft 862,445,472 B；`ginfo`/`specdump` PASS；`m5full` 28 层 12.8 s + LM head 1.7 s；`m5prompt` `The capital of France is` → ` Paris.\n\nThe`；`selfcheck` C1–C5 PASS；DSpark GGUF 62 张量静态校验 PASS；原生 `m5dspark` 目标层 hidden（[1,7,13,19,25]）+ 5 层 draft + Markov/Confidence head + 贪心验证跑通：4-token 输出与无 draft 完全一致（3 proposals/1 accepted/14 target forwards）；8-token 输出 `" Paris.\n\nThe capital of Japan is"`（4 proposals/4 accepted/28 target forwards，连续接受 3 个 draft）；172/172 | `docs/evidence/l44-minicpm5-dspark-deploy-2026-12-19.log`、`docs/evidence/l44-minicpm5-dspark-spec-2026-12-19.log` |
 | L44 MiniCPM5 / DSpark GPU | GPU 原生 target（Tier0 常驻 + WeightPlane 专家流式）+ GPU DSpark；`m5gpu` 4-token 输出 `[8181,350,220,608]`；初版 `m5dsparkgpu` 8-token 输出 `[8181,350,220,608,4894,304,5505,357]`（4 proposals/4 accepted/28 forwards，build 1,594 ms + gen 8,906 ms），逐 cycle 与主机日志完全一致；early-stop 优化后 32-token 与纯 target 都是 36 次 target forward、输出逐 token 一致，gen 11.70–11.94 s vs 纯 target 11.20–11.33 s（仅慢 3–5%，未净加速，需批量验证）；`moon check --deny-warn`/`check_l42_rules`/`moon test --no-parallelize` 全过（172/172） | `docs/evidence/l44-minicpm5-dspark-gpu-2026-12-19.log`、`docs/evidence/l44-minicpm5-dspark-gpu-early-stop-2026-12-19.log` |
+| L44 GPU DSpark 批量验证 | layer-major 批量验证 + 并集专家切片共享加载 + 批量 prompt prefill；默认 `p_min=0.7, batch=1`；32-token 重复 A/B DSpark 7,672–7,750 ms vs 纯 target 8,844–9,125 ms（快约 14%，输出逐 token 一致）；12-token prompt+4 token 快约 26%；8-token 短生成略慢约 6%；p_min 0.2–0.75 输出均一致；`moon check --deny-warn`/`check_l42_rules`/`moon test --no-parallelize` 全过（172/172） | `docs/evidence/l44-minicpm5-dspark-gpu-batch-2026-12-19.log` |
 | 量化融合 GEMV 设备核 | 4 核与 CPU 孪生、ggml 权威实现三方逐位一致（真实 GGUF 块） | `docs/evidence/r1-02-q4k-fix-2026-12-11.log` |
 | 设备带宽基准 | D2D 147.4/137.9 GB/s；pinned H2D 26.4 GB/s（CUDA event 计时） | `docs/evidence/p1-0-reconcile-2026-12-12.log` |
 | 0.8B 权重驻留显存 | 284 张量 800,881,920 B，逐字节回读 0 差异 | `docs/evidence/p1-2-weight-residency-2026-12-12.log` |
@@ -654,6 +656,7 @@ bash tools/run_batch_tests.sh \
 | L44 MiniCPM5 + DSpark 原生投机解码证据 | `docs/evidence/l44-minicpm5-dspark-spec-2026-12-19.log` |
 | L44 MiniCPM5 / DSpark GPU 原生路径证据 | `docs/evidence/l44-minicpm5-dspark-gpu-2026-12-19.log` |
 | L44 GPU DSpark early-stop 验证优化证据 | `docs/evidence/l44-minicpm5-dspark-gpu-early-stop-2026-12-19.log` |
+| L44 GPU DSpark 批量验证与专家共享加载证据 | `docs/evidence/l44-minicpm5-dspark-gpu-batch-2026-12-19.log` |
 | DSpark 开源实现调研与 MoonKUDA 对齐 | `docs/evidence/minicpm5-dspark-research-2026-12-19.md` |
 | ModelScope 候选模型调研（2026-12-18） | `docs/evidence/modelscope-candidates-2026-12-18.md` |
 | Nanbeige4.3-3B 架构与前向 | `docs/evidence/nanbeige-research-2026-12-18.md` |

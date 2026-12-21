@@ -344,11 +344,15 @@ Tier0 常驻 + WeightPlane 专家流式，draft 5 层/上下文 KV/Markov 链设
 28 target forwards，build 1,594 ms + gen 8,906 ms，逐 cycle draft 候选与主机
 日志完全一致。early-stop 验证 + 尾部优化 + draft 上传后重算 target Tier1 预算后，
 32-token 纯 target 与 DSpark 都是 36 次 target forward、输出完全一致，
-gen 11.20–11.33 s vs 11.70–11.94 s（DSpark 仅慢约 3–5%，尚未净加速；顺序单
- token 验证上限为 1 token/forward，净加速需后续批量验证）。当前仍仅贪心验证
+gen 11.20–11.33 s vs 11.70–11.94 s（DSpark 仅慢约 3–5%）。进一步加入
+layer-major 批量验证 + 批量 prompt prefill + 并集专家切片共享加载（默认
+`p_min=0.7, batch=1`）后：32-token 重复 A/B 为 DSpark 7.67–7.75 s vs
+纯 target 8.84–9.13 s（快约 14%，输出逐 token 一致）；12-token prompt +
+4 新 token 快约 26%；8-token 短生成略慢约 6%。当前仍仅贪心验证
 （无概率拒绝采样/置信度调度器/服务接入）。详见
 `docs/evidence/l44-minicpm5-dspark-deploy-2026-12-19.log`、
 `docs/evidence/l44-minicpm5-dspark-spec-2026-12-19.log`、
 `docs/evidence/l44-minicpm5-dspark-gpu-2026-12-19.log` 与
-`docs/evidence/l44-minicpm5-dspark-gpu-early-stop-2026-12-19.log`；
+`docs/evidence/l44-minicpm5-dspark-gpu-early-stop-2026-12-19.log` 与
+`docs/evidence/l44-minicpm5-dspark-gpu-batch-2026-12-19.log`；
 研究对齐记录见 `docs/evidence/minicpm5-dspark-research-2026-12-19.md`。

@@ -1,0 +1,110 @@
+# L44 GPU DSpark batched verification + shared expert loading evidence (2026-12-19)
+
+Environment: Windows / i7-14650HX / RAM 15.7 GB / RTX 5060 Laptop 8 GB /
+E: NVMe, native debug build (`_build/native/debug/build/src/src.exe`),
+prompt ids `608,4894,304,6918,357` ("The capital of France is").
+
+Previous state: early-stop sequential verification reached parity with
+target-only (`target_forwards` == 1/committed token) but no net speedup
+(`l44-minicpm5-dspark-gpu-early-stop-2026-12-19.log`).
+
+## Measurement before implementation
+
+Temporary route dump on a cycle-1 verification block of 8 tokens
+`[8181,35,416,2744,357,280,3060,5545]` (27 MoE layers, top-16):
+- B=1: 432 expert-slice calls, union 432 (1.000)
+- B=2: 864 calls, union 713 (0.825)
+- B=3: 1296 / 903 (0.697)
+- B=4: 1728 / 1128 (0.653)
+- B=5: 2160 / 1257 (0.582)
+- B=6: 2592 / 1372 (0.529)
+- B=7: 3024 / 1489 (0.492)
+- B=8: 3456 / 1578 (0.457), max layer union 79/160 experts
+So a verify block's token-expert accesses reuse unique expert slices ~2.2x
+at B=8. WeightPlane stats over 13 forwards: tier1=4.03 GB/4.20 GB,
+hits1=10497, misses=6351, evictions=0 (62% device-cache hit rate).
+
+## Implementation
+
+- `src/engine/minicpm5_dev.mbt`
+  - `M5TargetDev` adds batch buffers (`max_batch=16`): hidden ping-pong,
+    attention output, FFN output, normalized input, router logits/probs/sel.
+  - `m5_topk_at`: per-row top-k on a flat `[B, n_exp]` router buffer.
+  - `m5_moe_ffn_batch_dev`: batched layer-major MoE.
+    - One `rmsnorm_rows` launch for B rows; B router GEMVs then one
+      `stream_sync` for all tokens (vs B syncs sequentially); one flat
+      sigmoid launch; B bias adds.
+    - Host computes top-k and normalized weights per token; takes the union
+      of selected expert ids per layer (ascending).
+    - Prefetches and fetches each unique expert's gate/up/down slice once per
+      layer into GPU VRAM (WeightPlane Tier1), then runs the expert FFN for
+      every token in the batch that selected it using the same device copy.
+    - Shared expert runs per token into its row; residual add is one flat
+      vector add over `B*dim`.
+  - `m5_target_forward_batch`: consecutive-position target forward.
+    - Token embedding rows uploaded per position; attention runs in position
+      order (target KV writes at `start_pos+b`, causal attention sees prefix).
+    - Capture layers copied per position to
+      `feat_dst + b*feat_dim + ci*dim` (same slot layout as sequential DSpark).
+    - Final norm over B rows in one launch; LM head + argmax per position.
+- `src/engine/dspark_dev.mbt`
+  - `m5_dspark_gpu_generate_impl(..., use_batch)`; public wrappers
+    `m5_dspark_gpu_generate` (sequential early-stop) and
+    `m5_dspark_gpu_generate_batch` (batched).
+  - Batched prompt prefill in chunks of `block_size+1` tokens (capture slots
+    fit `f.vf`); features injected into draft KV per chunk; last position's
+    returned argmax is the initial anchor.
+  - Batched verification returns all `B=n_draft+1` target argmax ids and
+    captures; prefix match selects accepted drafts + correction/reward token;
+    accepted feature rows injected into draft KV exactly as before.
+- `src/minicpm5_gpu.mbt` / `src/main.mbt`
+  - `m5dsparkgpu <target> <draft> <ids> [max_new=8] [p_min=0.7] [batch=1]`
+    now defaults to the optimized batched path with confidence truncation.
+    `batch=0` selects sequential early-stop; engine keeps both APIs.
+
+## Correctness
+
+Token sequences are identical to target-only `m5gpu` (greedy, lossless):
+- 32-token prompt/max_new: identical for batch p_min 0.2/0.3/0.4/0.5/0.6/0.7
+  (and later 0.65/0.7/0.75) and default CLI.
+- 8-token run: identical.
+- 12-token prompt (chunked prompt prefill: 8+4) + max_new=4: identical.
+
+## p_min tuning (batch, 32 tokens, before prompt batching)
+
+| p_min | proposals | accepted | target forwards (positions) | gen ms |
+| ---: | ---: | ---: | ---: | ---: |
+| 0.2 | 9 | 22 | 57 | 10,156 |
+| 0.3 | 10 | 21 | 53 | 9,625 |
+| 0.4 | 10 | 21 | 49 | 9,219 |
+| 0.5 | 10 | 21 | 42 | 8,360 |
+| 0.6 | 11 | 20 | 41 | 8,453 |
+| 0.7 | 11 | 20 | 38 | 7,922 |
+
+After batched prompt prefill, 32-token batch: p_min=0.5 8,140 ms,
+0.65 7,640 ms, 0.7 7,500 ms, 0.75 7,843 ms. p_min=0.7 selected as CLI
+default for the batched path.
+
+## Final benchmark (default CLI = batch + p_min 0.7)
+
+| Run | pure target `m5gpu` | DSpark GPU batched default | Result |
+| --- | ---: | ---: | --- |
+| 32 new tokens (repeated A/B) | 8,844 / 9,125 ms (avg 8,984) | 7,672 / 7,750 ms (avg 7,711) | **~14% faster** |
+| 12-token prompt + 4 new tokens | 3,985 ms | 2,954 ms | **~26% faster** |
+| 8 new tokens | 3,282 ms | 3,500 ms | ~6% slower (short run; draft block/extra positions not amortized) |
+
+32-token default stats: proposals=11, accepted_draft=20,
+target_forwards=38 (prompt 5 + 33 verify positions; outputs identical to
+target-only's 32 tokens). Single-run p_min=0.7 before final CLI defaulting:
+7,500 ms vs target 8,719 ms (~14% faster).
+
+Remaining overhead/next opportunities: attention and static projections are
+still launched per token inside the batch (no batched Q4_K/Q6_K GEMM yet);
+LM head + argmax are per position; expert GEMV is per (token, expert) pair
+sharing only the fetched device copy. A true batched GEMM for static/attention
+and for multi-token expert groups could reduce kernel launches and VRAM reads
+further.
+
+Verification: `moon check --target native --deny-warn`,
+`moon build --target native`, `python tools/check_l42_rules.py`, and
+`moon test --target native --no-parallelize` (172/172) all pass.

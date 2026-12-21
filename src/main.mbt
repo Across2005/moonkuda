@@ -538,11 +538,12 @@ fn main {
     let dg = if args.length() > 3 { args[3] } else { "" }
     let ids = if args.length() > 4 { m5_parse_ids(args[4]) } else { [] }
     let maxnew = if args.length() > 5 { parse_int_arg(args[5]) } else { 8 }
-    let pmin = if args.length() > 6 { parse_float_arg(args[6]) } else { 0.0 }
+    let pmin = if args.length() > 6 { parse_float_arg(args[6]) } else { 0.7 }
+    let use_batch = if args.length() > 7 { parse_int_arg(args[7]) != 0 } else { true }
     if tg.length() == 0 || dg.length() == 0 || ids.length() == 0 {
-      println("M5DSPARKGPU: usage: moonkuda m5dsparkgpu <target.gidx> <draft.gidx> <id1,id2,...> [max_new_tokens] [p_min]")
+      println("M5DSPARKGPU: usage: moonkuda m5dsparkgpu <target.gidx> <draft.gidx> <id1,id2,...> [max_new_tokens=8] [p_min=0.7] [batch=1]")
     } else {
-      ignore(run_minicpm5_dspark_gpu(tg, dg, ids, maxnew, pmin))
+      ignore(run_minicpm5_dspark_gpu_mode(tg, dg, ids, maxnew, pmin, use_batch))
     }
     return
   }

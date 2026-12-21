@@ -546,9 +546,10 @@ fn m5_dspark_cycle_log(cycle : Int, start : Int, draft : Array[Int],
   " next=" + next_tok.to_string()
 }
 
-///| Native GPU DSpark greedy speculative decoding over MiniCPM5.
-pub fn m5_dspark_gpu_generate(f : M5DSparkGpu, prompt : Array[Int],
-                              max_new : Int, p_min : Float)
+///| Internal implementation; `use_batch` selects batched layer-major target
+///| verification (shared expert-slice loads) or sequential early-stop verify.
+fn m5_dspark_gpu_generate_impl(f : M5DSparkGpu, prompt : Array[Int],
+                               max_new : Int, p_min : Float, use_batch : Bool)
   -> Result[M5DSparkGpuResult, TransportError] {
   let out : Array[Int] = []
   let log : Array[String] = []
@@ -561,16 +562,48 @@ pub fn m5_dspark_gpu_generate(f : M5DSparkGpu, prompt : Array[Int],
   }
   let target = f.target
   let mut target_forwards = 0
-  let mut pos = 0
-  for t in prompt {
-    match m5_target_forward(target, t, pos, f.vf) { Ok(_)=>(); Err(e)=>return Err(e) }
-    match m5_draft_encode_inject_at(f, f.vf, pos) { Ok(_)=>(); Err(e)=>return Err(e) }
-    target_forwards += 1
-    pos += 1
-  }
-  let anchor0 = match m5_target_lmhead_argmax(target) {
-    Ok(x) => x
-    Err(e) => return Err(e)
+  let mut anchor0 = 0
+  if use_batch {
+    // Prompt prefill in chunks that fit the captured-feature slot buffer;
+    // position capture rows are injected into the draft KV per chunk.
+    let chunk_max = if f.block_size + 1 < target.max_batch {
+      f.block_size + 1
+    } else {
+      target.max_batch
+    }
+    let mut p0 = 0
+    while p0 < prompt.length() {
+      let left = prompt.length() - p0
+      let c = if left < chunk_max { left } else { chunk_max }
+      let chunk : Array[Int] = []
+      for j in 0..<c { chunk.push(prompt[p0 + j]) }
+      let next_ids = match m5_target_forward_batch(target, chunk, p0, f.vf) {
+        Ok(v) => v
+        Err(e) => return Err(e)
+      }
+      target_forwards += c
+      if p0 + c == prompt.length() { anchor0 = next_ids[c - 1] }
+      for j in 0..<c {
+        let fslot = ptr_off(f.vf, j * f.feat_dim)
+        match m5_draft_encode_inject_at(f, fslot, p0 + j) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      }
+      p0 += c
+    }
+  } else {
+    let mut pos = 0
+    for t in prompt {
+      match m5_target_forward(target, t, pos, f.vf) { Ok(_)=>(); Err(e)=>return Err(e) }
+      match m5_draft_encode_inject_at(f, f.vf, pos) { Ok(_)=>(); Err(e)=>return Err(e) }
+      target_forwards += 1
+      pos += 1
+    }
+    anchor0 = match m5_target_lmhead_argmax(target) {
+      Ok(x) => x
+      Err(e) => return Err(e)
+    }
   }
   out.push(anchor0)
   let mut anchor = anchor0
@@ -602,44 +635,60 @@ pub fn m5_dspark_gpu_generate(f : M5DSparkGpu, prompt : Array[Int],
       Err(e) => return Err(e)
     }
     let n_draft = prop.tokens.length()
-    // Early-stop verification: run target forwards until the first draft
-    // mismatch. Only the matched prefix and the correction token position
-    // are executed; rejected tails are never forwarded.
     let mut k = 0
     let mut next_token = 0
-    let mut matched = true
-    while k < n_draft && matched {
-      let tok = if k == 0 { anchor } else { prop.tokens[k - 1] }
-      let fslot = ptr_off(f.vf, k * f.feat_dim)
-      match m5_target_forward(target, tok, start + k, fslot) {
-        Ok(_) => ()
+    if use_batch {
+      // Layer-major batched verification: all verify positions share static
+      // weights and unique routed-expert slices; target KV/capture follow the
+      // same position order as sequential verification.
+      let verify_toks : Array[Int] = [anchor]
+      for t in prop.tokens { verify_toks.push(t) }
+      let next_ids = match
+        m5_target_forward_batch(target, verify_toks, start, f.vf) {
+        Ok(v) => v
         Err(e) => return Err(e)
       }
-      target_forwards += 1
-      let nt = match m5_target_lmhead_argmax(target) {
-        Ok(t) => t
-        Err(e) => return Err(e)
+      target_forwards += verify_toks.length()
+      while k < n_draft && next_ids[k] == prop.tokens[k] { k += 1 }
+      next_token = next_ids[k]
+    } else {
+      // Early-stop verification: run target forwards until the first draft
+      // mismatch. Only the matched prefix and the correction token position
+      // are executed; rejected tails are never forwarded.
+      let mut matched = true
+      while k < n_draft && matched {
+        let tok = if k == 0 { anchor } else { prop.tokens[k - 1] }
+        let fslot = ptr_off(f.vf, k * f.feat_dim)
+        match m5_target_forward(target, tok, start + k, fslot) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+        target_forwards += 1
+        let nt = match m5_target_lmhead_argmax(target) {
+          Ok(t) => t
+          Err(e) => return Err(e)
+        }
+        if nt == prop.tokens[k] {
+          k += 1
+        } else {
+          next_token = nt
+          matched = false
+        }
       }
-      if nt == prop.tokens[k] {
-        k += 1
-      } else {
-        next_token = nt
-        matched = false
-      }
-    }
-    if matched {
-      // All drafts accepted (or zero drafts): one bonus target forward yields
-      // the next anchor token at position start + k.
-      let bonus_tok = if k == 0 { anchor } else { prop.tokens[k - 1] }
-      let fslot = ptr_off(f.vf, k * f.feat_dim)
-      match m5_target_forward(target, bonus_tok, start + k, fslot) {
-        Ok(_) => ()
-        Err(e) => return Err(e)
-      }
-      target_forwards += 1
-      next_token = match m5_target_lmhead_argmax(target) {
-        Ok(t) => t
-        Err(e) => return Err(e)
+      if matched {
+        // All drafts accepted (or zero drafts): one bonus target forward yields
+        // the next anchor token at position start + k.
+        let bonus_tok = if k == 0 { anchor } else { prop.tokens[k - 1] }
+        let fslot = ptr_off(f.vf, k * f.feat_dim)
+        match m5_target_forward(target, bonus_tok, start + k, fslot) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+        target_forwards += 1
+        next_token = match m5_target_lmhead_argmax(target) {
+          Ok(t) => t
+          Err(e) => return Err(e)
+        }
       }
     }
     accepted_total += k
@@ -664,6 +713,20 @@ pub fn m5_dspark_gpu_generate(f : M5DSparkGpu, prompt : Array[Int],
   Ok({ tokens: trimmed, proposals: proposals,
        accepted_draft: accepted_total, target_forwards: target_forwards,
        log: log })
+}
+
+///| Native GPU DSpark greedy speculative decoding over MiniCPM5.
+pub fn m5_dspark_gpu_generate(f : M5DSparkGpu, prompt : Array[Int],
+                              max_new : Int, p_min : Float)
+  -> Result[M5DSparkGpuResult, TransportError] {
+  m5_dspark_gpu_generate_impl(f, prompt, max_new, p_min, false)
+}
+
+///| Same as `m5_dspark_gpu_generate` but using batched target verification.
+pub fn m5_dspark_gpu_generate_batch(f : M5DSparkGpu, prompt : Array[Int],
+                                    max_new : Int, p_min : Float)
+  -> Result[M5DSparkGpuResult, TransportError] {
+  m5_dspark_gpu_generate_impl(f, prompt, max_new, p_min, true)
 }
 
 ///| Free GPU DSpark context (target + draft).

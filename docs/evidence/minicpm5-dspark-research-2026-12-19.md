@@ -114,11 +114,17 @@ BF16 矩阵逐元素走通用反量化函数。
   逐 cycle 与主机日志一致。随后加入 early-stop 验证（首个 draft 不匹配即停止验证、
   尾部直接 target 前向、draft 上传后重算 target Tier1 预算以适配 8 GB 显存）与 CLI
   可选 `p_min`；32-token 与纯 target 都是 36 次 target forward、输出逐 token 一致，
-  gen 11.70–11.94 s vs 纯 target 11.20–11.33 s（仅慢约 3–5%，未净加速）。
-  证据见 `docs/evidence/l44-minicpm5-dspark-gpu-2026-12-19.log` 与
-  `docs/evidence/l44-minicpm5-dspark-gpu-early-stop-2026-12-19.log`。仍无批量验证、
-  服务接入或置信度调度器；顺序单 token 验证上限为 1 token/forward，
-  净加速需要批量验证。
+  gen 11.70–11.94 s vs 纯 target 11.20–11.33 s（仅慢约 3–5%）。随后实现
+  layer-major 批量验证（`m5_target_forward_batch` + `m5_moe_ffn_batch_dev`）：
+  B 个验证位置共享一次 router sync，按层取专家并集后每个唯一专家切片从
+  NVMe/pinned 只加载到 GPU 一次并复用于选中它的多个 token；同时批量 prompt
+  prefill。默认 `p_min=0.7, batch=1` 下 32-token 为 7.67–7.75 s vs 纯 target
+  8.84–9.13 s（快约 14%，输出逐 token 一致），12-token prompt+4 token 快约 26%，
+  8-token 短生成略慢约 6%。证据见
+  `docs/evidence/l44-minicpm5-dspark-gpu-2026-12-19.log`、
+  `docs/evidence/l44-minicpm5-dspark-gpu-early-stop-2026-12-19.log` 与
+  `docs/evidence/l44-minicpm5-dspark-gpu-batch-2026-12-19.log`。仍无批量
+  Q4_K/Q6_K GEMM、服务接入或置信度调度器。
 - `sample_from_anchor=false`（SpecForge 奖励锚点槽）格式尚未处理；MiniCPM5
   检查点为 `sample_from_anchor=true`。
 - 数值跨实现（对 llama.cpp/DeepSpec）逐张量对拍尚未做；本轮验证为：

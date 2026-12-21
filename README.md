@@ -728,6 +728,7 @@ bash tools/run_batch_tests.sh \
 | L40 P1/P2 证据 | `docs/evidence/l40-p1-p2-2026-12-17.log` |
 | L40 P2b/P3 证据 | `docs/evidence/l40-p3-2026-12-17.log` |
 | 下一步规划（P3 之后） | `docs/blueprints/L41-next-steps-after-p3.md` |
+| Tier1 命中率与 prefill 优化规划（批处理 prefill / 量化 GEMM / FlashAttention / KV 分页，L45） | `docs/blueprints/L45-tier1-prefill-optimization.md` |
 | 树状兼容引擎设计规划（L42） | `docs/blueprints/L42-tree-engine-design.md` |
 | L42 Phase 3 执行策略壳层证据 | `docs/evidence/l42-phase3-exec-policy-2026-12-18.log` |
 | L42 Phase 4 服务/tokenizer/自检收敛证据 | `docs/evidence/l42-phase4-service-tokenizer-selfcheck-2026-12-18.log` |

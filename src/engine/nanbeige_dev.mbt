@@ -62,6 +62,7 @@ pub struct NbDev {
   mut streamed_reads : Int
   mut bytes_read : Int64
   mut resident_hits : Int
+  mut freed : Bool
 }
 
 fn nb_ptr_add(base : UInt64, off : Int) -> UInt64 {
@@ -475,7 +476,7 @@ pub fn nb_dev_build(
     spans, rels, resident_bufs, stream_buf, lm_head_dev, output_norm_dev,
     ak, fk, lk, fq8, k_nbsm, k_nbws, asc, ffn_sc, lm_sc, hidden, kv_k, kv_v, cos64, sin64,
     stream, reader: reader_opt, alloc_bytes: alloc, streamed_reads: 0,
-    bytes_read: 0L, resident_hits: 0,
+    bytes_read: 0L, resident_hits: 0, freed: false,
   })
 }
 
@@ -671,6 +672,8 @@ pub fn nb_dev_info(f : NbDev) -> String {
 }
 
 pub fn nb_dev_free(f : NbDev) -> Unit {
+  if f.freed { return }
+  f.freed = true
   for p in f.resident_bufs { ignore(dev_free(p)) }
   if f.stream_buf != 0UL { ignore(dev_free(f.stream_buf)) }
   ignore(dev_free(f.lm_head_dev))

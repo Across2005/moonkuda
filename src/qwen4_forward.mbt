@@ -339,6 +339,7 @@ pub fn q4_forward_free(f : Q4Forward) -> Unit {
     Some(g) => q4_gpu_free(g)
     None => ()
   }
+  f.gpu = None
 }
 
 // ---- L39 T1/T2: async slice prefetch for token-independent qwen4 weights ----

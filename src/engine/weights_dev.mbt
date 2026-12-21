@@ -27,6 +27,7 @@ pub struct ResidentWeights {
   tensors : Array[ResidentTensor]
   ///| Total device bytes occupied.
   total_bytes : Int
+  mut freed : Bool
 }
 
 ///| Look up a resident tensor by name.
@@ -112,13 +113,15 @@ pub fn upload_all(m : GgufMeta, names : Array[String], staging_bytes : Int)
       ignore(stream_sync(stream))
       ignore(pinned_release(staging))
       ignore(stream_destroy(stream))
-      Ok({ tensors: tensors, total_bytes: total })
+      Ok({ tensors: tensors, total_bytes: total, freed: false })
     }
   }
 }
 
 ///| Free every resident tensor.
 pub fn free_resident(w : ResidentWeights) -> Unit {
+  if w.freed { return }
+  w.freed = true
   for t in w.tensors {
     ignore(dev_free(t.dev))
   }

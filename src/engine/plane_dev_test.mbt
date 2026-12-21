@@ -218,3 +218,69 @@ test "P2-3b: slot ring keeps H2D at the link rate with zero alloc in the window"
   @engine.plane_free(p)
   ignore(@engine.stream_destroy(stream))
 }
+
+///| L44 regression: ring-backed tier1 + Tier0 cleanup + repeated free.
+test "L44 regression: plane_free ring/tier0 and slot_ring_free are safe when repeated" {
+  match @engine.transport_init() {
+    Err(_) => { println("L44 regression ring SKIP"); assert_eq(true, true); return }
+    Ok(_) => ()
+  }
+  let st = FixedArray::make(1, 0UL)
+  guard @engine.stream_create(st) is Ok(stream) else {
+    assert_eq("stream", "ok"); return
+  }
+  let ring = match @engine.slot_ring_new(4, 1024) {
+    Ok(r) => r
+    Err(_) => { assert_eq("ring", "ok"); return }
+  }
+  let p = @engine.plane_new(1024 * 64, 1024 * 64)
+  @engine.plane_attach_ring(p, ring)
+  let slice = FixedArray::make(1024, (7 : Byte))
+  @engine.plane_preload_tier2(p, "s0", slice)
+  let f = @engine.plane_fetch_expert(p, "", "s0", 0L, 1024, stream)
+  assert_eq(f is Ok(_), true)
+  assert_eq(@engine.stream_sync(stream), 0)
+  // plane_free + repeat, and freeing the caller-held ring afterwards must not
+  // double-free ring slots.
+  @engine.plane_free(p)
+  @engine.plane_free(p)
+  @engine.slot_ring_free(ring)
+  @engine.slot_ring_free(ring)
+
+  let p0 = @engine.plane_new(4096, 4096)
+  let out = FixedArray::make(1, 0UL)
+  assert_eq(@engine.dev_alloc(4096L, out), 0)
+  @engine.plane_put_tier0(p0, "t0", out[0], 4096)
+  @engine.plane_free_tier0(p0)
+  assert_eq(@engine.plane_tier0_bytes(p0), 0L)
+  @engine.plane_free_tier0(p0)
+  @engine.plane_free(p0)
+  ignore(@engine.stream_destroy(stream))
+}
+
+///| L44 regression: background reader creation/join/free loop.
+test "L44 regression: reader plane open/fetch/free loop joins workers cleanly" {
+  match @engine.transport_init() {
+    Err(_) => { println("L44 regression reader SKIP"); assert_eq(true, true); return }
+    Ok(_) => ()
+  }
+  let st = FixedArray::make(1, 0UL)
+  guard @engine.stream_create(st) is Ok(stream) else {
+    assert_eq("stream", "ok"); return
+  }
+  let mut rounds = 0
+  for i in 0..<12 {
+    let p = @engine.plane_new(4096, 4096)
+    if @engine.plane_attach_reader(p, "README.md", 4, 1024) {
+      let r = @engine.plane_fetch_expert(p, "README.md",
+        "k" + i.to_string(), 0L, 16, stream)
+      assert_eq(r is Ok(_), true)
+      assert_eq(@engine.stream_sync(stream), 0)
+      rounds += 1
+    }
+    @engine.plane_free(p)
+    @engine.plane_free(p)
+  }
+  assert_eq(rounds > 0, true)
+  ignore(@engine.stream_destroy(stream))
+}

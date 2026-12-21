@@ -107,7 +107,8 @@ further.
 
 Verification: `moon check --target native --deny-warn`,
 `moon build --target native`, `python tools/check_l42_rules.py`, and
-`moon test --target native --no-parallelize` (172/172) all pass after the
+`moon test --target native --no-parallelize` (174/174, including two new
+plane/reader lifecycle regression tests) all pass after the
 follow-up concurrency/resource fixes below.
 
 ## Post-review notes (2026-12-21)

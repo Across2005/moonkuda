@@ -15,7 +15,7 @@ MoonKUDA 是 MoonBit 原生的本地大语言模型推理引擎核心。配置�
 | 反量化 | F32、Q4_0、Q8_0、Q4_K、Q6_K、BF16、IQ1_S；专家切片按需读取 |
 | 设备算子 | 基础 PTX 算子 + 量化融合 GEMV 核（Q4_K/Q8_0/Q5_K/Q6_K/BF16/IQ1_S/IQ2_XXS/IQ2_XS/IQ1_M，设备查表）+ qwen4exp SSM delta GPU 核；量化融合核与 CPU/ggml 对拍一致 |
 | 模型覆盖 | Qwen dense / SSM 完整层；Nanbeige4.3-3B Looped Transformer 22×2 层主机 F32/Q8_0 GIDX 与 GPU looped runner（层常驻 + NVMe 预取）；gemma4 MoE 30 层；hy_v3 MoE 48 层；qwen4exp 40 层 GPU 加速前向（Q4_K/Q8_0/Q5_K/IQ/BF16 融合内核 + MoE/共享专家批处理 + Tier0 权重常驻显存 + SSM delta/HC/SSM 小算子 GPU，约 0.30–0.47 s/token，短窗口 pos<4）；MiniCPM5-15B-A2.5B MoE 28 层主机 Q4_K_M GIDX 前向（gated attention + 160/16 sigmoid MoE + 共享专家；`m5full`/`m5gen`/`m5prompt` + 原生 DSpark 贪心投机解码 `m5dspark`：目标层 hidden 提取 + 5 层 Qwen3 draft + Markov/Confidence head + 目标验证） |
-| 验收 | `selfcheck` 五项自洽性契约（qwen4exp / hy_v3 / gemma4moe 等全 PASS，并由 ModelSpec 输出 `SC SPEC` 与节点化 C1-C4）；172 项测试全过；`tools/check_l42_rules.py` 防回归检查 PASS；证据日志留在 `docs/evidence/` |
+| 验收 | `selfcheck` 五项自洽性契约（qwen4exp / hy_v3 / gemma4moe 等全 PASS，并由 ModelSpec 输出 `SC SPEC` 与节点化 C1-C4）；174 项测试全过；`tools/check_l42_rules.py` 防回归检查 PASS；证据日志留在 `docs/evidence/` |
 | 许可 | MIT；仅参考 KUDA 设计思想，不包含其源码 |
 
 ## 开发环境、性能边界与性能充沛主机档位（2026-12-17）
@@ -165,7 +165,7 @@ tests/      MKW1 加载器单测夹具
 ```bash
 # 类型检查 / 单测（不需要 GPU）
 moon check --target native
-moon test --target native          # 172/172
+moon test --target native          # 174/174
 
 # CPU sim 端到端
 moon build --target native
@@ -326,7 +326,7 @@ GPU 档与强制 CPU 档同速说明生产前向尚未接入设备算子：0.8B 
 ```bash
 moon check --target native --deny-warn
 moon build --target native
-moon test --target native          # 172/172；包含 GPU 算子、qwen35 0.8B 设备路径、qwen4 配置/router、Nanbeige tiny F32/Q8_0 fixture 与 GPU 层常驻/预取、MiniCPM5 ModelSpec sidecar/ids 解析、DSpark draft GIDX 元数据、统一 tokenizer 分派、L42 ModelSpec/specdump、统一 Host Runner、ExecPolicy/ExecutionPlan、SpecCapability/workbench 缺失节点、L42 防回归、L43 sidecar、ModelRunner（含 hy_v3 设备后端）与节点化自检测试
+moon test --target native          # 174/174；包含 GPU 算子、qwen35 0.8B 设备路径、qwen4 配置/router、Nanbeige tiny F32/Q8_0 fixture 与 GPU 层常驻/预取、MiniCPM5 ModelSpec sidecar/ids 解析、DSpark draft GIDX 元数据、统一 tokenizer 分派、L42 ModelSpec/specdump、统一 Host Runner、ExecPolicy/ExecutionPlan、SpecCapability/workbench 缺失节点、L42 防回归、L43 sidecar、ModelRunner（含 hy_v3 设备后端）与节点化自检测试
 ```
 
 `moon test` 默认并行执行测试可执行文件（需要 GPU 的测试在 RTX 5060 8 GB 上已可通过；
@@ -519,7 +519,7 @@ SKIPPED 表示该架构的对应契约尚未定义；引擎不对其下结论，
 
 | 检查项 | 结果 | 证据 |
 | --- | --- | --- |
-| `moon check` / `moon test` | 0 error；172/172 通过 | 本地构建输出 |
+| `moon check` / `moon test` | 0 error；174/174 通过 | 本地构建输出 |
 | L42 Phase 4 收敛 | tokenizer 统一分派、service bind/completion 收敛、catalog/workbench 保存 tree_path/capability/missing_nodes、selfcheck 由 spec 生成 `SC SPEC`；qwen4exp/hy_v3/gemma4 selfcheck PASS | `docs/evidence/l42-phase4-service-tokenizer-selfcheck-2026-12-18.log` |
 | L42 Phase 5 清理与防回归 | `tools/check_l42_rules.py` 扫 92 个源文件/10 个收敛结构文件 0 违规；fixture 必须带 `.spec.json`；旧 legacy 分支降级并留说明；`runnercheck`/`selfcheck` 回归 PASS | `docs/evidence/l42-phase5-cleanup-guard-2026-12-18.log` |
 | L43 Phase 0 sidecar 迁移 | `LazySnapshot.source_path` + `specwrite`；qwen4-exp/hy-mt3/gemma4moe GIDX 全部 `META: source=*.spec.json`；162/162，selfcheck/q4full 基线不变 | `docs/evidence/l43-phase0-spec-sidecar-2026-12-19.log` |
@@ -527,10 +527,10 @@ SKIPPED 表示该架构的对应契约尚未定义；引擎不对其下结论，
 | L43 Phase 1b hy_v3 GPU backend | `SigmoidMoe` 在 `GpuPtx` 下走 `hy_forward_build` + `hy_generate_dev`，缓存设备 context、支持 fallback host 与 `bound_free` 释放；`[120029,120030]` 锚点；166/166 | `docs/evidence/l43-phase1b-hyv3-gpu-2026-12-19.log` |
 | L43 Phase 2 节点化自检 | C1-C4 由 ModelSpec `tensor_roles` + 特征节点生成（角色存在性/维度/去量化回放/路由）；selfcheck 无模块硬分支；qwen4exp/hy_v3/gemma4moe 全部 PASS；167/167 | `docs/evidence/l43-phase2-selfcheck-nodes-2026-12-19.log` |
 | L44 Nanbeige Q8_0 GPU | `export_nanbeige_gguf.py` 导出 Q8_0 GGUF 4,430,832,320 B + GIDX；主机/GPU looped 前向均输出 `[13,13]`；`nbgpu` 自动 22/22 层常驻或强制 17/22 常驻 + 5 层 NVMe 预取；tiny Q8_0 fixture 对拍 `[17,31]`；169/169 | `docs/evidence/l44-nanbeige-q8-gpu-2026-12-19.log` |
-| L44 MiniCPM5-15B-A2.5B / DSpark | Q4_K_M 9,115,883,936 B + DSpark draft 862,445,472 B；`ginfo`/`specdump` PASS；`m5full` 28 层 12.8 s + LM head 1.7 s；`m5prompt` `The capital of France is` → ` Paris.\n\nThe`；`selfcheck` C1–C5 PASS；DSpark GGUF 62 张量静态校验 PASS；原生 `m5dspark` 目标层 hidden（[1,7,13,19,25]）+ 5 层 draft + Markov/Confidence head + 贪心验证跑通：4-token 输出与无 draft 完全一致（3 proposals/1 accepted/14 target forwards）；8-token 输出 `" Paris.\n\nThe capital of Japan is"`（4 proposals/4 accepted/28 target forwards，连续接受 3 个 draft）；172/172 | `docs/evidence/l44-minicpm5-dspark-deploy-2026-12-19.log`、`docs/evidence/l44-minicpm5-dspark-spec-2026-12-19.log` |
-| L44 MiniCPM5 / DSpark GPU | GPU 原生 target（Tier0 常驻 + WeightPlane 专家流式）+ GPU DSpark；`m5gpu` 4-token 输出 `[8181,350,220,608]`；初版 `m5dsparkgpu` 8-token 输出 `[8181,350,220,608,4894,304,5505,357]`（4 proposals/4 accepted/28 forwards，build 1,594 ms + gen 8,906 ms），逐 cycle 与主机日志完全一致；early-stop 优化后 32-token 与纯 target 都是 36 次 target forward、输出逐 token 一致，gen 11.70–11.94 s vs 纯 target 11.20–11.33 s（仅慢 3–5%，未净加速，需批量验证）；`moon check --deny-warn`/`check_l42_rules`/`moon test --no-parallelize` 全过（172/172） | `docs/evidence/l44-minicpm5-dspark-gpu-2026-12-19.log`、`docs/evidence/l44-minicpm5-dspark-gpu-early-stop-2026-12-19.log` |
-| L44 GPU DSpark 批量验证 | layer-major 批量验证 + 并集专家切片共享加载 + 批量 prompt prefill；默认 `p_min=0.7, batch=1`；32-token 重复 A/B DSpark 7,672–7,750 ms vs 纯 target 8,844–9,125 ms（快约 14%，输出逐 token 一致）；12-token prompt+4 token 快约 26%；8-token 短生成略慢约 6%；p_min 0.2–0.75 输出均一致；`moon check --deny-warn`/`check_l42_rules`/`moon test --no-parallelize` 全过（172/172） | `docs/evidence/l44-minicpm5-dspark-gpu-batch-2026-12-19.log` |
-| L44 并发/资源生命周期崩溃修复 | 定位并修复 `engine.blackbox_test.exe` 偶发 0xc0000005：`plane_free` ring slot 二次 `dev_free`、后台 reader `SleepConditionVariableCS` 前后多余 Leave/Enter、`reader_free` 3s 超时后 UAF、线程句柄泄漏、上下文 free 幂等、draft `block_size+1 <= max_batch` 校验；engine 65/65 连续压测 3/3，完整 `moon test --target native --no-parallelize` 172/172 | `docs/evidence/l44-minicpm5-dspark-gpu-batch-2026-12-19.log` |
+| L44 MiniCPM5-15B-A2.5B / DSpark | Q4_K_M 9,115,883,936 B + DSpark draft 862,445,472 B；`ginfo`/`specdump` PASS；`m5full` 28 层 12.8 s + LM head 1.7 s；`m5prompt` `The capital of France is` → ` Paris.\n\nThe`；`selfcheck` C1–C5 PASS；DSpark GGUF 62 张量静态校验 PASS；原生 `m5dspark` 目标层 hidden（[1,7,13,19,25]）+ 5 层 draft + Markov/Confidence head + 贪心验证跑通：4-token 输出与无 draft 完全一致（3 proposals/1 accepted/14 target forwards）；8-token 输出 `" Paris.\n\nThe capital of Japan is"`（4 proposals/4 accepted/28 target forwards，连续接受 3 个 draft）；174/174 | `docs/evidence/l44-minicpm5-dspark-deploy-2026-12-19.log`、`docs/evidence/l44-minicpm5-dspark-spec-2026-12-19.log` |
+| L44 MiniCPM5 / DSpark GPU | GPU 原生 target（Tier0 常驻 + WeightPlane 专家流式）+ GPU DSpark；`m5gpu` 4-token 输出 `[8181,350,220,608]`；初版 `m5dsparkgpu` 8-token 输出 `[8181,350,220,608,4894,304,5505,357]`（4 proposals/4 accepted/28 forwards，build 1,594 ms + gen 8,906 ms），逐 cycle 与主机日志完全一致；early-stop 优化后 32-token 与纯 target 都是 36 次 target forward、输出逐 token 一致，gen 11.70–11.94 s vs 纯 target 11.20–11.33 s（仅慢 3–5%，未净加速，需批量验证）；`moon check --deny-warn`/`check_l42_rules`/`moon test --no-parallelize` 全过（174/174） | `docs/evidence/l44-minicpm5-dspark-gpu-2026-12-19.log`、`docs/evidence/l44-minicpm5-dspark-gpu-early-stop-2026-12-19.log` |
+| L44 GPU DSpark 批量验证 | layer-major 批量验证 + 并集专家切片共享加载 + 批量 prompt prefill；默认 `p_min=0.7, batch=1`；32-token 重复 A/B DSpark 7,672–7,750 ms vs 纯 target 8,844–9,125 ms（快约 14%，输出逐 token 一致）；12-token prompt+4 token 快约 26%；8-token 短生成略慢约 6%；p_min 0.2–0.75 输出均一致；`moon check --deny-warn`/`check_l42_rules`/`moon test --no-parallelize` 全过（174/174） | `docs/evidence/l44-minicpm5-dspark-gpu-batch-2026-12-19.log` |
+| L44 并发/资源生命周期崩溃修复 | 定位并修复 `engine.blackbox_test.exe` 偶发 0xc0000005：`plane_free` ring slot 二次 `dev_free`、后台 reader `SleepConditionVariableCS` 前后多余 Leave/Enter、`reader_free` 3s 超时后 UAF、线程句柄泄漏、上下文 free 幂等、draft `block_size+1 <= max_batch` 校验；其他模型 free 幂等（NbDev/Q4Forward/Q4State/ResidentWeights）；新增 ring/Tier0 重复释放与 reader open/fetch/free 循环回归测试；engine 65/65 连续压测 3/3，完整 `moon test --target native --no-parallelize` 174/174 | `docs/evidence/l44-minicpm5-dspark-gpu-batch-2026-12-19.log` |
 | 量化融合 GEMV 设备核 | 4 核与 CPU 孪生、ggml 权威实现三方逐位一致（真实 GGUF 块） | `docs/evidence/r1-02-q4k-fix-2026-12-11.log` |
 | 设备带宽基准 | D2D 147.4/137.9 GB/s；pinned H2D 26.4 GB/s（CUDA event 计时） | `docs/evidence/p1-0-reconcile-2026-12-12.log` |
 | 0.8B 权重驻留显存 | 284 张量 800,881,920 B，逐字节回读 0 差异 | `docs/evidence/p1-2-weight-residency-2026-12-12.log` |

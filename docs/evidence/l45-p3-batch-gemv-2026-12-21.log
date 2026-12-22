@@ -1,0 +1,127 @@
+=== L45 P3 (first slice) — token-major batch GEMV + batched prefill ops ===
+date: 2026-12-21
+baseline: 87c8f82 (L45 P2 layer-major batch prefill)
+host: i7-14650HX / 15.7 GB RAM / RTX 5060 Laptop 8 GB / E: NVMe
+
+--- implementation ---
+- new src/engine/gemma4_batch_ptx.mbt:
+  * PTX_GEMV_Q4_0_BATCH (gemv_q4_0_batch): Q4_0 blocks (18 B, 32 values),
+    grid.x = m rows, one warp per row, n <= 8 token vectors decoded with
+    ONE weight decode pass (X [n][k] token-major, Y [n][m] token-major);
+  * PTX_GEMV_Q5_0_BATCH (gemv_q5_0_batch): Q5_0 blocks (22 B, qh 5th bit),
+    same token-major n <= 8 layout;
+  * PTX_GEMV_Q8_0_BATCH_TOK (gemv_q8_0_tok): Q8_0 blocks (34 B) token-major
+    [n][m] output (kept separate from the legacy m-major PTX_GEMV_Q8_0_BATCH
+    used by existing tests);
+  * PTX_GEMV_F32_BATCH (gemv_f32_batch): F32 router projection batch;
+  * PTX_GELU_MUL_ROWS (gelu_mul_rows): expert GEGLU over [rows][2*fe] rows;
+  * PTX_VEC_MUL_ROWS (vec_mul_rows): row-wise router_scale multiply;
+  * PTX_ROPE_NEOX_BATCH (rope_neox_batch): grid (nheads, n_tok), position
+    base_pos + t (same NeoX math as PTX_ROPE_NEOX_FULL);
+  * PTX_KV_WRITE_BATCH (kv_write_batch): grid (nkv, n_tok), writes flat KV
+    caches for all chunk tokens at base_pos + t;
+  * PTX_GATHER_ROWS / PTX_SCATTER_ACC: gather up to 8 routed token rows into
+    contiguous expert input, and weighted accumulate expert down rows back
+    into token-major routed accumulator (exact scale / scale_add arithmetic);
+  * Q4_K/Q6_K/BF16 batch kernels reuse the existing token-major
+    PTX_GEMV_Q4K_BATCH / PTX_GEMV_Q6K_BATCH / PTX_GEMV_BF16_BATCH.
+- src/engine/gemma4_dev.mbt:
+  * G4Kernels loads the new batch/aux kernels;
+  * g4_batch_kernel_for(t) maps Q4_0/Q5_0/Q8_0/F32/Q4_K/Q6_K/BF16;
+  * g4_linear_batch_dev(f, type, A, X, Y, m, k, n, stream) emits <=8-token
+    batch GEMV groups with token-major layout; k not aligned to the quant
+    block falls back to per-token single GEMV (keeps decode semantics and
+    protects unusual shapes);
+  * G4PrefillBufs / g4_prefill_bufs_alloc allocates chunk scratch through
+    f.scratch_devs (freed by g4_target_free);
+  * g4_prefill_layer_dev now runs batched everything:
+      - attention: batch RMSNorm, batch Q/K/V projections, per-head batch
+        Q/K/V RMSNorm, batch RoPE, batch KV write, causal attention per
+        token (same PTX_ATTN_G4 semantics), batch O projection, batch
+        post_attention_norm + residual add;
+      - shared FFN: batch RMSNorm + batch gate/up + flat GELU over n*ff +
+        batch down + batch post_ffw_norm_1;
+      - router: batch RMSNorm + flat inv_sqrt scale + row-wise router_scale
+        multiply + batch F32 router GEMV + ONE sync per layer;
+      - routed MoE: expert-union prefetch unchanged; each expert applies
+        to its tokens in <=8-token groups with gather_rows -> batch gate_up
+        -> gelu_mul_rows -> batch down -> scatter_acc (first contribution is
+        scale, later ones scale_add, same ascending-expert accumulation);
+      - combine: batch post_ffw_norm_2 + add + post_ffw_norm + residual +
+        layer_output_scale over the whole chunk;
+  * decode path (g4_target_forward / g4_attn_dev / g4_ffn_dev, prompt.len=1)
+    is unchanged; g4_target_gpu_prefill keeps the public signature and the
+    chunk <= 512 loop.
+
+--- output equality checks (existing MoonBit engine quality gates) ---
+MedGemma 2 26B-A4B Q4_K_M, prompt 2,818,5279,529,7001,563, max_new=8:
+  G4GPU TOKENS: [9079, 236761, 106, 107, 818, 5279, 529, 9405]
+  (identical to P2 / pre-prefill baseline)
+  G4GPU TIMING: build_ms=2563 gen_ms=3593 tokens=8   (P2: gen_ms=3703)
+  G4GPU PLANE: hits1=2456 misses=2664 evictions=589 first_miss=2544 replay_miss=120
+  G4GPU: PASS
+
+Gemma4 26B-A4B QAT Q4_0, prompt 2,818,5279,529,7001,563, max_new=4:
+  G4GPU TOKENS: [9079, 236761, 107, 100]
+  (identical to P2 / pre-prefill baseline)
+  G4GPU TIMING: build_ms=1953 gen_ms=2125 tokens=4   (P2: gen_ms=2375)
+  G4GPU PLANE: hits1=1006 misses=2168 evictions=0 first_miss=2168 replay_miss=0
+  G4GPU: PASS
+
+MedGemma 2 26B-A4B Q4_K_M, prompt 2,818,5279,529,7001,563, max_new=32:
+  G4GPU TOKENS: [9079, 236761, 106, 107, 818, 5279, 529, 9405, 563, 15687,
+    236761, 107, 818, 5279, 529, 11702, 563, 13706, 236761, 107, 818, 5279,
+    529, 14145, 563, 19627, 236761, 107, 818, 5279, 529, 506]
+  (identical to the 32-token baseline tokens)
+  G4GPU TIMING: build_ms=2797 gen_ms=8921 tokens=32   (P0 serial: 10015)
+  G4GPU PLANE: hits1=12948 misses=3692 evictions=1617 first_miss=3198 replay_miss=494
+  (cache picture changes vs serial because the 5-token prompt is unioned into
+   one prefill pass; first_miss stays 3198)
+  G4GPU: PASS
+
+--- 64-token prompt prefill (MedGemma Q4_K_M, max_new=1) ---
+prompt: 64 tokens = pattern [2,818,5279,529,7001,563] repeated to 64
+  G4GPU BUILD: kv_cap=73 tier1=3721396224
+  G4GPU TOKENS: [7001]
+  G4GPU TIMING: build_ms=2578 gen_ms=3844 tokens=1
+    vs P2 (same prompt, same PLANE counts): gen_ms=8063  ->  2.10x faster
+  G4GPU PLANE: hits1=0 misses=3306 evictions=1235
+    hit1_pct=0 miss_bytes=5939586048 evict_bytes=2219244544
+    first_miss=3306 replay_miss=0   (identical to P2)
+  G4GPU: PASS
+  remaining time is now dominated by the cold expert union NVMe read
+  (miss_bytes 5.94 GB in the same run), not per-token kernel launches.
+
+--- 64-token prompt prefill (Gemma4 QAT Q4_0, max_new=1) ---
+prompt: same 64-token pattern
+  G4GPU BUILD: kv_cap=73 tier1=4707057664
+  G4GPU TOKENS: [7001]
+  G4GPU TIMING: build_ms=1875 gen_ms=4687 tokens=1
+  G4GPU PLANE: hits1=0 misses=3646 evictions=832
+    miss_bytes=6098678784 evict_bytes=1391689728 first_miss=3646 replay_miss=0
+  G4GPU: PASS
+
+--- 512-token prompt chunk-cap probe (MedGemma Q4_K_M, max_new=1) ---
+prompt: same pattern repeated to 512 tokens (one full chunk of 512)
+  G4GPU BUILD: kv_cap=521 tier1=3398434816
+  G4GPU TOKENS: [5279]
+    (last prompt token 818 -> continued by 5279, consistent with the pattern)
+  G4GPU TIMING: build_ms=2609 gen_ms=16172 tokens=1
+    (serial per-token prefill extrapolation ~105 s; ~6.5x)
+  G4GPU PLANE: hits1=0 misses=3790 evictions=1899
+    miss_bytes=6809144320 evict_bytes=3412192256 first_miss=3790 replay_miss=0
+  G4GPU: PASS
+  Prefill scratch at chunk=512 (~124 MB) allocates and frees through
+  f.scratch_devs without OOM on the 8 GB card.
+
+--- tests ---
+moon check --target native --deny-warn: exit=0
+moon build --target native: exit=0
+moon test --target native --no-parallelize: Total tests: 176, passed: 176, failed: 0
+tools/check_l42_rules.py: PASS (110 source files / 37921 lines, violations=0)
+
+--- next slice (still L45 P3/P4) ---
+- FlashAttention prefill kernel (online softmax, causal + SWA window + GQA,
+  replace per-token attn launches and global scores/probs);
+- tiled quantized GEMM (weight tiles in shared memory, token tile > 8);
+- KV paging arena + paged attention.

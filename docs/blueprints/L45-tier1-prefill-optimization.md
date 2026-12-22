@@ -249,7 +249,8 @@
 
 ### P3 — 量化 GEMM（tiled）+ FlashAttention
 
-- WP3.2 实现 Q8_0/Q4_K/Q5_0 分块 GEMM，替换 prefill 中已批量的投影/shared/expert 路径（保留 batch GEMV 回退）；WP4 实现 FlashAttention prefill（先非 paged flat KV）。
+- **P3 上半已落地（2026-12-21）**：token-major batch GEMV（新 Q4_0/Q5_0/Q8_0/F32 batch 核 + 复用 Q4_K/Q6_K/BF16 batch 核，n≤8、权重一次解码供 8 token）以及批量 prefill 编排（批量 RMSNorm/RoPE/KV 写入/GELU/路由、专家分组 gather+batch+scatter 累加）；MedGemma 64-token prompt `gen_ms` 从 P2 的 8063 ms 降到 3844 ms（2.10×），输出仍为 `[7001]` 且 PLANE 计数不变；512-token prompt 16172 ms（串行外推约 105 s，约 6.5×），输出延续 `[5279]`；MedGemma 8-token、Gemma4 4-token、MedGemma 32-token 输出与既有基线逐 token 一致；176/176 测试与 L42 规则 PASS。证据：`docs/evidence/l45-p3-batch-gemv-2026-12-21.log`。
+- WP3.1 的 Q4_0/Q5_0/Q8_0/F32 batch 核与批量 prefill 已完成；剩余 WP3.2 分块 GEMM，以及 WP4 FlashAttention prefill（先非 paged flat KV）。
 - 目标：prefill 在 P2 基础上再提升 ≥1.5×；注意力显存取消耗明显下降；沿用 MoonBit 引擎现有质量门禁（回归 + selfcheck，不新增对拍测试），覆盖 SWA/full/GQA/window 边界。
 - 证据：`docs/evidence/l45-p3-gemm-flash-2026-12-21.log`。
 
@@ -284,7 +285,7 @@
 | evictions（32-token 运行） | 1431 | 不回归（replay_miss ≤150） | 观察不回归 | 观察不回归 |
 | miss_bytes / evict_bytes | 6.30 GB / 2.57 GB | 下降（replay 改善） | 无回归 | 无回归 |
 | Gemma4/MedGemma decode ms/forward | 270–310 / 206 ms | 不回归（±3%） | 不回归 | 不回归 |
-| 64-token prefill TTFT | 串行基线（P0 测） | — | ≥3× / ≥5×（P3） | ≥5× |
+| 64-token prefill TTFT | 串行外推 ~13.4 s / P2 8.06 s | — | P3 实测 3.84 s（约 3.5× 串行 / 2.1× P2） | ≥5× |
 | 512-token prefill TTFT | 串行外推约 105 s | — | ≥8× / ≥12×（P3） | ≥12× |
 | KV 显存 | 线性 `kv_cap` | 不变 | 不变 | kv_cap 4096 不线性增长 |
 | 回归测试数 | 176 | 176 全绿 | 176 全绿 | 176 全绿 |

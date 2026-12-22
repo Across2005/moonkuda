@@ -1,0 +1,86 @@
+=== L45 P3 (third slice) — 32-token register-blocked batch GEMM, 32-row expert gather/scatter, bulk I/O ===
+date: 2026-12-22
+baseline: 31c7a2b (L45 P3b FlashAttention prefill + unified K/V layout)
+host: i7-14650HX / 15.7 GB RAM / RTX 5060 Laptop 8 GB / E: NVMe
+
+--- implementation ---
+- new src/engine/gemma4_batch32_ptx.mbt:
+  * one common PTX emitter builds token-major wide batch GEMV kernels
+    (Y[n][m], X[n][k], n <= 32, one weight decode per element applied to
+    all active tokens in registers, same per-token lane/k accumulation
+    order as the single-token kernels):
+      - ptx_gemv_q4_0_b32  (entry gemv_q4_0_b32)
+      - ptx_gemv_q5_0_b32  (entry gemv_q5_0_b32)
+      - ptx_gemv_q8_0_b32  (entry gemv_q8_0_b32_tok)
+      - ptx_gemv_q4k_b32   (entry gemv_q4k_b32)
+      - ptx_gemv_f32_b32   (entry gemv_f32_b32, router logits)
+  * the 8-token kernels stay loaded for small groups; g4_linear_batch_dev
+    dispatches wide kernels only for token groups >= 16 (and up to 32),
+    and uses the 8-token kernels for groups <= 8, so the expert path with
+    small N_e does not pay predicated-off 32-token slots.
+- new src/engine/gemma4_gather32_ptx.mbt:
+  * ptx_gather_rows32 / ptx_scatter_acc32: 32-row expert gather and
+    weighted accumulate into the token-major routed accumulator; thread 0
+    selects the row's token/weight/first-flag from 32 scalar params via a
+    uniform branch table and broadcasts through shared memory (1 bar.sync).
+- src/engine/gemma4_dev.mbt:
+  * G4Kernels loads both the 8-token and wide 32-token kernel sets and
+    the 32-row gather/scatter kernels (old 8-row kernels remain available
+    as constants for other models);
+  * expert grouping in g4_prefill_layer_dev now takes up to 32 tokens per
+    expert per batch (up from 8); e_in/e_gu/e_act/e_down scratch sized for
+    32 rows; ordered by token id / ascending expert as before so the
+    weighted accumulation order is unchanged;
+  * prefill embedding now dequantizes the whole chunk on host once and
+    does ONE H2D copy (g4_embed_batch_upload); router logits for the chunk
+    are read back with ONE bulk D2H copy per layer instead of one blocking
+    read per token.
+
+--- output equality checks ---
+MedGemma 2 26B-A4B Q4_K_M, prompt 2,818,5279,529,7001,563, max_new=8:
+  G4GPU TOKENS: [9079, 236761, 106, 107, 818, 5279, 529, 9405] (unchanged)
+  G4GPU TIMING: build_ms=2547 gen_ms=3187 tokens=8
+  G4GPU: PASS
+
+MedGemma Q4_K_M 64-token prompt (pattern repeated), max_new=1:
+  G4GPU TOKENS: [7001]
+  G4GPU TIMING: build_ms=1734 gen_ms=3063 tokens=1
+    (P3b 3344 ms, P3a 3844 ms, P2 8063 ms)
+  G4GPU PLANE: hits1=0 misses=3306 evictions=1235 miss_bytes=5939586048
+    first_miss=3306 replay_miss=0  (unchanged)
+  G4GPU: PASS
+
+MedGemma Q4_K_M 512-token prompt (one full chunk), max_new=1:
+  G4GPU TOKENS: [5279]  (pattern continuation)
+  G4GPU TIMING: build_ms=1860 gen_ms=7437 tokens=1
+    (P3b 12406 ms, P3a 16172 ms, serial extrapolation ~105 s -> ~14.1x)
+  G4GPU PLANE: hits1=0 misses=3790 evictions=1899 miss_bytes=6809144320
+    first_miss=3790 replay_miss=0  (unchanged)
+  G4GPU: PASS
+
+Gemma4 26B-A4B QAT Q4_0, prompt 2,818,5279,529,7001,563, max_new=4:
+  G4GPU TOKENS: [9079, 236761, 107, 100] (unchanged)
+  G4GPU TIMING: build_ms=1610 gen_ms=1390 tokens=4
+  G4GPU: PASS
+
+Gemma4 QAT 64-token prompt, max_new=1:
+  G4GPU TOKENS: [7001]
+  G4GPU TIMING: build_ms=1921 gen_ms=4625 tokens=1
+  G4GPU: PASS
+
+MedGemma Q4_K_M, prompt 2,818,5279,529,7001,563, max_new=32:
+  G4GPU TOKENS: identical 32-token baseline sequence
+  G4GPU TIMING: build_ms=2688 gen_ms=8250 tokens=32
+    (P3b 8328, P3a 8921, P0 serial 10015)
+  G4GPU PLANE: hits1=12948 misses=3692 evictions=1617
+    first_miss=3198 replay_miss=494 (unchanged)
+  G4GPU: PASS
+
+--- tests ---
+moon check --target native --deny-warn: exit=0
+moon build --target native: exit=0
+moon test --target native --no-parallelize: Total tests: 176, passed: 176, failed: 0
+tools/check_l42_rules.py: PASS (113 source files / 38566 lines, violations=0)
+
+--- next slice (still L45 P4) ---
+- KV paging arena + paged attention (and paged flash) for kv_cap 512/4096.

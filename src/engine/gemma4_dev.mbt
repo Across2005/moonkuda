@@ -45,6 +45,11 @@ struct G4Kernels {
   kvwrite_b : KernelHandle
   gather_rows : KernelHandle
   scatter_acc : KernelHandle
+  q4_0_b32 : KernelHandle
+  q5_0_b32 : KernelHandle
+  q8_0_b32 : KernelHandle
+  q4k_b32 : KernelHandle
+  f32_b32 : KernelHandle
 }
 
 priv struct G4Geom {
@@ -243,6 +248,18 @@ fn g4_load_kernels() -> Result[G4Kernels, TransportError] {
       let q4k_b = match load_kernel(PTX_GEMV_Q4K_BATCH, "gemv_q4k_batch") {
         Ok(h) => h; Err(_) => return Err(Unsupported("load failed: gemv_q4k_batch"))
       }
+      let q4_0_b32 = match load_kernel(ptx_gemv_q4_0_b32(), "gemv_q4_0_b32") {
+        Ok(h) => h; Err(_) => return Err(Unsupported("load failed: gemv_q4_0_b32"))
+      }
+      let q5_0_b32 = match load_kernel(ptx_gemv_q5_0_b32(), "gemv_q5_0_b32") {
+        Ok(h) => h; Err(_) => return Err(Unsupported("load failed: gemv_q5_0_b32"))
+      }
+      let q8_0_b32 = match load_kernel(ptx_gemv_q8_0_b32(), "gemv_q8_0_b32_tok") {
+        Ok(h) => h; Err(_) => return Err(Unsupported("load failed: gemv_q8_0_b32_tok"))
+      }
+      let q4k_b32 = match load_kernel(ptx_gemv_q4k_b32(), "gemv_q4k_b32") {
+        Ok(h) => h; Err(_) => return Err(Unsupported("load failed: gemv_q4k_b32"))
+      }
       let q6k_b = match load_kernel(PTX_GEMV_Q6K_BATCH, "gemv_q6k_batch") {
         Ok(h) => h; Err(_) => return Err(Unsupported("load failed: gemv_q6k_batch"))
       }
@@ -251,6 +268,9 @@ fn g4_load_kernels() -> Result[G4Kernels, TransportError] {
       }
       let f32_b = match load_kernel(PTX_GEMV_F32_BATCH, "gemv_f32_batch") {
         Ok(h) => h; Err(_) => return Err(Unsupported("load failed: gemv_f32_batch"))
+      }
+      let f32_b32 = match load_kernel(ptx_gemv_f32_b32(), "gemv_f32_b32") {
+        Ok(h) => h; Err(_) => return Err(Unsupported("load failed: gemv_f32_b32"))
       }
       let gelu_rows = match load_kernel(PTX_GELU_MUL_ROWS, "gelu_mul_rows") {
         Ok(h) => h; Err(_) => return Err(Unsupported("load failed: gelu_mul_rows"))
@@ -264,11 +284,11 @@ fn g4_load_kernels() -> Result[G4Kernels, TransportError] {
       let kvwrite_b = match load_kernel(PTX_KV_WRITE_BATCH, "kv_write_batch") {
         Ok(h) => h; Err(_) => return Err(Unsupported("load failed: kv_write_batch"))
       }
-      let gather_rows = match load_kernel(PTX_GATHER_ROWS, "gather_rows") {
-        Ok(h) => h; Err(_) => return Err(Unsupported("load failed: gather_rows"))
+      let gather_rows = match load_kernel(ptx_gather_rows32(), "gather_rows32") {
+        Ok(h) => h; Err(_) => return Err(Unsupported("load failed: gather_rows32"))
       }
-      let scatter_acc = match load_kernel(PTX_SCATTER_ACC, "scatter_acc") {
-        Ok(h) => h; Err(_) => return Err(Unsupported("load failed: scatter_acc"))
+      let scatter_acc = match load_kernel(ptx_scatter_acc32(), "scatter_acc32") {
+        Ok(h) => h; Err(_) => return Err(Unsupported("load failed: scatter_acc32"))
       }
       Ok({ km: km, q4_0: q4_0, q5_0: q5_0, q8_0: q8_0,
            gelu_mul: gelu_mul, rope: rope, attn: attn,
@@ -277,7 +297,9 @@ fn g4_load_kernels() -> Result[G4Kernels, TransportError] {
            q8_0_b: q8_0_b, q4k_b: q4k_b, q6k_b: q6k_b, bf16_b: bf16_b,
            f32_b: f32_b, gelu_rows: gelu_rows, vec_mul_rows: vec_mul_rows,
            rope_b: rope_b, kvwrite_b: kvwrite_b, gather_rows: gather_rows,
-           scatter_acc: scatter_acc })
+           scatter_acc: scatter_acc, q4_0_b32: q4_0_b32,
+           q5_0_b32: q5_0_b32, q8_0_b32: q8_0_b32, q4k_b32: q4k_b32,
+           f32_b32: f32_b32 })
     }
   }
 }
@@ -299,6 +321,22 @@ fn g4_kernel_for(kn : G4Kernels, t : Int) -> Result[KernelHandle, TransportError
     Ok(kn.km.fbf16)
   } else {
     Err(Unsupported("gemma4 unsupported gemv type " + t.to_string()))
+  }
+}
+
+fn g4_wide_kernel_for(kn : G4Kernels, t : Int) -> KernelHandle? {
+  if t == 0 {
+    Some(kn.f32_b32)
+  } else if t == 2 {
+    Some(kn.q4_0_b32)
+  } else if t == 6 {
+    Some(kn.q5_0_b32)
+  } else if t == 8 {
+    Some(kn.q8_0_b32)
+  } else if t == 12 {
+    Some(kn.q4k_b32)
+  } else {
+    None
   }
 }
 
@@ -514,6 +552,45 @@ fn g4_embed_upload(m : GgufMeta, path : String, tok : Int, dst_dev : UInt64,
   }
   if h2d_async(dst_dev, buf, (dim * 4).to_int64(), stream) != 0 {
     return Err(Unsupported("token embedding H2D failed"))
+  }
+  Ok(())
+}
+
+fn g4_embed_batch_upload(m : GgufMeta, path : String, prompt : Array[Int],
+                         base : Int, n : Int, dst_dev : UInt64,
+                         dim : Int, scale : Float, stream : UInt64)
+  -> Result[Unit, TransportError] {
+  if n <= 0 { return Ok(()) }
+  let t = match gguf_tensor(m, "token_embd.weight") {
+    Some(x) => x
+    None => return Err(Unsupported("missing token_embd.weight"))
+  }
+  let gt = tensor_ggml_type(t)
+  let (be, bs) = block_geom(gt)
+  if be <= 0 || dim % be != 0 {
+    return Err(Unsupported("token_embd row geometry invalid"))
+  }
+  let row_bytes = (dim / be) * bs
+  let file_off = tensor_file_offset(m, t)
+  let pb = gg_path_bytes(path)
+  let big = FixedArray::make(n * dim, (0.0 : Float))
+  let row = FixedArray::make(dim, (0.0 : Float))
+  for j in 0..<n {
+    let tok = prompt[base + j]
+    let off = file_off + tok.to_int64() * row_bytes.to_int64()
+    let got = @ffi.moonku_gguf_dequant(pb, path.length(), off, gt, row, dim)
+    if got != dim {
+      return Err(Unsupported("token embedding row dequant failed"))
+    }
+    let dstoff = j * dim
+    if scale != (1.0 : Float) {
+      for i in 0..<dim { big[dstoff + i] = row[i] * scale }
+    } else {
+      for i in 0..<dim { big[dstoff + i] = row[i] }
+    }
+  }
+  if h2d_async(dst_dev, big, (n * dim * 4).to_int64(), stream) != 0 {
+    return Err(Unsupported("token embedding batch H2D failed"))
   }
   Ok(())
 }
@@ -1570,11 +1647,20 @@ fn g4_linear_batch_dev(f : G4TargetDev, t : Int, a_dev : UInt64,
     }
     return Ok(())
   }
+  let wide_opt = g4_wide_kernel_for(f.kn, t)
   let mut base = 0
   while base < n {
     let rem = n - base
-    let cnt = if rem > 8 { 8 } else { rem }
-    let r = launch_gemv_batch(kb, a_dev, ptr_off(x_dev, base * k),
+    let mut cnt = if rem > 8 { 8 } else { rem }
+    let mut kh = kb
+    match wide_opt {
+      Some(kw) => if rem >= 16 {
+        cnt = if rem > 32 { 32 } else { rem }
+        kh = kw
+      }
+      None => ()
+    }
+    let r = launch_gemv_batch(kh, a_dev, ptr_off(x_dev, base * k),
                                ptr_off(y_dev, base * m), m, k, cnt, stream)
     match r {
       Ok(_) => ()
@@ -1643,10 +1729,10 @@ fn g4_prefill_bufs_alloc(f : G4TargetDev, n : Int)
   let k = match alloc(n * kvmax) { Ok(v) => v; Err(e) => return Err(e) }
   let v = match alloc(n * kvmax) { Ok(v) => v; Err(e) => return Err(e) }
   let aout = match alloc(n * qmax) { Ok(v) => v; Err(e) => return Err(e) }
-  let e_in = match alloc(8 * dim) { Ok(v) => v; Err(e) => return Err(e) }
-  let e_gu = match alloc(8 * 2 * fe) { Ok(v) => v; Err(e) => return Err(e) }
-  let e_act = match alloc(8 * fe) { Ok(v) => v; Err(e) => return Err(e) }
-  let e_down = match alloc(8 * dim) { Ok(v) => v; Err(e) => return Err(e) }
+  let e_in = match alloc(32 * dim) { Ok(v) => v; Err(e) => return Err(e) }
+  let e_gu = match alloc(32 * 2 * fe) { Ok(v) => v; Err(e) => return Err(e) }
+  let e_act = match alloc(32 * fe) { Ok(v) => v; Err(e) => return Err(e) }
+  let e_down = match alloc(32 * dim) { Ok(v) => v; Err(e) => return Err(e) }
   Ok({ attn: attn, shared: shared, rx: rx, acc: acc, sx: sx, proj: proj,
        r_tmp: r_tmp, r_n: r_n, combined: combined, mixed: mixed, gate: gate,
        up: up, act: act, logits: logits, q: q, k: k, v: v, aout: aout,
@@ -1658,12 +1744,12 @@ fn g4_prefill_gather_launch(kh : KernelHandle, src : UInt64, dst : UInt64,
   -> Result[Unit, TransportError] {
   let cnt = toks.length()
   if cnt <= 0 { return Ok(()) }
-  let p = FixedArray::make(11, 0UL)
+  let p = FixedArray::make(35, 0UL)
   p[0] = src
   p[1] = dst
   p[2] = dim.to_uint64()
   for i in 0..<cnt {
-    if i < 8 { p[3 + i] = toks[i].to_uint64() }
+    if i < 32 { p[3 + i] = toks[i].to_uint64() }
   }
   launch2(kh, p, grid_for(dim, 256), cnt.reinterpret_as_uint(), 256U, stream)
 }
@@ -1674,15 +1760,15 @@ fn g4_prefill_scatter_launch(kh : KernelHandle, y : UInt64, acc : UInt64,
                              stream : UInt64) -> Result[Unit, TransportError] {
   let cnt = toks.length()
   if cnt <= 0 { return Ok(()) }
-  let p = FixedArray::make(27, 0UL)
+  let p = FixedArray::make(99, 0UL)
   p[0] = y
   p[1] = acc
   p[2] = dim.to_uint64()
   for i in 0..<cnt {
-    if i < 8 {
+    if i < 32 {
       p[3 + i] = toks[i].to_uint64()
-      p[11 + i] = f32p(ws[i])
-      p[19 + i] = if firsts[i] { 1UL } else { 0UL }
+      p[35 + i] = f32p(ws[i])
+      p[67 + i] = if firsts[i] { 1UL } else { 0UL }
     }
   }
   launch2(kh, p, grid_for(dim, 256), cnt.reinterpret_as_uint(), 256U, stream)
@@ -1861,8 +1947,12 @@ fn g4_prefill_layer_dev(f : G4TargetDev, bufs : G4PrefillBufs,
       let empty : Array[(Int, Float)] = []
       groups.push(empty)
     }
+    let all_logits = read_f32_dev(bufs.logits, n_tok * f.n_exp)
     for t in 0..<n_tok {
-      let logits = read_f32_dev(ptr_off(bufs.logits, t * f.n_exp), f.n_exp)
+      let logits = FixedArray::make(f.n_exp, (0.0 : Float))
+      for i in 0..<f.n_exp {
+        logits[i] = all_logits[t * f.n_exp + i]
+      }
       let probs = g4_softmax_host(logits)
       let picked = g4_topk(probs, f.topk)
       let mut sum : Float = 0.0
@@ -1916,7 +2006,7 @@ fn g4_prefill_layer_dev(f : G4TargetDev, bufs : G4PrefillBufs,
       let mut j0 = 0
       while j0 < g.length() {
         let rem = g.length() - j0
-        let cnt = if rem > 8 { 8 } else { rem }
+        let cnt = if rem > 32 { 32 } else { rem }
         let gtoks : Array[Int] = []
         let gws : Array[Float] = []
         let gflags : Array[Bool] = []
@@ -2034,13 +2124,10 @@ pub fn g4_target_gpu_prefill(f : G4TargetDev, prompt : Array[Int])
   let mut base = 0
   while base < n_prompt {
     let n = if n_prompt - base < chunk_cap { n_prompt - base } else { chunk_cap }
-    for t in 0..<n {
-      match g4_embed_upload(f.m, f.path, prompt[base + t],
-                              ptr_off(h0, t * f.dim), f.dim,
-                              f.embed_scale, stream) {
-        Ok(_) => ()
-        Err(e) => return Err(e)
-      }
+    match g4_embed_batch_upload(f.m, f.path, prompt, base, n, h0,
+                                  f.dim, f.embed_scale, stream) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
     }
     let mut cur = h0
     let mut other = h1

@@ -1,0 +1,71 @@
+=== L45 P2 — Gemma4/MedGemma batch prompt prefill (first working slice) ===
+date: 2026-12-21
+baseline parent: a44c24a (P0 profile/policy instrumentation)
+host: i7-14650HX / 15.7 GB RAM / RTX 5060 Laptop 8 GB / E: NVMe
+
+--- implementation (src/engine/gemma4_dev.mbt) ---
+- g4_prefill_layer_dev / g4_target_gpu_prefill:
+  * prompt is processed layer-major over chunks of up to 512 tokens (larger prompts
+    repeat chunks with continuous KV positions);
+  * per layer: attention is run per token with the existing g4_attn_dev into a
+    token-major attn buffer (KV written at base_pos+t, preserving causal order);
+  * shared FFN + pre_ffw_norm_2 + router norm/scale/mul are queued per token;
+  * router GEMVs for all tokens in the chunk write into a logits buffer and are
+    followed by ONE stream sync per layer (instead of one sync per token);
+  * top-k experts are grouped by expert id across the chunk;
+    plane_reader_reclaim() then prefetch of the union of gu/down slices per layer;
+    each union expert is fetched once and applied to all tokens routed to it;
+  * shared + routed combine, post-ffw norms, residual add and layer_out_scale are
+    applied per token;
+  * prefill scratch buffers are allocated through f.scratch_devs and freed by
+    g4_target_free;
+  * g4_target_gpu_generate uses the batch prefill for prompt.len >= 2 and keeps
+    the verified single-token path for prompt.len == 1; decode continuation is
+    unchanged.
+- No new PTX kernels yet (still single-token GEMV/GELU/attention/RoPE/KV write
+  per token); this slice establishes the layer-major orchestration, expert-union
+  streaming and batched router sync.
+
+--- output equality checks (existing MoonBit engine quality gates) ---
+MedGemma 2 26B-A4B Q4_K_M, prompt 2,818,5279,529,7001,563, max_new=8:
+  G4GPU TOKENS: [9079, 236761, 106, 107, 818, 5279, 529, 9405]
+  (identical to the pre-prefill baseline tokens)
+  G4GPU TIMING: build_ms=2500 gen_ms=3703 tokens=8
+  G4GPU PLANE: hits1=2456 hits2=0 misses=2664 evictions=589
+    hit1_pct=47 miss_bytes=4786163712 evict_bytes=1058635776
+    first_miss=2544 replay_miss=120
+  G4GPU: PASS
+
+Gemma4 26B-A4B QAT Q4_0, prompt 2,818,5279,529,7001,563, max_new=4:
+  G4GPU TOKENS: [9079, 236761, 107, 100]
+  G4GPU TIMING: build_ms=3047 gen_ms=2375 tokens=4
+  G4GPU PLANE: hits1=1006 hits2=0 misses=2168 evictions=0
+    hit1_pct=31 miss_bytes=3626422272
+  G4GPU: PASS
+
+--- 64-token prompt prefill scan (MedGemma Q4_K_M, max_new=1) ---
+prompt: 64 tokens (2,818,5279,529,7001,563 repeated + prefix of next)
+  before batched router sync: gen_ms=8468, tokens=[7001]
+  after batched router sync:  gen_ms=8063, tokens=[7001]
+  G4GPU BUILD: kv_cap=73 tier1=3721396224
+  G4GPU TIMING: build_ms=2250 gen_ms=8063 tokens=1
+  G4GPU PLANE: hits1=0 hits2=0 misses=3306 evictions=1235
+    hit1_pct=0 miss_bytes=5939586048 evict_bytes=2219244544
+    first_miss=3306 replay_miss=0
+  G4GPU: PASS
+  (estimated pre-prefill serial baseline: 65 forwards * ~206 ms ~= 13.4 s;
+   measured batch prefill is ~1.6-1.7x faster on this prompt; remaining time is
+   dominated by per-token GEMV launches / expert compute, which the next slice
+   addresses with batch GEMV/GEMM + FlashAttention.)
+
+--- tests ---
+moon check --target native --deny-warn: exit=0
+moon build --target native: exit=0
+moon test --target native --no-parallelize: see final run (expected 176/176)
+tools/check_l42_rules.py: PASS (109 source files / 36609+ lines, violations=0)
+
+--- next slice (still L45 P2/P3) ---
+- token-major batch GEMV for Q8_0 shared FFN (and Q4_K/Q5_0/Q4_0 for expert
+  groups) to cut per-token kernel launch count;
+- FlashAttention prefill kernel (causal/window/GQA online softmax);
+- KV paging arena + paged attention.

@@ -1369,12 +1369,20 @@ pub fn g4_target_gpu_generate(f : G4TargetDev, prompt : Array[Int],
     return Err(Unsupported("prompt+max_new exceeds kv_cap"))
   }
   let mut pos = 0
-  for t in prompt {
-    match g4_target_forward(f, t, pos) {
+  if prompt.length() >= 2 {
+    match g4_target_gpu_prefill(f, prompt) {
       Ok(_) => ()
       Err(e) => return Err(e)
     }
-    pos += 1
+    pos = prompt.length()
+  } else {
+    for t in prompt {
+      match g4_target_forward(f, t, pos) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+      pos += 1
+    }
   }
   let t0 = match g4_lmhead_argmax(f) { Ok(x) => x; Err(e) => return Err(e) }
   out.push(t0)
@@ -1451,4 +1459,305 @@ pub fn g4_target_variant(f : G4TargetDev) -> String {
     ", shared_ffn=" + g4_type_label(sh) +
     ", expert_gate_up=" + g4_type_label(gu) +
     ", expert_down=" + g4_type_label(de) + ")"
+}
+
+fn g4_prefill_layer_dev(f : G4TargetDev, lw : G4LayerDev,
+                        h_in : UInt64, h_out : UInt64,
+                        attn_buf : UInt64, shared_buf : UInt64,
+                        rx_buf : UInt64, acc_buf : UInt64,
+                        logits_buf : UInt64,
+                        base_pos : Int, n_tok : Int, stream : UInt64)
+  -> Result[Unit, TransportError] {
+  let s = f.sc
+  let km = f.kn.km
+  let dim = f.dim
+  let ff = f.ff
+  let fe = f.fe
+  let eps = f.eps
+  let block = 256
+
+  // 1) attention per token (writes attn_out into attn_buf[t]); KV append keeps
+  //    positions continuous for the following decode steps.
+  for t in 0..<n_tok {
+    let cur = ptr_off(h_in, t * dim)
+    let ao = match g4_attn_dev(f, lw, cur, f.kvks[lw.layer], f.kvvs[lw.layer],
+                               base_pos + t, stream) {
+      Ok(a) => a
+      Err(e) => return Err(e)
+    }
+    if d2d_async(ptr_off(attn_buf, t * dim), ao,
+                 (dim * 4).to_int64(), stream) != 0 {
+      return Err(Unsupported("g4 prefill attn copy failed"))
+    }
+  }
+
+  let kg = match g4_kernel_for(f.kn, lw.gate_t) {
+    Ok(k) => k; Err(e) => return Err(e)
+  }
+  let ku = match g4_kernel_for(f.kn, lw.up_t) {
+    Ok(k) => k; Err(e) => return Err(e)
+  }
+  let kd = match g4_kernel_for(f.kn, lw.down_t) {
+    Ok(k) => k; Err(e) => return Err(e)
+  }
+
+  if lw.is_moe {
+    let groups : Array[Array[(Int, Float)]] = []
+    for _ in 0..<f.n_exp {
+      let empty : Array[(Int, Float)] = []
+      groups.push(empty)
+    }
+    let inv_sqrt = (1.0 : Float) / @math.powf(Float::from_int(dim), (0.5 : Float))
+
+    // 2) per-token shared FFN + routed input norm + router top-k.
+    for t in 0..<n_tok {
+      let attn_t = ptr_off(attn_buf, t * dim)
+      let r1 = launch(km.rms, [attn_t, lw.ffn_norm, s.sh_x, dim.to_uint64(),
+                                  f32p(eps)], 1U, 32U, stream)
+      guard r1 is Ok(_) else { return Err(Unsupported("g4 prefill shared norm failed")) }
+      let sg = launch_fused_gemv(kg, lw.ffn_gate, s.sh_x, s.sh_gate, ff, dim, stream)
+      let su = launch_fused_gemv(ku, lw.ffn_up, s.sh_x, s.sh_up, ff, dim, stream)
+      guard sg is Ok(_) && su is Ok(_) else {
+        return Err(Unsupported("g4 prefill shared gate/up gemv failed"))
+      }
+      let ga = launch(f.kn.gelu_mul, [s.sh_gate, s.sh_up, s.sh_act, ff.to_uint64()],
+                        grid_for(ff, block), block.reinterpret_as_uint(), stream)
+      guard ga is Ok(_) else { return Err(Unsupported("g4 prefill shared gelu_mul failed")) }
+      let sd = launch_fused_gemv(kd, lw.ffn_down, s.sh_act, s.sh_out, dim, ff, stream)
+      guard sd is Ok(_) else { return Err(Unsupported("g4 prefill shared down gemv failed")) }
+      let p1 = launch(km.rms, [s.sh_out, lw.post_ffw_norm_1,
+                                    ptr_off(shared_buf, t * dim),
+                                    dim.to_uint64(), f32p(eps)], 1U, 32U, stream)
+      guard p1 is Ok(_) else { return Err(Unsupported("g4 prefill shared post norm failed")) }
+      let r2 = launch(km.rms, [attn_t, lw.pre_ffw_norm_2,
+                                    ptr_off(rx_buf, t * dim),
+                                    dim.to_uint64(), f32p(eps)], 1U, 32U, stream)
+      guard r2 is Ok(_) else { return Err(Unsupported("g4 prefill routed norm failed")) }
+      let r3 = launch(km.rms, [attn_t, f.ones, s.r_tmp, dim.to_uint64(),
+                                  f32p(eps)], 1U, 32U, stream)
+      guard r3 is Ok(_) else { return Err(Unsupported("g4 prefill router norm failed")) }
+      let sc1 = launch(km.scale, [s.r_tmp, s.r_tmp, dim.to_uint64(), f32p(inv_sqrt)],
+                         grid_for(dim, block), block.reinterpret_as_uint(), stream)
+      guard sc1 is Ok(_) else { return Err(Unsupported("g4 prefill router scale failed")) }
+      let mu1 = launch(km.mul, [s.r_tmp, lw.router_scale, s.r_tmp, dim.to_uint64()],
+                         grid_for(dim, block), block.reinterpret_as_uint(), stream)
+      guard mu1 is Ok(_) else { return Err(Unsupported("g4 prefill router mul failed")) }
+      let rg = launch(km.gemv_f32, [lw.router, s.r_tmp,
+                        ptr_off(logits_buf, t * f.n_exp), dim.to_uint64()],
+                        f.n_exp.reinterpret_as_uint(), 32U, stream)
+      guard rg is Ok(_) else { return Err(Unsupported("g4 prefill router gemv failed")) }
+    }
+    let router_sync_rc = stream_sync(stream)
+    if router_sync_rc != 0 {
+      return Err(Unsupported("g4 prefill router sync failed rc=" +
+        router_sync_rc.to_string()))
+    }
+    for t in 0..<n_tok {
+      let logits = read_f32_dev(ptr_off(logits_buf, t * f.n_exp), f.n_exp)
+      let probs = g4_softmax_host(logits)
+      let picked = g4_topk(probs, f.topk)
+      let mut sum : Float = 0.0
+      for e in picked { sum = sum + probs[e] }
+      for e in picked {
+        let ds = if e < lw.down_scales.length() {
+          lw.down_scales[e]
+        } else {
+          (1.0 : Float)
+        }
+        let p = if sum != (0.0 : Float) { probs[e] / sum } else { (0.0 : Float) }
+        groups[e].push((t, p * ds))
+      }
+    }
+
+    // 3) fetch the union of experts for this layer once, then apply each
+    //    expert to all tokens routed to it.
+    plane_reader_reclaim(f.plane)
+    for e in 0..<f.n_exp {
+      if groups[e].length() > 0 {
+        plane_prefetch(f.plane,
+          lw.gate_up_exps.file_off +
+          (e * lw.gate_up_exps.slice_bytes).to_int64(),
+          lw.gate_up_exps.slice_bytes)
+        plane_prefetch(f.plane,
+          lw.down_exps.file_off +
+          (e * lw.down_exps.slice_bytes).to_int64(),
+          lw.down_exps.slice_bytes)
+      }
+    }
+    let kgu = match g4_kernel_for(f.kn, lw.gate_up_exps.ggml_type) {
+      Ok(k) => k; Err(e) => return Err(e)
+    }
+    let kde = match g4_kernel_for(f.kn, lw.down_exps.ggml_type) {
+      Ok(k) => k; Err(e) => return Err(e)
+    }
+    let first_tok = FixedArray::make(n_tok, false)
+    for e in 0..<f.n_exp {
+      let g = groups[e]
+      if g.length() == 0 { continue }
+      let lp = "L" + lw.layer.to_string() + ".e" + e.to_string()
+      let fg = plane_fetch_expert(f.plane, f.path, lp + ".gu",
+          lw.gate_up_exps.file_off +
+          (e * lw.gate_up_exps.slice_bytes).to_int64(),
+          lw.gate_up_exps.slice_bytes, stream)
+      let a_gu = match fg {
+        Ok(a) => a
+        Err(er) => return Err(Unsupported(
+          "g4 prefill expert gu fetch failed: " + transport_error_string(er)))
+      }
+      let fd = plane_fetch_expert(f.plane, f.path, lp + ".down",
+          lw.down_exps.file_off +
+          (e * lw.down_exps.slice_bytes).to_int64(),
+          lw.down_exps.slice_bytes, stream)
+      let a_down = match fd {
+        Ok(a) => a
+        Err(er) => return Err(Unsupported(
+          "g4 prefill expert down fetch failed: " + transport_error_string(er)))
+      }
+      for j in 0..<g.length() {
+        let (t, wj) = g[j]
+        let gu = launch_fused_gemv(kgu, a_gu, ptr_off(rx_buf, t * dim),
+                                    s.e_gu, 2 * fe, dim, stream)
+        guard gu is Ok(_) else {
+          return Err(Unsupported("g4 prefill expert gu gemv failed " + lp))
+        }
+        let ep = launch(f.kn.gelu_mul, [s.e_gu, ptr_off(s.e_gu, fe), s.e_act,
+                                           fe.to_uint64()],
+                          grid_for(fe, block), block.reinterpret_as_uint(), stream)
+        guard ep is Ok(_) else { return Err(Unsupported("g4 prefill expert gelu_mul failed")) }
+        let dn = launch_fused_gemv(kde, a_down, s.e_act, s.e_out, dim, fe, stream)
+        guard dn is Ok(_) else { return Err(Unsupported("g4 prefill expert down gemv failed")) }
+        let acc_t = ptr_off(acc_buf, t * dim)
+        if !first_tok[t] {
+          let sc0 = launch(km.scale, [s.e_out, acc_t, dim.to_uint64(), f32p(wj)],
+                             grid_for(dim, block), block.reinterpret_as_uint(), stream)
+          guard sc0 is Ok(_) else { return Err(Unsupported("g4 prefill expert scale failed")) }
+          first_tok[t] = true
+        } else {
+          let adj = launch(km.scale_add, [s.e_out, acc_t, f32p(wj),
+                                             dim.to_uint64()],
+                             grid_for(dim, block), block.reinterpret_as_uint(), stream)
+          guard adj is Ok(_) else { return Err(Unsupported("g4 prefill expert scale_add failed")) }
+        }
+      }
+    }
+
+    // 4) combine shared + routed, post-FFN norm, residual add, layer scale.
+    for t in 0..<n_tok {
+      let attn_t = ptr_off(attn_buf, t * dim)
+      let acc_t = ptr_off(acc_buf, t * dim)
+      let shared_t = ptr_off(shared_buf, t * dim)
+      let out_t = ptr_off(h_out, t * dim)
+      let p2 = launch(km.rms, [acc_t, lw.post_ffw_norm_2, s.r_n,
+                                  dim.to_uint64(), f32p(eps)], 1U, 32U, stream)
+      guard p2 is Ok(_) else { return Err(Unsupported("g4 prefill routed post norm failed")) }
+      let cb1 = launch(km.add, [shared_t, s.r_n, s.combined, dim.to_uint64()],
+                         grid_for(dim, block), block.reinterpret_as_uint(), stream)
+      guard cb1 is Ok(_) else { return Err(Unsupported("g4 prefill moe combine failed")) }
+      let fnorm = launch(km.rms, [s.combined, lw.post_ffw_norm, s.mixed,
+                                     dim.to_uint64(), f32p(eps)], 1U, 32U, stream)
+      guard fnorm is Ok(_) else { return Err(Unsupported("g4 prefill moe post ffn norm failed")) }
+      let rad = launch(km.add, [s.mixed, attn_t, out_t, dim.to_uint64()],
+                         grid_for(dim, block), block.reinterpret_as_uint(), stream)
+      guard rad is Ok(_) else { return Err(Unsupported("g4 prefill ffn residual add failed")) }
+      if lw.layer_out_scale != (1.0 : Float) {
+        let os = launch(km.scale, [out_t, out_t, dim.to_uint64(),
+                                      f32p(lw.layer_out_scale)],
+                          grid_for(dim, block), block.reinterpret_as_uint(), stream)
+        guard os is Ok(_) else { return Err(Unsupported("g4 prefill layer output scale failed")) }
+      }
+    }
+  } else {
+    for t in 0..<n_tok {
+      let attn_t = ptr_off(attn_buf, t * dim)
+      let out_t = ptr_off(h_out, t * dim)
+      let r1 = launch(km.rms, [attn_t, lw.ffn_norm, s.sh_x, dim.to_uint64(),
+                                  f32p(eps)], 1U, 32U, stream)
+      guard r1 is Ok(_) else { return Err(Unsupported("g4 prefill dense norm failed")) }
+      let sg = launch_fused_gemv(kg, lw.ffn_gate, s.sh_x, s.sh_gate, ff, dim, stream)
+      let su = launch_fused_gemv(ku, lw.ffn_up, s.sh_x, s.sh_up, ff, dim, stream)
+      guard sg is Ok(_) && su is Ok(_) else {
+        return Err(Unsupported("g4 prefill dense gate/up gemv failed"))
+      }
+      let ga = launch(f.kn.gelu_mul, [s.sh_gate, s.sh_up, s.sh_act, ff.to_uint64()],
+                        grid_for(ff, block), block.reinterpret_as_uint(), stream)
+      guard ga is Ok(_) else { return Err(Unsupported("g4 prefill dense gelu_mul failed")) }
+      let sd = launch_fused_gemv(kd, lw.ffn_down, s.sh_act, s.sh_out, dim, ff, stream)
+      guard sd is Ok(_) else { return Err(Unsupported("g4 prefill dense down gemv failed")) }
+      let fnorm = launch(km.rms, [s.sh_out, lw.post_ffw_norm, s.mixed,
+                                     dim.to_uint64(), f32p(eps)], 1U, 32U, stream)
+      guard fnorm is Ok(_) else { return Err(Unsupported("g4 prefill dense post ffn norm failed")) }
+      let rad = launch(km.add, [s.mixed, attn_t, out_t, dim.to_uint64()],
+                         grid_for(dim, block), block.reinterpret_as_uint(), stream)
+      guard rad is Ok(_) else { return Err(Unsupported("g4 prefill ffn residual add failed")) }
+      if lw.layer_out_scale != (1.0 : Float) {
+        let os = launch(km.scale, [out_t, out_t, dim.to_uint64(),
+                                      f32p(lw.layer_out_scale)],
+                          grid_for(dim, block), block.reinterpret_as_uint(), stream)
+        guard os is Ok(_) else { return Err(Unsupported("g4 prefill layer output scale failed")) }
+      }
+    }
+  }
+  Ok(())
+}
+
+///| Batch prompt prefill: layer-major over chunks of up to 512 tokens.
+///| Prompt embeddings/KV are appended starting at position 0; the final
+///| token hidden is copied into f.hA for the LM head / decode continuation.
+pub fn g4_target_gpu_prefill(f : G4TargetDev, prompt : Array[Int])
+  -> Result[Unit, TransportError] {
+  let n_prompt = prompt.length()
+  if n_prompt <= 0 { return Ok(()) }
+  if n_prompt > f.kv_cap {
+    return Err(Unsupported("g4 prefill exceeds kv_cap"))
+  }
+  for tok in prompt {
+    if tok < 0 || tok >= f.vocab {
+      return Err(Unsupported("g4 token id out of range"))
+    }
+  }
+  let stream = f.stream
+  let chunk_cap = if n_prompt < 512 { n_prompt } else { 512 }
+  let total = chunk_cap * f.dim
+  let h0 = match g4_alloc_f32(total, f.scratch_devs) { Ok(v)=>v; Err(e)=>return Err(e) }
+  let h1 = match g4_alloc_f32(total, f.scratch_devs) { Ok(v)=>v; Err(e)=>return Err(e) }
+  let attn_buf = match g4_alloc_f32(total, f.scratch_devs) { Ok(v)=>v; Err(e)=>return Err(e) }
+  let shared_buf = match g4_alloc_f32(total, f.scratch_devs) { Ok(v)=>v; Err(e)=>return Err(e) }
+  let rx_buf = match g4_alloc_f32(total, f.scratch_devs) { Ok(v)=>v; Err(e)=>return Err(e) }
+  let acc_buf = match g4_alloc_f32(total, f.scratch_devs) { Ok(v)=>v; Err(e)=>return Err(e) }
+  let logits_buf = match g4_alloc_f32(chunk_cap * f.n_exp, f.scratch_devs) {
+    Ok(v) => v; Err(e) => return Err(e)
+  }
+  let mut base = 0
+  while base < n_prompt {
+    let n = if n_prompt - base < chunk_cap { n_prompt - base } else { chunk_cap }
+    for t in 0..<n {
+      match g4_embed_upload(f.m, f.path, prompt[base + t],
+                              ptr_off(h0, t * f.dim), f.dim,
+                              f.embed_scale, stream) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+    }
+    let mut cur = h0
+    let mut other = h1
+    for li in 0..<f.n_layers {
+      match g4_prefill_layer_dev(f, f.layers[li], cur, other,
+                                   attn_buf, shared_buf, rx_buf, acc_buf,
+                                   logits_buf, base, n, stream) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+      let tmp = cur
+      cur = other
+      other = tmp
+    }
+    if base + n >= n_prompt {
+      if d2d_async(f.hA, ptr_off(cur, (n - 1) * f.dim),
+                   (f.dim * 4).to_int64(), stream) != 0 {
+        return Err(Unsupported("g4 prefill final hidden copy failed"))
+      }
+    }
+    base = base + n
+  }
+  Ok(())
 }

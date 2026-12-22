@@ -241,6 +241,7 @@
 
 ### P2 — 批量 GEMV + 批处理 prefill（Gemma4/MedGemma 先行）
 
+- **P2 首版已落地（2026-12-21）**：Gemma4/MedGemma layer-major batch prefill（chunk ≤512）、按 expert 聚合 token 的 union 预取、每层一次 router sync；MedGemma 8-token 输出与基线一致，64-token prompt 首版约 8.06 s（串行外推约 13.4 s），证据见 `docs/evidence/l45-p2-batch-prefill-2026-12-21.log`。
 - WP3.1 补齐 Q4_0/Q5_0/Q4_K/Q6_K/Q8_0/BF16 batch GEMV；WP2 实现 Gemma4/MedGemma layer-major batch prefill（先 chunk=64，再调参）。
 - 目标：prefill 64-token ≥3×、512-token ≥8× 相对串行；最后 token logits/top-1 与串行一致；显存不超预算；decode 路径不变。
 - 验收：现有 176 项回归与 `selfcheck` C1–C5 保持通过（不新增对拍测试，质量由 MoonBit 引擎保证）；`g4_target_gpu_prefill` 接口文档化；记录 64/512 prompt 实测耗时与显存。

@@ -761,6 +761,7 @@ bash tools/run_batch_tests.sh \
 | ModelScope 候选模型调研（2026-12-18） | `docs/evidence/modelscope-candidates-2026-12-18.md` |
 | Nanbeige4.3-3B 架构与前向 | `docs/evidence/nanbeige-research-2026-12-18.md` |
 | 推理时模型实际尺寸与 Nanbeige 层常驻/NVMe 预取账本 | `docs/runtime-model-sizes.md` |
+| 论文素材：代码量、架构思路与布局、内存/效率实测、MoonBit 优势、引擎实践、兼容设计 | `docs/paper/MoonKUDA-paper-preparation.md` |
 | 验收日志 | `docs/evidence/selfcheck.log`、`docs/evidence/batch-hy-mt3.log` |
 
 ## 第三方许可与致谢

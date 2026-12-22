@@ -1,0 +1,81 @@
+=== L45 P3 (second slice) — Gemma4 FlashAttention prefill + [kh][cap][hd] V layout ===
+date: 2026-12-22
+baseline: 1e4862b (L45 P3a token-major batch GEMV + batched prefill ops)
+host: i7-14650HX / 15.7 GB RAM / RTX 5060 Laptop 8 GB / E: NVMe
+
+--- implementation ---
+- new src/engine/gemma4_flash_ptx.mbt:
+  * PTX_ATTN_G4_FLASH (attn_g4_flash): causal + sliding-window + GQA
+    prefill attention with online softmax, no global scores/probs.
+    Grid = (n_heads, n_tok), blockDim = head_dim (256 SWA / 512 full);
+    thread d owns output dimension d, Q/K/V/O accesses are coalesced
+    (K and V rows are both contiguous across d, Q/O token-major);
+    dot products reduce inside each warp via shfl then across warps via a
+    64-float ping-pong shared buffer (1 bar.sync per KV position);
+    softmax uses the same ex2.approx formulation as the decode kernel.
+    Per-token position = base_pos + t; SWA start = npos - window when
+    npos > window, causal end = npos (same bounds as the decode kernel).
+  * PTX_ATTN_G4_V (attn_g4_v): decode (token-major layout) two-pass
+    attention. Identical math and summation order to PTX_ATTN_G4; only the
+    V read index changes from [d][cap] to [m][hd] for the new V layout, so
+    decode outputs are unchanged.
+- src/engine/gemma4_batch_ptx.mbt:
+  * kv_write_batch now writes both K and V as [kh][cap][hd] (previously V
+    was transposed [kh][hd][cap]); the batched KV write is also reused for
+    the single-token decode path (grid.y = 1).
+- src/engine/gemma4_dev.mbt:
+  * G4Kernels loads attn_g4_v (decode) and attn_g4_flash (prefill) instead
+    of the old transposed-V attn_g4;
+  * g4_attn_dev uses kv_write_batch with gy=1 and attn_g4_v;
+  * g4_prefill_layer_dev replaces the per-token attention launch loop with
+    ONE attn_g4_flash launch per layer (grid = (n_heads, n_tok)).
+  * old PTX_ATTN_G4 / PTX_KV_WRITE remain untouched for other models.
+
+--- output equality checks ---
+MedGemma 2 26B-A4B Q4_K_M, prompt 2,818,5279,529,7001,563, max_new=8:
+  G4GPU TOKENS: [9079, 236761, 106, 107, 818, 5279, 529, 9405]  (unchanged)
+  G4GPU TIMING: build_ms=2672 gen_ms=3422 tokens=8  (P3a: 3593)
+  G4GPU: PASS
+
+Gemma4 26B-A4B QAT Q4_0, prompt 2,818,5279,529,7001,563, max_new=4:
+  G4GPU TOKENS: [9079, 236761, 107, 100]  (unchanged)
+  G4GPU TIMING: build_ms=1906 gen_ms=1984 tokens=4  (P3a: 2125)
+  G4GPU: PASS
+
+MedGemma 2 26B-A4B Q4_K_M, prompt 2,818,5279,529,7001,563, max_new=32:
+  G4GPU TOKENS: identical 32-token baseline sequence
+  G4GPU TIMING: build_ms=2860 gen_ms=8328 tokens=32
+    (P3a: 8921, P0 serial: 10015)
+  G4GPU PLANE: hits1=12948 misses=3692 evictions=1617
+    first_miss=3198 replay_miss=494  (unchanged)
+  G4GPU: PASS
+
+MedGemma Q4_K_M 64-token prompt (pattern repeated), max_new=1:
+  G4GPU TOKENS: [7001]
+  G4GPU TIMING: build_ms=1594 gen_ms=3344 tokens=1  (P3a: 3844, P2: 8063)
+  G4GPU PLANE: hits1=0 misses=3306 evictions=1235 miss_bytes=5939586048
+    first_miss=3306 replay_miss=0  (unchanged)
+  G4GPU: PASS
+
+Gemma4 QAT 64-token prompt, max_new=1:
+  G4GPU TOKENS: [7001]
+  G4GPU TIMING: build_ms=1907 gen_ms=4765 tokens=1  (P3a: 4687, I/O bound)
+  G4GPU: PASS
+
+MedGemma Q4_K_M 512-token prompt (one full chunk), max_new=1:
+  G4GPU TOKENS: [5279]  (pattern continuation)
+  G4GPU TIMING: build_ms=2531 gen_ms=12453 tokens=1
+    vs P3a: 16172 ms -> 1.30x faster; vs serial extrapolation ~105 s -> ~8.5x
+  G4GPU PLANE: hits1=0 misses=3790 evictions=1899 miss_bytes=6809144320
+    first_miss=3790 replay_miss=0  (unchanged)
+  G4GPU: PASS
+
+--- tests ---
+moon check --target native --deny-warn: exit=0
+moon build --target native: exit=0
+moon test --target native --no-parallelize: Total tests: 176, passed: 176, failed: 0
+tools/check_l42_rules.py: PASS (111 source files / 38123 lines, violations=0)
+
+--- next slice (still L45 P3/P4) ---
+- tiled quantized GEMM (shared-memory weight tiles, token tile > 8);
+- KV paging arena + paged attention (and paged flash).

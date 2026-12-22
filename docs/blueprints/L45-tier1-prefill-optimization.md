@@ -250,9 +250,10 @@
 ### P3 — 量化 GEMM（tiled）+ FlashAttention
 
 - **P3 上半已落地（2026-12-21）**：token-major batch GEMV（新 Q4_0/Q5_0/Q8_0/F32 batch 核 + 复用 Q4_K/Q6_K/BF16 batch 核，n≤8、权重一次解码供 8 token）以及批量 prefill 编排（批量 RMSNorm/RoPE/KV 写入/GELU/路由、专家分组 gather+batch+scatter 累加）；MedGemma 64-token prompt `gen_ms` 从 P2 的 8063 ms 降到 3844 ms（2.10×），输出仍为 `[7001]` 且 PLANE 计数不变；512-token prompt 16172 ms（串行外推约 105 s，约 6.5×），输出延续 `[5279]`；MedGemma 8-token、Gemma4 4-token、MedGemma 32-token 输出与既有基线逐 token 一致；176/176 测试与 L42 规则 PASS。证据：`docs/evidence/l45-p3-batch-gemv-2026-12-21.log`。
-- WP3.1 的 Q4_0/Q5_0/Q8_0/F32 batch 核与批量 prefill 已完成；剩余 WP3.2 分块 GEMM，以及 WP4 FlashAttention prefill（先非 paged flat KV）。
+- WP3.1 的 Q4_0/Q5_0/Q8_0/F32 batch 核与批量 prefill 已完成；剩余 WP3.2 分块 GEMM。
+- **WP4 FlashAttention prefill 已落地（2026-12-22）**：新增 `PTX_ATTN_G4_FLASH`（在线 softmax、因果 + SWA 窗口 + GQA，grid=(n_heads, n_tok)、blockDim=head_dim、线程 d 负责输出维 d，Q/K/V/O 全部合并访问，用 64-float ping-pong shared 缓冲做跨 warp 归约，无全局 scores/probs），V 缓存布局统一为 `[kh][cap][hd]`；decode 改用等价两遍 `PTX_ATTN_G4_V`（求和顺序不变）。MedGemma 64-token `gen_ms` 3844→3344 ms，512-token 16172→12453 ms（相对串行外推约 105 s 为 ~8.5×），32-token 8921→8328 ms；输出 token 全部不变。证据：`docs/evidence/l45-p3-flash-attn-2026-12-22.log`。
 - 目标：prefill 在 P2 基础上再提升 ≥1.5×；注意力显存取消耗明显下降；沿用 MoonBit 引擎现有质量门禁（回归 + selfcheck，不新增对拍测试），覆盖 SWA/full/GQA/window 边界。
-- 证据：`docs/evidence/l45-p3-gemm-flash-2026-12-21.log`。
+- 证据：`docs/evidence/l45-p3-batch-gemv-2026-12-21.log`、`docs/evidence/l45-p3-flash-attn-2026-12-22.log`。
 
 ### P4 — KV 分页与长上下文衔接
 
@@ -285,7 +286,7 @@
 | evictions（32-token 运行） | 1431 | 不回归（replay_miss ≤150） | 观察不回归 | 观察不回归 |
 | miss_bytes / evict_bytes | 6.30 GB / 2.57 GB | 下降（replay 改善） | 无回归 | 无回归 |
 | Gemma4/MedGemma decode ms/forward | 270–310 / 206 ms | 不回归（±3%） | 不回归 | 不回归 |
-| 64-token prefill TTFT | 串行外推 ~13.4 s / P2 8.06 s | — | P3 实测 3.84 s（约 3.5× 串行 / 2.1× P2） | ≥5× |
+| 64-token prefill TTFT | 串行外推 ~13.4 s / P2 8.06 s | — | P3 实测 3.34 s（约 4.0× 串行 / 2.4× P2） | ≥5× |
 | 512-token prefill TTFT | 串行外推约 105 s | — | ≥8× / ≥12×（P3） | ≥12× |
 | KV 显存 | 线性 `kv_cap` | 不变 | 不变 | kv_cap 4096 不线性增长 |
 | 回归测试数 | 176 | 176 全绿 | 176 全绿 | 176 全绿 |

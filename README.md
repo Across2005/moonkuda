@@ -754,6 +754,7 @@ bash tools/run_batch_tests.sh \
 | L45 P0 Tier1 baseline 与策略实验（pair-aware / LFU） | `docs/evidence/l45-p0-baseline-2026-12-21.log` |
 | L45 P2 Gemma4/MedGemma 批处理 prefill 首版 | `docs/evidence/l45-p2-batch-prefill-2026-12-21.log` |
 | L45 P3 token-major batch GEMV + 批量 prefill 编排（64-token 2.1×、512-token 16.2 s） | `docs/evidence/l45-p3-batch-gemv-2026-12-21.log` |
+| L45 P3 FlashAttention prefill + `[kh][cap][hd]` V 布局（64-token 3.34 s、512-token 12.45 s） | `docs/evidence/l45-p3-flash-attn-2026-12-22.log` |
 | 多语言文档页（README → HTML + translate.js） | `docs/index.html`、`tools/build_i18n_docs.py` |
 | DSpark 开源实现调研与 MoonKUDA 对齐 | `docs/evidence/minicpm5-dspark-research-2026-12-19.md` |
 | ModelScope 候选模型调研（2026-12-18） | `docs/evidence/modelscope-candidates-2026-12-18.md` |

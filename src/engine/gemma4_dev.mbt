@@ -27,8 +27,8 @@ struct G4Kernels {
   q8_0 : KernelHandle
   gelu_mul : KernelHandle
   rope : KernelHandle
-  kvwrite : KernelHandle
   attn : KernelHandle
+  attn_flash : KernelHandle
   a1 : KernelHandle
   a2 : KernelHandle
   a3 : KernelHandle
@@ -216,11 +216,11 @@ fn g4_load_kernels() -> Result[G4Kernels, TransportError] {
       let rope = match load_kernel(PTX_ROPE_NEOX_FULL, "rope_neox_full") {
         Ok(h) => h; Err(_) => return Err(Unsupported("load failed: rope_neox_full"))
       }
-      let kvwrite = match load_kernel(PTX_KV_WRITE, "kv_write") {
-        Ok(h) => h; Err(_) => return Err(Unsupported("load failed: kv_write"))
+      let attn = match load_kernel(PTX_ATTN_G4_V, "attn_g4_v") {
+        Ok(h) => h; Err(_) => return Err(Unsupported("load failed: attn_g4_v"))
       }
-      let attn = match load_kernel(PTX_ATTN_G4, "attn_g4") {
-        Ok(h) => h; Err(_) => return Err(Unsupported("load failed: attn_g4"))
+      let attn_flash = match load_kernel(PTX_ATTN_G4_FLASH, "attn_g4_flash") {
+        Ok(h) => h; Err(_) => return Err(Unsupported("load failed: attn_g4_flash"))
       }
       let a1 = match load_kernel(PTX_ARGMAX_SCAN1, "argmax_scan1") {
         Ok(h) => h; Err(_) => return Err(Unsupported("load failed: argmax_scan1"))
@@ -271,7 +271,8 @@ fn g4_load_kernels() -> Result[G4Kernels, TransportError] {
         Ok(h) => h; Err(_) => return Err(Unsupported("load failed: scatter_acc"))
       }
       Ok({ km: km, q4_0: q4_0, q5_0: q5_0, q8_0: q8_0,
-           gelu_mul: gelu_mul, rope: rope, kvwrite: kvwrite, attn: attn,
+           gelu_mul: gelu_mul, rope: rope, attn: attn,
+           attn_flash: attn_flash,
            a1: a1, a2: a2, a3: a3, q4_0_b: q4_0_b, q5_0_b: q5_0_b,
            q8_0_b: q8_0_b, q4k_b: q4k_b, q6k_b: q6k_b, bf16_b: bf16_b,
            f32_b: f32_b, gelu_rows: gelu_rows, vec_mul_rows: vec_mul_rows,
@@ -651,9 +652,10 @@ fn g4_attn_dev(f : G4TargetDev, lw : G4LayerDev, cur_in : UInt64,
   guard rq is Ok(_) && rk is Ok(_) else {
     return Err(Unsupported("g4 rope failed"))
   }
-  let kw = launch(f.kn.kvwrite, [kv_k, kv_v, s.k, s.v, pos.to_uint64(),
-                                   f.kv_cap.to_uint64(), hd.to_uint64()],
-                    nkv.reinterpret_as_uint(), hd.reinterpret_as_uint(), stream)
+  let kw = launch2(f.kn.kvwrite_b, [kv_k, kv_v, s.k, s.v, pos.to_uint64(),
+                                      f.kv_cap.to_uint64(), hd.to_uint64()],
+                    nkv.reinterpret_as_uint(), 1U,
+                    hd.reinterpret_as_uint(), stream)
   guard kw is Ok(_) else { return Err(Unsupported("g4 kv write failed")) }
   let seq = pos + 1
   let start = if lw.is_swa && seq > lw.window { seq - lw.window } else { 0 }
@@ -1690,7 +1692,6 @@ fn g4_prefill_layer_dev(f : G4TargetDev, bufs : G4PrefillBufs,
                         lw : G4LayerDev, h_in : UInt64, h_out : UInt64,
                         base_pos : Int, n_tok : Int, stream : UInt64)
   -> Result[Unit, TransportError] {
-  let s = f.sc
   let km = f.kn.km
   let dim = f.dim
   let ff = f.ff
@@ -1760,20 +1761,15 @@ fn g4_prefill_layer_dev(f : G4TargetDev, bufs : G4PrefillBufs,
                      hd.reinterpret_as_uint(), stream)
   guard kw is Ok(_) else { return Err(Unsupported("g4 prefill kv write failed")) }
   let group = nh / nkv
-  for t in 0..<n_tok {
-    let pos = base_pos + t
-    let seq = pos + 1
-    let start = if lw.is_swa && seq > lw.window { seq - lw.window } else { 0 }
-    let am = launch(f.kn.attn, [ptr_off(bufs.q, t * qd),
-                                  f.kvks[lw.layer], f.kvvs[lw.layer],
-                                  ptr_off(bufs.aout, t * qd), s.scores, s.probs,
-                                  seq.to_uint64(), f.kv_cap.to_uint64(),
-                                  hd.to_uint64(), group.to_uint64(),
-                                  start.to_uint64(), f32p(1.0)],
-                      nh.reinterpret_as_uint(), 32U, stream)
-    guard am is Ok(_) else {
-      return Err(Unsupported("g4 prefill attention failed"))
-    }
+  let is_swa_u : UInt64 = if lw.is_swa { 1UL } else { 0UL }
+  let am = launch2(f.kn.attn_flash,
+    [bufs.q, f.kvks[lw.layer], f.kvvs[lw.layer], bufs.aout,
+     base_pos.to_uint64(), f.kv_cap.to_uint64(), hd.to_uint64(),
+     group.to_uint64(), nh.to_uint64(), is_swa_u,
+     lw.window.to_uint64(), f32p(1.0)],
+    nh.reinterpret_as_uint(), n_tok_u, hd.reinterpret_as_uint(), stream)
+  guard am is Ok(_) else {
+    return Err(Unsupported("g4 prefill flash attention failed"))
   }
   match g4_linear_batch_dev(f, lw.o_t, lw.attn_o, bufs.aout, bufs.proj,
                              dim, qd, n_tok, stream) {

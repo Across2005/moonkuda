@@ -566,8 +566,9 @@ pub const PTX_ROPE_NEOX_BATCH : String =
   "DONE: ret;\n}\n"
 
 ///| Batched KV write: grid = (nkv, n_tok), block = hd threads.
-///| K cache [kh][cap][hd], V cache [kh][hd][cap]; k/v inputs are token-major
-///| [t][nkv][hd] (nkv = gridDim.x). params: p_kk,p_kv,p_k,p_v,p_base,p_cap,p_hd.
+///| K and V caches are both [kh][cap][hd] (L45 WP4 layout change); k/v inputs
+///| are token-major [t][nkv][hd] (nkv = gridDim.x).
+///| params: p_kk,p_kv,p_k,p_v,p_base,p_cap,p_hd.
 pub const PTX_KV_WRITE_BATCH : String =
   ".version 8.0\n" +
   ".target sm_90\n" +
@@ -593,8 +594,8 @@ pub const PTX_KV_WRITE_BATCH : String =
   " mul.lo.u32 %o1,%kh,%cap; add.u32 %o1,%o1,%pos; mul.lo.u32 %o1,%o1,%hd;\n" +
   " add.u32 %o1,%o1,%d; mul.lo.u32 %o1,%o1,4;\n" +
   " cvt.u64.u32 %a1,%o1; add.u64 %pkk,%pkk,%a1; st.global.f32 [%pkk],%x;\n" +
-  " mul.lo.u32 %o2,%kh,%hd; add.u32 %o2,%o2,%d; mul.lo.u32 %o2,%o2,%cap;\n" +
-  " add.u32 %o2,%o2,%pos; mul.lo.u32 %o2,%o2,4;\n" +
+  " mul.lo.u32 %o2,%kh,%cap; add.u32 %o2,%o2,%pos; mul.lo.u32 %o2,%o2,%hd;\n" +
+  " add.u32 %o2,%o2,%d; mul.lo.u32 %o2,%o2,4;\n" +
   " cvt.u64.u32 %a1,%o2; add.u64 %pkv,%pkv,%a1; st.global.f32 [%pkv],%y;\n" +
   "DONE: ret;\n}\n"
 

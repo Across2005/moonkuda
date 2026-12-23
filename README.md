@@ -1,5 +1,7 @@
 # MoonKUDA
 
+**语言 / Languages:** 简体中文 | [English](README.en.md)
+
 MoonKUDA 是 MoonBit 原生的本地大语言模型推理引擎核心。配置、句柄、算子目录、PTX 装载、decoder block 前向、采样、序列状态机、连续批处理与 KV 账本均由 MoonBit 控制；C 文件仅保留原子 ABI 桥接，包括动态加载 `nvcuda.dll`、文件读写、目录遍历、loopback socket 与 GGUF 张量按需反量化。GPU 路径通过 `nvcuda.dll` 做 PTX JIT 并发射 kernel；无 GPU 或驱动不可用时，CPU sim 后端执行同一套 MoonBit 代码。
 
 权重侧提供两条路径。MKW1 快照用于小模型加载与逐阶段数值对拍；GIDX 直连用于大 MoE 模型，只记录张量在原始 GGUF 中的偏移、维度与 ggml 类型，读取时按专家切片分块反量化，避免为 MoE 生成数十 GB FP32 中间文件。正确性判定采用 MoonKUDA 自洽性契约 C1-C5，不以 llama.cpp 逐层数值对齐为目标。
@@ -13,7 +15,16 @@ MoonKUDA 是 MoonBit 原生的本地大语言模型推理引擎核心。配置�
 - **它能做什么**：translate.js 是面向网页的开源 AI i18n 插件（npm 包 `i18n-jsautotranslate`），只需在页面中加入几行 JavaScript，即可自动扫描 DOM，将中文页面翻译为上百种语言，无需改造页面、无需语言配置文件、无需申请 API Key；支持浏览器语言自动识别、翻译术语/区域定制、缓存预加载、SEO 友好与私有化部署。
 - **开源许可**：**MIT License**（Copyright (c) 2025 xnx3）— 永久开源免费，允许使用、修改、分发与商业使用；本仓库保留了上游许可原文 `docs/vendor/translate.js/LICENSE`。
 - **项目仓库路径**：<https://github.com/xnx3/translate>（Gitee 镜像：<https://gitee.com/mail_osc/translate>）
-- **本仓库如何接入**：文档页 `docs/index.html` 由 `tools/build_i18n_docs.py` 从 `README.md` 自动生成，页面右上角固定语言菜单已接入 translate.js（本地副本 `docs/vendor/translate.js/translate.js`，配置本地语种 `chinese_simplified`、翻译通道 `client.edge`）；启用 GitHub Pages（仓库 `/docs` 目录）后，海外开发者可直接在浏览器右上角“🌐 语言 / Language”菜单切换外文阅读。README 更新后可运行 `python tools/build_i18n_docs.py` 重新生成该页面。
+- **本仓库如何接入**：文档页 `docs/index.html` 由 `tools/build_i18n_docs.py` 从 `README.md` 自动生成，页面右上角固定语言菜单已接入 translate.js（本地副本 `docs/vendor/translate.js/translate.js`，配置本地语种 `chinese_simplified`、翻译通道 `client.edge`）；启用 GitHub Pages（仓库 `/docs` 目录）后，海外开发者可直接在浏览器右上角“🌐 语言 / Language”菜单切换外文阅读。README 更新后可运行 `python tools/build_i18n_docs.py` 重新生成该页面。仓库同时提供英文版总览 [`README.en.md`](README.en.md)。
+
+## 最新进展（截至 2026-12-24）
+
+- **L45 Tier1 / prefill / 注意力 / KV 分页优化已落地 P0–P4**（详细数据见 `docs/blueprints/L45-tier1-prefill-optimization.md` 与 `docs/evidence/l45-*.log`）：
+  - Gemma4 / MedGemma 路径支持 layer-major **批处理 prefill**（chunk ≤512）、token-major **batch GEMV / 32-token 宽寄存器 GEMM**、**FlashAttention prefill**（在线 softmax + causal/SWA/GQA，无全局 scores/probs）与 **设备内 paged KV**（16-token 页、u64 页表、SWA 128 页环形回收、每层连续页缓冲）。
+  - MedGemma 64-token prompt `gen_ms` 从 P2 8.06 s 降到 3.06 s，512-token 从 16.17 s 降到 7.44 s（native debug）；paged KV 与 flat 输出逐 token 一致，`kv_cap=4096` 容量 960 MiB（flat 1.72 GiB），1563/2050-token 长 prompt 验证输出与吞吐持平。
+  - 回退开关：`G4_KV_PAGED=0`（flat KV）、`G4_KV_CAP=<n>`（覆盖逻辑 cap）、`G4_FLASH_ATTN=0` 等。
+- **当前验收口径**：`moon check --target native --deny-warn`、`moon build --target native`、`moon test --target native --no-parallelize` **176/176**、`tools/check_l42_rules.py` **PASS（115 源文件 / 39,077 行，0 违规）**。
+- 下方保留此前各阶段（L42/L43/L44 与历史验证日志）的原始说明与实测记录。
 
 ## 已测试模型与架构（实测覆盖）
 
@@ -59,7 +70,7 @@ MoonKUDA 是 MoonBit 原生的本地大语言模型推理引擎核心。配置�
 1. **不是 GPU 算力受限**：5060 Laptop 的 D2D 带宽（≈148 GB/s）远高于当前实际权重供给链路；qwen4exp 融合 GEMV 的 GPU 部分 `ms_fused≈0.45 s`，SSM 阶段已压到 127–153 ms。
 2. **容量受限导致流式供给**：约 20 GB 权重无法驻留本机，只能走 `E:` NVMe 与 PCIe 切片搬运（≈2.4–3.0 GB/s NVMe、15–26 GB/s pinned H2D）。hy-mt3 纯 GPU decode 实测 2.91 tok/s（344 ms/token）主要受 `E:` 读链与 1.064 GB/token 专家流量限制；qwen4exp 冷 token 2 曾出现 `ms_wait=702 ms`。
 3. **主机编排与同步受限**：qwen4exp 当前仍是 MoonBit 主机编排 + 1515 次独立 GEMV/stream sync；最新 token1 profile 中 `ms_sync≈352 ms`、`moe≈490 ms`、`hc≈194 ms`、`lm≈77 ms`，且日常为 native debug 构建，进一步放大了主机标量循环成本。
-4. **功能与调度边界**：当前为单流、单 token 串行；qwen4exp 仅支持短窗口 `pos<4`（QSA 长上下文 indexer 未实现）；无量化 GEMM / tensor-core / FlashAttention、无并发批处理与设备侧 PagedAttention。因此 qwen4exp 0.30–0.47 s/token（约 2.1–3.4 tok/s，L40 P1–P3 后）与 hy-mt3 2.9 tok/s 是“8 GB 主机 + 流式/分层供给 + 单流主机编排”的口径，不代表模型或 GPU 上限。
+4. **功能与调度边界**：当前为单流、单 token decode；qwen4exp 仅支持短窗口 `pos<4`（QSA 长上下文 indexer 未实现），qwen4exp / hy-mt3 仍无批量 prefill / FlashAttention / PagedAttention；Gemma4 / MedGemma 已在 L45 P0–P4 落地批处理 prefill、batch GEMV/32-token GEMM、FlashAttention prefill 与设备内 paged KV（`G4_KV_PAGED`），但尚无 tensor-core/WMMA、CUDA Graph 与并发批处理。因此 qwen4exp 0.30–0.47 s/token（约 2.1–3.4 tok/s，L40 P1–P3 后）与 hy-mt3 2.9 tok/s 是“8 GB 主机 + 流式/分层供给 + 单流主机编排”的口径，不代表模型或 GPU 上限。
 
 ### 主机档位区分与两个 MoE 模型的带宽上界
 
@@ -87,7 +98,7 @@ MoonKUDA 是 MoonBit 原生的本地大语言模型推理引擎核心。配置�
 - 当前 qwen4exp 在 8 GB 主机上每 token 仍有约 **725 次 stream sync / 1395 次 GEMV** 以及 MoonBit 主机编排；即使把权重搬到 H100/A100/RTX 5090 的显存，**直接搬运当前实现**也会先被主机调度、逐 GEMV 同步与 kernel 启动限制，不会自动达到上表 roofline。要达到上表量级需要完成 L41 P1–P3（MoE 全设备流水线、激活驻留、LM top-k、减少 sync）以及后续更激进的层融合/CUDA Graph，并在目标机实测。
 - 当前 hy-mt3 的 2.91 tok/s 与 qwen4exp 的 0.30–0.47 s/token 都来自本机 8 GB/15.7 GB RAM + E: NVMe 实测；强卡（32 GB / HBM）上没有本仓库实测数据，因此不给出“现实单流”承诺值，待 L41 完成并实测后再回填。
 - 消费旗舰/工作站 24–32 GB 档只能一次装一个模型：权重 19.5–20.5 GB 加状态、激活与 KV（qwen4exp 30 层 SSM delta 状态就 60 MiB，长上下文 KV 另计）会挤压显存；24 GB 卡（如 RTX 4090）余量很紧，可能需要限制上下文或部分卸载。64 GB RAM 可做 host 缓存，但装不下两模型全部权重。
-- 两模型当前都没有 prefill 批处理、并发调度和设备侧 PagedAttention；上表仅描述单流 decode 的权重带宽上界，不等于服务吞吐。qwen4exp 的长上下文能力仍受 `pos<4` 的 QSA 窗口限制，需完成 T5 indexer/pooled-key 后才能利用高显存主机的大上下文。
+- qwen4exp / hy-mt3 当前没有 prefill 批处理、并发调度和设备侧 PagedAttention（Gemma4 / MedGemma 已在 L45 P0–P4 具备批处理 prefill、FlashAttention 与设备内 paged KV）；上表仅描述单流 decode 的权重带宽上界，不等于服务吞吐。qwen4exp 的长上下文能力仍受 `pos<4` 的 QSA 窗口限制，需完成 T5 indexer/pooled-key 后才能利用高显存主机的大上下文。
 
 ### 更充裕环境下的推理速度预测（含 MiniCPM5 / DSpark）
 
@@ -206,7 +217,7 @@ tests/      MKW1 加载器单测夹具
 ```bash
 # 类型检查 / 单测（不需要 GPU）
 moon check --target native
-moon test --target native          # 174/174
+moon test --target native          # 176/176
 
 # CPU sim 端到端
 moon build --target native
@@ -369,7 +380,7 @@ MoonKUDA 目前是 **MoonBit 源码 + 原生 CLI/测试工程**：尚未打包�
 因此当前测试仍由开发者或 agent 在工作区终端直接调用命令完成：agent 负责确认模型/索引路径存在、选择具体 CLI 与参数、运行 `moon check/build/test` 或模型 smoke，并解析输出中的 `TOKENS`、`TIMING`、`STATS`、`PHASES`、`PLANE` 与 PASS/SKIP 标记做逐 token 对拍。仓库**没有** `moonkuda test --model ...` 这类自动发现/路由测试入口，也没有可直接交给外部 harness 的统一运行接口；纯逻辑/算子测试不需要真实大模型权重，但完整模型 CLI smoke 需要本地自备 GGUF/MKW1 权重（权重不入库，GIDX 内记录的是本机绝对路径）。
 
 ```bash
-# 无权重也能跑的回归（约 174 项；F: 盘不存在的 3 项块测试会 SKIP）
+# 无权重也能跑的回归（176 项；F: 盘不存在的 3 项块测试会 SKIP）
 moon check --target native --deny-warn
 moon build --target native
 python tools/check_l42_rules.py
@@ -603,7 +614,7 @@ SKIPPED 表示该架构的对应契约尚未定义；引擎不对其下结论，
 
 | 检查项 | 结果 | 证据 |
 | --- | --- | --- |
-| `moon check` / `moon test` | 0 error；174/174 通过 | 本地构建输出 |
+| `moon check` / `moon test` | 0 error；176/176 通过（`check_l42_rules.py` 115 文件 / 39,077 行 0 违规） | 本地构建输出；L45 证据 `docs/evidence/l45-p4-paged-kv-2026-12-24.log` |
 | L42 Phase 4 收敛 | tokenizer 统一分派、service bind/completion 收敛、catalog/workbench 保存 tree_path/capability/missing_nodes、selfcheck 由 spec 生成 `SC SPEC`；qwen4exp/hy_v3/gemma4 selfcheck PASS | `docs/evidence/l42-phase4-service-tokenizer-selfcheck-2026-12-18.log` |
 | L42 Phase 5 清理与防回归 | `tools/check_l42_rules.py` 扫 92 个源文件/10 个收敛结构文件 0 违规；fixture 必须带 `.spec.json`；旧 legacy 分支降级并留说明；`runnercheck`/`selfcheck` 回归 PASS | `docs/evidence/l42-phase5-cleanup-guard-2026-12-18.log` |
 | L43 Phase 0 sidecar 迁移 | `LazySnapshot.source_path` + `specwrite`；qwen4-exp/hy-mt3/gemma4moe GIDX 全部 `META: source=*.spec.json`；162/162，selfcheck/q4full 基线不变 | `docs/evidence/l43-phase0-spec-sidecar-2026-12-19.log` |
@@ -665,9 +676,9 @@ bash tools/run_batch_tests.sh \
 能力边界如下：
 
 - 生成 token 来自真实权重，但文本连贯性与困惑度未纳入契约；tokenizer `decode` 逐 token 拼接字节，未处理跨 token 的 UTF-8 边界。
-- 小模型与 hy_v3 生产前向仍以主机侧 FP32 编排为主；qwen4exp 已完成 GPU 加速前向（融合 GEMV + 异步切片预取 + SSM delta 设备常驻），但 HC/MoE/SSM 其余段仍有主机编排；无量化 GEMM / tensor-core / FlashAttention。
-- KV 块表与写时复制是管理层；device 侧 PagedAttention、抢占换出与 CUDA Graph 未实现。
-- 全量前向为单 token 串行、prompt 逐 token 重算，复杂度 O(n²)；无增量预填充优化。
+- 小模型与 hy_v3 生产前向仍以主机侧 FP32 编排为主；qwen4exp 已完成 GPU 加速前向（融合 GEMV + 异步切片预取 + SSM delta 设备常驻），但 HC/MoE/SSM 其余段仍有主机编排；qwen4exp / hy-mt3 尚无批量 prefill、FlashAttention 与量化 GEMM；Gemma4 / MedGemma 已有批处理 prefill、batch GEMV/32-token 宽寄存器 GEMM 与 FlashAttention prefill，但仍无 tensor-core/WMMA。
+- KV 块表与写时复制是管理层；Gemma4 / MedGemma 已实现设备内 paged KV（u64 页表、SWA 环形回收、paged flash/decode，`G4_KV_PAGED=0` 可回退 flat），其余模型的 device 侧 PagedAttention、抢占换出与 CUDA Graph 尚未实现。
+- Gemma4 / MedGemma 支持按 chunk ≤512 的批处理 prefill；其余模型全量前向仍为单 token 串行、prompt 逐 token 重算，复杂度 O(n²)。
 - HTTP 服务一次只绑定一个 ready 模型；MKW1 快照小模型服务走 full-stack，GIDX MoE 大模型（qwen4exp/hy-mt3）的完整 GPU 前向目前仍以 CLI `q4full`/`hyfull`/`selfcheck` 与引擎测试为主，服务对 GIDX 条目可能返回旧单层探针口径（`engine_scope=single-full-attention-layer`）。
 - 小快照旧 harness 保留，用于 GPU / sim 逐阶段数值验证，但不作为新架构前向验收门槛。
 - Nanbeige4.3-3B 现有两条 CLI 路径：`nbfull`（MKW1 F32 或 Q8_0 GIDX 主机流式）和 `nbgpu`（Q8_0 GIDX GPU looped 前向，层常驻 + 流式层 NVMe 预取）；尚未接入 HTTP 服务与 workbench catalog，GPU runner 仅支持 Q8_0 矩阵 + F32 norm、F32 KV（未做 F16 KV / 批量 prefill），Q4_K 导出待补。尺寸账本与实现细节见 `docs/runtime-model-sizes.md`。
@@ -757,6 +768,7 @@ bash tools/run_batch_tests.sh \
 | L45 P3 FlashAttention prefill + `[kh][cap][hd]` V 布局（64-token 3.34 s、512-token 12.45 s） | `docs/evidence/l45-p3-flash-attn-2026-12-22.log` |
 | L45 P3 32-token 宽寄存器 batch GEMM + 32 行专家 gather/scatter（64-token 3.06 s、512-token 7.44 s） | `docs/evidence/l45-p3-batch32-2026-12-22.log` |
 | L45 P4 设备内 KV 分页（u64 页表、SWA 128 页环形回收、连续页缓冲、paged flash/decode；paged vs flat 输出一致，kv_cap 4096 容量 960 MiB vs flat 1.72 GiB） | `docs/evidence/l45-p4-paged-kv-2026-12-24.log` |
+| 英文版仓库说明 | `README.en.md` |
 | 多语言文档页（README → HTML + translate.js） | `docs/index.html`、`tools/build_i18n_docs.py` |
 | DSpark 开源实现调研与 MoonKUDA 对齐 | `docs/evidence/minicpm5-dspark-research-2026-12-19.md` |
 | ModelScope 候选模型调研（2026-12-18） | `docs/evidence/modelscope-candidates-2026-12-18.md` |

@@ -1,0 +1,295 @@
+# MoonKUDA
+
+**Languages:** [简体中文](README.md) | English
+
+MoonKUDA is a MoonBit-native local LLM inference engine core. Configuration, handles, the operator catalog, PTX loading, decoder-block / SSM / MoE forward paths, sampling, sequence state machines, continuous batching and KV bookkeeping are controlled in MoonBit; the C layer is kept to an atomic ABI bridge (dynamic loading of `nvcuda.dll`, file I/O, directory traversal, loopback sockets and on-demand GGUF tensor dequantization). The GPU path JIT-compiles PTX through `nvcuda.dll`; without a GPU or driver, a CPU sim backend executes the same MoonBit code.
+
+Weights have two paths. MKW1 snapshots cover small-model loading and per-stage numerical checks; GIDX indexes point directly into the original GGUF file, storing only tensor offsets, dimensions and ggml types, and dequantize expert slices on demand instead of materializing tens-of-GB FP32 intermediates. Correctness is defined by MoonKUDA's self-consistency contract C1–C5 rather than by layer-by-layer numerical equality with llama.cpp.
+
+Repository: GitHub <https://github.com/Across2005/moonkuda> · GitLink <https://gitlink.org.cn/Across2005/moonkuda>
+
+This English file is the English overview of the repository. The [Chinese README](README.md) keeps the full historical validation logs; detailed blueprints and evidence live under `docs/`.
+
+## Latest updates (as of 2026-12-24)
+
+- **L45 Tier1 / prefill / attention / KV-paging optimization P0–P4 landed** (see `docs/blueprints/L45-tier1-prefill-optimization.md` and `docs/evidence/l45-*.log`):
+  - Gemma4 / MedGemma now support layer-major **batch prefill** (chunk ≤ 512), token-major **batch GEMV / 32-token register-tiled GEMM**, **FlashAttention prefill** (online softmax, causal + SWA + GQA, no global scores/probs), and **device-side paged KV** (16-token pages, u64 page tables, 128-page SWA ring reuse, contiguous per-layer page buffers).
+  - MedGemma 64-token prompt `gen_ms` dropped from 8.06 s (P2) to 3.06 s; 512-token from 16.17 s to 7.44 s (native debug). Paged and flat KV outputs match token-for-token; `kv_cap=4096` capacity is 960 MiB vs 1.72 GiB flat, and 1563/2050-token long prompts match flat in both output and throughput.
+  - Fallback switches: `G4_KV_PAGED=0` (flat KV), `G4_KV_CAP=<n>` (override logical cap), `G4_FLASH_ATTN=0`, etc.
+- **Current quality gates**: `moon check --target native --deny-warn`, `moon build --target native`, `moon test --target native --no-parallelize` **176/176**, and `tools/check_l42_rules.py` **PASS (115 source files / 39,077 lines, 0 violations)**.
+- New quality work does not add external oracle tests; correctness is enforced by the engine's own regression, self-consistency checks and baseline token sequences.
+
+## Multilingual docs (translate.js)
+
+`docs/index.html` is generated from `README.md` by `tools/build_i18n_docs.py` and embeds [translate.js](https://github.com/xnx3/translate) (MIT, local copy in `docs/vendor/translate.js/`) with a fixed top-right language menu. GitHub Pages served from `/docs` gives browser-side language switching. Regenerate with `python tools/build_i18n_docs.py` after README edits. Thanks to translate.js author **管雷鸣 (xnx3)** for the support.
+
+## Tested models and architectures
+
+Weights are not distributed in this repository; indexes and paths are under `docs/evidence/moonkuda/weights/` and in the evidence logs.
+
+| Model / architecture | Structure and size | Quantization / format | Verified paths and results |
+| --- | --- | --- | --- |
+| **MiniCPM5-15B-A2.5B** (`minicpm5_moe`) | 28 layers: layer 0 dense + 27 MoE (160 experts / top-16, expert_ffn=512, 1 shared expert), GQA 32/2×128, attention gate, FullNeoX RoPE, vocab 130560 | Q4_K_M (9.12 GB GGUF, GIDX streaming) | Host `m5full`/`m5gen`/`m5prompt`/`m5dspark`; GPU `m5gpu`/`m5dsparkgpu` (Tier0 resident + WeightPlane expert streaming); `selfcheck` C1–C5 PASS. GPU A/B (native debug, 8 GB): 32-token DSpark **3.36–3.38 s** vs target-only 4.27–4.39 s (~21–24% faster); 8-token 1.48 vs 1.81 s; 12-token prompt + 4 tokens 1.44 vs 2.05 s; outputs match token-for-token |
+| **DSpark draft** (`dflash`) | 5-layer Qwen3 backbone (dim=2048, ff=8192, nh=32/nkv=2×128) + `fc[10240,2048]` + `markov_w1/w2[256,130560]` + confidence head, `block_size=7`, shares target LM head | BF16 draft GGUF 862,445,472 B (GIDX) | Greedy speculative decoding with MiniCPM5 (`m5dspark`/`m5dsparkgpu`, `batch=0/1`, `p_min` prefix truncation); 32-token `p_min=0.7`: 11 proposals / 20 accepted / 38 target forwards |
+| **Qwen4-35B-A3B** (`qwen4exp`) | 40 trunk MoE layers (QSA/SSM structure; currently short window `pos<4`) | IQ1_S two shards, 20.5 GB (GIDX expert streaming) | GPU-accelerated `q4full`, single-token forward PASS (~0.30–0.47 s/token warm); `selfcheck` C1–C5 PASS |
+| **Hy-MT3-30B-A3B** (`hy_v3`) | 48 MoE layers (top-8, Q4_K_M) | 19.5 GB GGUF (GIDX) | Host `hyfull` / GPU resident + streaming forward and `selfcheck` C1–C5 PASS; 8 GB GPU decode ~2.91 tok/s (344 ms/token, limited by `E:` NVMe streaming) |
+| **gemma4 MoE (Gemma 4 26B-A4B QAT Q4_0)** | 30 MoE layers (128 experts / top-8, expert_ffn=704, shared FFN 2112); 25 SWA layers (hd=256, n_kv=8, window 1024) + 5 full layers (hd=512, n_kv=2) | Q4_0/Q6_K/F32 | GGUF (GIDX or `.gguf`). Host `gfull` PASS; GPU `g4gpu`/`gemma4gpu` (Tier0 resident + WeightPlane streaming + background reader): 4-token greedy output matches llama.cpp CPU oracle token-for-token, debug ~270–310 ms/forward; L45 batch prefill/FlashAttention/paged KV verified (4-token `[9079,236761,107,100]`, 64-token `[7001]`). Limits: requires `embedding_length_per_layer_input=0`, `attention.shared_kv_layers=0` |
+| **MedGemma 2 26B-A4B** | Same Gemma 4 architecture, independent weights/quant mix; 30 MoE layers, 25 SWA + 5 full | Q8_0/Q4_K/Q5_0/F32 (16.39 GB Q4_K_M) | `G4GPU MODEL: medgemma-2-26b-a4b-q4_k_m`; same GPU path, static 2.58 GB, Tier1 ~3.73 GB, active experts 862 MB/token; prefix matches llama.cpp oracle; 32-token coherent; L45 paged KV default (`G4_KV_PAGED=1`) with flat fallback; same PLE/shared-KV limits |
+| **Nanbeige4.3-3B** | Looped Transformer 22×2 layers | F32 MKW1 snapshot / Q8_0 GGUF 4.43 GB | Host `nbfull`/`full`, GPU `nbgpu` (22/22 or 17/22 resident + NVMe prefetch); main output `[13,13]`, tiny Q8_0 fixture `[17,31]`; ~48.75 ms/token (20.5 tok/s) fused full-resident |
+| **Qwen3.8-0.8B / Qwen3.5-2B dense/SSM** | 24 layers (18 SSM + 6 full-attention) + MTP | F32 MKW1 snapshots (3.01 GB / 7.53 GB) | Host full layers, unified Host Runner and `full`/`bench`; 0.8B all 284 tensors (800,881,920 B) resident with zero read-back diff; `selfcheck` coverage |
+
+## Status snapshot
+
+| Dimension | Current state |
+| --- | --- |
+| Control layer | MoonBit package `src/`: handles, operator catalog, model layers, sampling and scheduling all in MoonBit |
+| System bridge | Minimal C ABI; no engine policy in C |
+| Backend | Windows `nvcuda.dll` PTX JIT; CPU sim backend with the same semantics |
+| Weight formats | MKW1 snapshots; GGUF direct indexes GIDX v1 / v2 |
+| Dequantization | F32, Q4_0, Q8_0, Q4_K, Q6_K, BF16, IQ1_S; expert slices on demand |
+| Device ops | Base PTX ops + quantized fused GEMV kernels (Q4_K/Q8_0/Q5_K/Q6_K/BF16/IQ1_S/IQ2_XXS/IQ2_XS/IQ1_M with device lookup) + qwen4exp SSM delta GPU kernels; batch GEMV / 32-token GEMM, FlashAttention and paged KV for Gemma4/MedGemma |
+| Model coverage | MiniCPM5 + DSpark, Qwen4-35B-A3B, Hy-MT3-30B-A3B, Gemma4 / MedGemma, Nanbeige4.3-3B, Qwen3.8-0.8B / Qwen3.5-2B, generic ops / quantized fused kernels |
+| Validation | `selfcheck` C1–C5 (qwen4exp / hy_v3 / gemma4moe PASS, node-based C1–C4); 176 tests pass; `tools/check_l42_rules.py` PASS; evidence logs in `docs/evidence/` |
+| License | MIT; KUDA is referenced for design ideas only, no KUDA source included |
+
+## Design principles
+
+1. **Control and policy live in MoonBit.** C performs atomic operations only and holds no model state, routing rules or sampling logic.
+2. **Large weights never materialize as FP32 intermediates.** GIDX records metadata and dequantizes tensors by block; MoE experts are dequantized as individual expert slices rather than whole 3D tensors.
+3. **New architectures are not forced into old assertions.** Undefined contract items are reported as SKIPPED instead of misjudging layouts such as gemma4's fused gate_up.
+4. **Openness and licensing are judged separately.** Engine source, runtime kernels and model-weight licenses are three different questions.
+5. **Layer-by-layer numerical equality is not the correctness criterion.** llama.cpp remains an operator-level oracle; implementation details such as RoPE placement or residual order are not pass/fail gates.
+
+## Relation to KUDA
+
+MoonKUDA references KUDA's `ku*` handle-style API, its separation of control core and CPU simulation backend, and its validation style; it does not copy KUDA source and is independently implemented under MIT. Upstream KUDA's M0 scope has no PTX JIT, while MoonKUDA uses `nvcuda.dll` PTX JIT directly on Windows. NVIDIA CUDA itself is not open source; third-party compatible layers and drivers are.
+
+## Architecture
+
+```text
+MoonBit control layer
+  config / handles -> operator catalog -> decoder block / SSM / MoE -> sampling -> sequence / KV -> HTTP service
+        |                         |
+   GIDX / MKW1 weight parsing   selfcheck C1-C5
+        |                         |
+   raw GGUF files            C ABI stub
+                                  |
+                      nvcuda.dll PTX JIT / CPU sim
+```
+
+## Implemented capabilities
+
+| Layer | Contents |
+| --- | --- |
+| Operators | `vec_add` / `vec_mul` / `vec_scale` / `silu` / `rope` / `gelu` / `rmsnorm` / `softmax` / `gemv`, each with PTX and sim twins |
+| Blocks | Pre-norm, GQA per-head attention, QK-norm, attention output projection, SwiGLU FFN, residuals |
+| Runtime | Greedy / temperature / top-p sampling, EOS / max_tokens stopping, independent PRNG, sequence state machine, KV block ledger, prefix sharing and copy-on-write |
+| Scheduling | Multi-request continuous batching; request arrival order does not change tokens; explicit termination and reclamation on KV exhaustion |
+| Weights | MKW1 v2/v3 snapshot loading + FNV-1a checks; GIDX v1/v2 offset indexes; per-expert slice dequantization |
+| Full layers | Qwen3.8-0.8B 24 layers (18 SSM + 6 full attention), Qwen3.5-2B real weights |
+| MoE | Softmax / sigmoid routing, top-k, bias and weight normalization, shared + routed expert paths; gemma4 30 layers, hy_v3 48 layers, MiniCPM5 28 layers |
+| Service | Local GGUF discovery, catalog persistence, loopback HTTP `/health`, `/v1/models`, `/v1/completions`, `/v1/chat/completions` |
+| Workbench | `/ui` desktop workbench: disk-wide model search, availability grading, three-level connectivity probe (`meta` / `load` / `generate`) |
+
+## Directory structure
+
+```text
+src/
+  api.mbt table.mbt error.mbt                 handles, tables, error types
+  kernels.mbt block.mbt                       operators and decoder blocks
+  runtime.mbt sequence.mbt runner.mbt         sampling, sequence state machine, scheduling
+  weights.mbt lazy_weights.mbt                snapshot loading, GGUF direct access, lazy reads
+  ssm.mbt stack.mbt                           Gated Delta Net and full-layer stack
+  moe.mbt gemma4.mbt hy_v3.mbt                MoE routing and architecture forward paths
+  discover.mbt catalog.mbt catalog_load.mbt   model discovery and catalog
+  server.mbt service.mbt tokenizer.mbt        HTTP service and tokenizer
+  full_forward.mbt selfcheck.mbt main.mbt     full forward, contract checks, CLI harness
+  engine/     GPU engine library package: GGUF parsing, ModelSpec/arch specs, WeightPlane,
+              PTX kernels (batch GEMV/GEMM, FlashAttention, paged KV), model GPU runners
+  console/    typed HTML builder and /ui workbench page
+ffi/        atomic C ABI stub and MoonBit declarations
+tools/      GGUF export, quantization, tokenizer, GIDX, download and batch scripts
+docs/       blueprints, research, delivery reports, paper material and evidence logs
+tests/      MKW1 loader test fixtures
+```
+
+## Quick start
+
+Requires the MoonBit toolchain; the GPU path additionally requires Windows and an NVIDIA driver (`nvcuda.dll`).
+
+```bash
+# Type check / tests (no GPU required)
+moon check --target native
+moon test --target native          # 176/176
+
+# CPU sim end-to-end
+moon build --target native
+MOONKUDA_FORCE_SIM=1 ./_build/native/debug/build/src/src.exe
+
+# GPU end-to-end (when the driver is available)
+./_build/native/debug/build/src/src.exe
+```
+
+A wrapper script builds when needed and forwards arguments:
+
+```bash
+./moonrun.sh ginfo docs/evidence/moonkuda/weights/hy-mt3.gidx
+```
+
+### Real weights
+
+The repository does not contain `.bin` or `.gguf` files; small GIDX/`.idx` indexes and tokenizer generation scripts are tracked.
+
+```bash
+# 1. Edit MODELS at the top of tools/export_gguf_weights.py to point at local GGUF files
+python tools/export_gguf_weights.py
+
+# 2. Run with the snapshot
+MOONKUDA_WEIGHTS=docs/evidence/moonkuda/weights/qwen08b.bin \
+  ./_build/native/debug/build/src/src.exe
+```
+
+Model configs can be regenerated with `python tools/export_model_configs.py [out]` (defaults to `src/model_configs.mbt`).
+
+### Local discovery and HTTP service
+
+```bash
+# Discover local GGUF files and write catalog.json
+./_build/native/debug/build/src/src.exe discover --root E:/model/_snapshots
+
+# Export tokenizer
+python tools/export_tokenizer.py <model.gguf> E:/model/_snapshots/.moonkuda/<key>.mkt1
+
+# Start service: zero preload, models wake on request
+./_build/native/debug/build/src/src.exe serve \
+  --catalog E:/model/_snapshots/catalog.json \
+  --host 0.0.0.0 --port 8642 --idle-unload 300
+```
+
+The service preloads nothing; requests select `snapshot_ready=true` entries by `model`, switching models when needed, and unknown/not-ready ids return 503. Idle models are released after `--idle-unload` seconds. `--idle-exit <sec>` can make the process exit when idle.
+
+```bash
+./tools/moonkuda-ctl.sh start|stop|restart|status|models|test [model]|ui
+```
+
+The workbench (`/ui`) is implemented in MoonBit (`src/console/`) and offers disk-wide scanning, model listing and three-level connectivity tests. HTTP endpoints: `/api/workbench/models`, `/api/workbench/scan`, `/api/workbench/scan/<id>`, `/api/workbench/connect` (all with CORS and OPTIONS preflight).
+
+## Quality status and validation
+
+Current gates on the repository:
+
+| Check | Result |
+| --- | --- |
+| `moon check --target native --deny-warn` | 0 errors, 0 warnings |
+| `moon build --target native` | PASS |
+| `moon test --target native --no-parallelize` | **176/176** |
+| `tools/check_l42_rules.py` | **PASS (115 source files / 39,077 lines, 0 violations)** |
+| Self-consistency contract | C1–C5 PASS for qwen4exp / hy_v3 / gemma4moe; undefined items SKIPPED |
+
+### L45 prefill optimization curve (MedGemma Q4_K_M, native debug)
+
+| Stage | Key changes | 64-token prompt | 512-token prompt | 32-token gen | 8-token gen |
+| --- | --- | ---: | ---: | ---: | ---: |
+| P0 baseline | Serial forward; Tier1 profile | ~13.4 s (extrapolated) | ~105 s (extrapolated) | 10.0 s | — |
+| P2 | Layer-major batch prefill, expert union prefetch, one router sync/layer | 8.06 s | — | — | 3.70 s |
+| P3a | Token-major batch GEMV, batched norm/RoPE/KV/GELU/routing | 3.84 s | 16.17 s | 8.92 s | 3.59 s |
+| P3b | FlashAttention prefill, unified `[kh][cap][hd]` K/V layout, decode `attn_g4_v` | 3.34 s | 12.45 s | 8.33 s | 3.42 s |
+| P3c | 32-token register-tiled batch GEMM, 32-row expert gather/scatter | **3.06 s** | **7.44 s** | **8.25 s** | **3.19 s** |
+| P4 | Device-side paged KV (16-token pages, u64 page tables, SWA ring, contiguous per-layer buffers, paged flash/decode) | output/timing parity with flat | 9.27 s (paged) | 12.02 s (paged) | 4.83 s (paged) |
+
+P4 output equality: MedGemma 8/32/64/512/1563/2050-token prompts and Gemma4 4/64-token prompts are token-for-token identical between paged and flat KV. Paged KV capacity: 28.84 MB at `kv_cap=64` (same as flat), 237.90 MB at `kv_cap=521`, and 960 MiB at `kv_cap=4096` (flat 1.72 GiB; SWA ring fixed 800 MiB + full layers 160 MiB). 1563-token: paged 24.1 s vs flat 24.4 s; 2050-token (crosses the 128-block SWA table wrap at 2048 tokens): paged 30.1 s vs flat 29.8 s.
+
+### Self-consistency contract
+
+| ID | Invariant | Criterion |
+| --- | --- | --- |
+| C1-META | Index metadata consistency | `layers` / `dim` / `vocab` / `head_dim` / `heads` / `n_kv` > 0; under MoE `expert_used <= expert_count` |
+| C1-TENSORS | Required tensors present | embedding / output_norm / output / qkv / both norms exist |
+| C2-DIMS | Shapes match declarations | `emb=[dim,vocab]`; q/k inner dim = `dim`; `gate_exps=[dim,ffn_exp,E]` |
+| C3-REPLAY | Dequantization replayable | Same expert slice read twice is elementwise identical, finite and non-zero |
+| C4-ROUTE | Routing invariants | top-k count equals `expert_used`; indices in `[0,E)`; weights finite; distinct probes select distinct experts |
+| C5-FORWARD | Forward health and discrimination | Two tokens produce bounded non-zero RMS; hidden and logits finite; top-10 has discrimination |
+
+SKIPPED means the contract item is not defined for that architecture; it is not failed. `selfcheck` prints `SELF-CONTRACT: PASS` when all defined items pass.
+
+## CLI entry points
+
+`moonkuda` below means `./_build/native/debug/build/src/src.exe` or `./moonrun.sh`.
+
+| Subcommand | Purpose |
+| --- | --- |
+| `runmodel <snapshot.bin> [token_id] [steps]` | Unified Host Runner forward (ModelSpec Uniform/Hybrid/Looped) |
+| `runnercheck <snapshot.bin> [token_id]` | Host Runner vs legacy path A/B comparison |
+| `specdump <snapshot.bin\|model.gidx> [--json]` | Read-only ModelSpec schema v1 dump |
+| `specwrite <snapshot.bin\|model.gidx> [out.spec.json]` | Write schema v1 `.spec.json` sidecar |
+| `ginfo <gidx>` | Parse GIDX v1/v2 metadata and MoE extensions |
+| `gfull <gidx> <token>` | gemma4 30-layer host forward |
+| `g4gpu <target.gidx\|model.gguf> <id1,id2,...> [max_new_tokens]` (alias `gemma4gpu`) | gemma4/MedGemma GPU greedy generation (Tier0 resident + WeightPlane expert streaming); env `G4_KV_PAGED`, `G4_KV_CAP`, `G4_FLASH_ATTN`; prints `G4GPU KV:` paged/flat stats |
+| `hyfull <gidx> <token>` | hy_v3 48-layer full forward |
+| `selfcheck <gidx>` | Run self-consistency C1–C5 |
+| `discover --roots <a;b> --gidx-dir <dir> --out <file>` | Scan GGUF roots, associate GIDX, write catalog |
+| `serve --catalog <path> --host <addr> --port <n> --idle-unload <sec>` | Zero-preload HTTP service |
+| `full <snapshot> <prompt> <tokenizer>` | MKW1 full-layer forward |
+| `nbfull <snapshot.bin\|model.gidx> [token_id] [steps]` | Nanbeige host forward (MKW1 F32 or Q8_0 GIDX) |
+| `nbgpu <model.gidx> [token_id] [steps] [resident_layers]` | Nanbeige Q8_0 GPU looped forward (auto or forced residency) |
+| `m5full` / `m5gen` / `m5prompt` | MiniCPM5 host forward / greedy generation |
+| `m5gpu <target.gidx> <id1,id2,...> [max_new_tokens]` | MiniCPM5 GPU greedy generation |
+| `m5dspark <target.gidx> <draft.gidx> <id1,id2,...> [max_new_tokens] [p_min]` | MiniCPM5 + DSpark host speculative decoding |
+| `m5dsparkgpu <target.gidx> <draft.gidx> <id1,id2,...> [max_new_tokens] [p_min] [batch]` | MiniCPM5 + DSpark GPU speculative decoding |
+| `wbscan --roots <a;b> --depth <n> --timeout <ms> --cache <file>` | Disk-wide model discovery with cache |
+| `bench <snapshot.bin\|gidx> --tokens <n> --rounds <r>` | Full-layer generation metrics |
+
+## Model coverage and boundaries
+
+- Generated tokens come from real weights; text fluency/perplexity is not part of the contract, and tokenizer `decode` concatenates token bytes without cross-token UTF-8 boundary handling.
+- Small models and hy_v3 host paths still use host FP32 orchestration; qwen4exp has GPU-accelerated forward (fused GEMV + async slice prefetch + device SSM delta state), while HC/MoE/SSM orchestration remains on host; qwen4exp / hy-mt3 currently lack batch prefill, FlashAttention and quantized GEMM. Gemma4 / MedGemma have batch prefill, batch GEMV / 32-token register-tiled GEMM, FlashAttention prefill and device paged KV, but no tensor-core/WMMA.
+- KV block tables and copy-on-write are management layers; Gemma4 / MedGemma implement device-side paged KV (u64 page table, SWA ring reuse, paged flash/decode, flat fallback via `G4_KV_PAGED=0`), while other models' device PagedAttention, preemption/swap-out and CUDA Graph are not implemented.
+- Gemma4 / MedGemma support batch prefill in chunks ≤ 512; other models' full forward is still single-token serial with per-token prompt recomputation, O(n²).
+- The HTTP service binds one ready model at a time; GIDX MoE large models (qwen4exp/hy-mt3) are currently exercised through CLI `q4full`/`hyfull`/`selfcheck` and engine tests, and service responses for GIDX entries may use the legacy single-layer probe scope (`engine_scope=single-full-attention-layer`).
+- Qwen4exp is limited to short window `pos<4` (QSA long-context indexer not implemented); Gemma4 family requires `embedding_length_per_layer_input=0` and `attention.shared_kv_layers=0`.
+- Nanbeige4.3-3B has `nbfull` (MKW1 F32 / Q8_0 GIDX host) and `nbgpu` (Q8_0 GPU looped forward with layer residency + NVMe prefetch); HTTP service/catalog wiring and Q4_K export remain future work.
+
+## Runtime model sizes
+
+| Model | Local weight file size | Runtime working set / traffic |
+| --- | --- | --- |
+| Hy-MT3-30B-A3B | 19,502,694,048 B (19.50 GB, Q4_K_M) | Tier0 ≈2.33 GB; top-8 experts ≈1.064 GB/token (active total ≈3.4 GB/token) |
+| Qwen4-35B-A3B | 2 shards, 21,272,334,624 B total | Tier0 1.464 GB; active experts ≈0.25 GB/token; SSM delta state 60 MiB |
+| Gemma4 26B-A4B QAT | 14,439,363,264 B (Q4_0/Q6_K/F32) | Tier0 static 1,577,172,088 B; KV F32 450,560 B/position; paged KV capacity 28.84 MB@64 / 960 MiB@4096; active experts 802,897,920 B/token |
+| MedGemma 2 26B-A4B | 16,392,451,136 B (Q8_0/Q4_K/Q5_0/F32) | Tier0 static 2,578,676,856 B; KV F32 450,560 B/position; active experts 862,371,840 B/token; Tier1 ~3.73 GB |
+| MiniCPM5-15B-A2.5B | 9,115,883,936 B + DSpark draft 862,445,472 B | Host streaming 1,634,887,680 B/token; GPU target/draft paths above |
+| Nanbeige4.3-3B | MKW1 F32 16,679,202,816 B; Q8_0 GGUF 4,430,832,320 B | Q8_0 GPU 22/22 resident alloc 3,893,874,692 B; 17/22 streams 1,521,008,640 B/token; KV 360,448 B/token |
+
+Full breakdowns, per-layer sizes and formulas are in `docs/runtime-model-sizes.md`.
+
+## Documentation index
+
+| Topic | Location |
+| --- | --- |
+| Design overview | `docs/L3-moonkuda-design.md`, `docs/2026-12-06-moonkuda-delivery.md` |
+| Full engine blueprint | `docs/L4-full-engine-blueprint.md` |
+| Quantized weight loading | `docs/L5-quantized-weight-loading.md` |
+| Self-consistency contract | `docs/blueprints/self-consistency-contract.md` |
+| Tree-compatible engine (L42) | `docs/blueprints/L42-tree-engine-design.md`, `L42-adding-an-architecture.md` |
+| Runtime closure (L43) | `docs/blueprints/L43-runtime-closure.md` |
+| Tier1/prefill/FlashAttention/paged KV (L45) | `docs/blueprints/L45-tier1-prefill-optimization.md`, `docs/evidence/l45-*.log` |
+| Paged KV evidence | `docs/evidence/l45-p4-paged-kv-2026-12-24.log` |
+| Model size ledger | `docs/runtime-model-sizes.md` |
+| Paper preparation material | `docs/paper/MoonKUDA-paper-preparation.md` |
+| Multilingual docs page | `docs/index.html`, `tools/build_i18n_docs.py` |
+| Full evidence index | `README.md` (Chinese), `docs/evidence/` |
+
+## Third-party licenses and acknowledgements
+
+MoonKUDA's own code is MIT licensed (`LICENSE`). Upstream copyright and license texts are preserved in `LICENSE.ggml`:
+
+| Upstream | License | Relationship |
+| --- | --- | --- |
+| [ggml](https://github.com/ggml-org/ggml) | MIT, (c) 2023-2024 The ggml authors | IQ1_S grid table and block dequantization conventions in `ffi/moonkuda_stub.c` and `tools/export_gguf_weights.py` follow ggml |
+| [llama.cpp](https://github.com/ggml-org/llama.cpp) | MIT, (c) 2023-2024 The ggml authors | Forward algorithms in `src/ssm.mbt`, `stack.mbt`, `moe.mbt`, `gemma4.mbt`, `hy_v3.mbt` are independently implemented from public specifications; no llama.cpp source is embedded |
+| [ewokos](https://github.com/MisaZhu/ewokos) | Apache-2.0 | Design reference only for KUDA-style handle API and CPU/GPU twin layering; no source included |
+| [translate.js](https://github.com/xnx3/translate) | MIT, (c) 2025 xnx3 | Browser-side docs translation for `docs/index.html`; engine code does not depend on it |
+
+## License
+
+MIT; see `LICENSE`. Upstream KUDA / EwokOS are Apache-2.0; this project references their design ideas only and contains no code from them.

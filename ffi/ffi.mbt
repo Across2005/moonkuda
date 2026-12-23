@@ -50,6 +50,11 @@ pub extern "C" fn moonku_cu_memcpy_d2h(dst : FixedArray[Float], src : UInt64, by
 #borrow(src)
 pub extern "C" fn moonku_cu_memcpy_h2d_async(dst : UInt64, src : FixedArray[Float], bytes : Int64, stream : UInt64) -> Int = "moonku_cu_memcpy_h2d_async"
 
+///| Async H2D from a UInt64 table (KV page tables). The C entry point is the
+///| same generic pointer copy as the F32 variant.
+#borrow(src)
+pub extern "C" fn moonku_cu_memcpy_h2d_async_u64(dst : UInt64, src : FixedArray[UInt64], bytes : Int64, stream : UInt64) -> Int = "moonku_cu_memcpy_h2d_async"
+
 #borrow(dst)
 pub extern "C" fn moonku_cu_memcpy_d2h_async(dst : FixedArray[Float], src : UInt64, bytes : Int64, stream : UInt64) -> Int = "moonku_cu_memcpy_d2h_async"
 

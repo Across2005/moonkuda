@@ -288,7 +288,7 @@ flowchart TB
 
 关键预算规则（源码/实测一致）：
 
-- Gemma4/MedGemma：`Tier1 budget = min(free_VRAM - 768 MiB, 5.6 GB)`（不同提交/构建时刻实测值在 3.4–4.71 GB 之间波动，随 KV 容量与系统空闲显存变化）；构建日志示例：`kv_cap=64` 时 Gemma4 `tier1=4,713,349,120 B`，MedGemma `tier1=3,727,687,680 B`；`kv_cap=521` 时 MedGemma `tier1=3,398,434,816 B`（KV 增加约 202 MiB，且 free VRAM 有波动）。
+- Gemma4/MedGemma：`Tier1 budget = min(free_VRAM - 768 MiB, 5.6 GB)`，flat 与 paged KV 缓冲都在预算查询前分配（768 MiB 只覆盖 WDDM/scratch 预留）。不同提交/构建时刻实测值在 3.4–4.71 GB 之间波动；构建日志示例：`kv_cap=64` 时 Gemma4 `tier1=4,713,349,120 B`，MedGemma flat 与 paged 均 `tier1=3,727,687,680 B`（KV 容量同为 28,835,840 B）；`kv_cap=521` 时 MedGemma flat `3,398,434,816 B`、paged `3,461,349,376 B`（KV 容量 237,895,680 B）；`kv_cap=4096` 时 MedGemma paged `2,737,831,936 B`（分配 1,006,632,960 B = 960 MiB KV）对比 flat `1,898,971,136 B`（KV 线性占 1,845,493,760 B）。
 - MiniCPM5：reserve 768 MiB、cap 从 4.2 GB 提到 **5.2 GB**；实测 DSpark 预算 **4,876,926,976 B**（4.54 GiB），填满 **4,852,580,352 B** 且 `evictions=0`；纯 target 预算 5.6 GB，填充 4,601,438,208 B，`evictions=0`。
 - 模型权重文件大小、显存常驻与每 token 活跃流量的严格区分：
   - “权重文件大小”= 本地 GGUF/MKW1 文件字节；
@@ -324,7 +324,17 @@ Gemma4/MedGemma 家族（30 层：25 SWA `n_kv=8, hd=256, window=1024`；5 full 
 | 73 | 32,890,880 B | 64-token prompt + 1 生成 + 8 余量的实测构建 |
 | 512 | 230,686,720 B | 512-token 单 chunk 边界 |
 | 521 | 234,741,760 B | 512 prompt + max_new=1 + 8 余量 |
-| 4096 | 1,845,493,760 B（1.72 GiB） | 若不使用 KV 分页/滑窗回收会显著挤压 8 GB 预算（P4 动机） |
+| 4096 | 1,845,493,760 B（1.72 GiB） | flat 路径仍线性分配；paged 路径见下表 |
+
+P4 设备内 KV 分页（`G4_KV_PAGED=1` 默认，`G4_KV_PAGED=0` 回退 flat；页=16 token，页对 = K/V 两个 `[n_kv][16][hd]` plane，每层 u64 页表；每层一段连续页缓冲，容量 `min(pow2_table, ceil(kv_cap/16))` 页，表项按 token 触及惰性填入）：
+
+| 模式 / `kv_cap`（场景） | 触碰页 / 字节（`pages`/`bytes`） | 容量分配 `alloc` | Tier1 预算（同次构建） | 说明 |
+| --- | ---: | ---: | ---: | --- |
+| paged, 64（8-token） | 30 页 / 7,208,960 B | 28,835,840 B | 3,727,687,680 B | 与 flat 容量/预算完全一致；PLANE hits1=2,456 / misses=2,664 / evictions=589 / miss_bytes=4,786,163,712 / replay_miss=120 与 flat 逐项一致；32-token 触碰 90 页 / 21,626,880 B，hits1=12,948 / misses=3,692 / evictions=1,617 / miss_bytes=6,633,076,736 / replay_miss=494 亦与 flat 相同 |
+| paged, 4096（8-token） | 30 页 / 7,208,960 B | 1,006,632,960 B | 2,737,831,936 B | 容量 960 MiB = 25 SWA 层 ×128 页环（800 MiB，不随 cap 增长）+ 5 full 层 ×256 页（160 MiB，40,960 B/position）；flat 同 cap 预算 1,898,971,136 B（KV 1,845,493,760 B） |
+| paged, 521（512-token 单 chunk） | 960 页 / 230,686,720 B | 237,895,680 B | 3,461,349,376 B | 512 prompt 每层 32 页；`gen_ms=9,266`，输出 `[5279]` 与 flat 一致 |
+| paged, 1573（1563-token，4 chunk） | 2,940 页 / 706,478,080 B | 713,687,040 B | 2,995,781,632 B | 跨 window=1024；paged `gen_ms=24,125` vs flat `24,360`，输出 `[529, 7001]` 一致 |
+| paged, 2060（2050-token，5 chunk） | 3,845 页 / 923,402,240 B | 923,402,240 B | 2,811,232,256 B | 跨 SWA 页表 128 块回绕（2,048 token）；paged `gen_ms=30,062` vs flat `29,782`，输出 `[7001, 563]` 一致 |
 
 Prefill scratch 精确组成（`G4PrefillBufs` + h0/h1，单位 F32 元素）：
 
@@ -338,7 +348,7 @@ Prefill scratch 精确组成（`G4PrefillBufs` + h0/h1，单位 F32 元素）：
 ```
 
 - `n=64`：**16,539,648 B ≈ 15.77 MiB**；`n=512`：**125,378,560 B ≈ 119.57 MiB**；均登记在 `f.scratch_devs`，由 `g4_target_free` 统一释放；512-token 实测在 8 GB 卡上可成功分配且未 OOM（`kv_cap=521`，tier1 预算 3,398,434,816 B）。
-- 论文解读：8 GB 预算下，固定先扣 768 MiB 给桌面/WDDM，再在 KV、Tier1 专家缓存、prefill scratch 之间动态平衡；长上下文（4K）时 KV 占 1.72 GiB，必须引入 P4 的分页/滑动窗口回收，否则会挤压专家缓存导致命中率下降。
+- 论文解读：8 GB 预算下，先扣 768 MiB 给桌面/WDDM/scratch，再在 KV、Tier1 专家缓存、prefill scratch 之间动态平衡。P4 设备内 KV 分页落地后（2026-12-24）：SWA 层用 128 项（2 的幂，>=`ceil((window+chunk)/16)+1 = 97`）页表环形复用，长上下文时固定 800 MiB（25×128×256 KiB）；full 层页表按 `ceil(kv_cap/16)` 取 2 的幂，容量随 cap 线性但仅 40,960 B/position，最坏 160 MiB@4096；`kv_cap=4096` 总容量 960 MiB vs flat 1.72 GiB，`kv_cap=64` 容量与 flat 相同 28,835,840 B。内核用位掩码索引页表/页内偏移，每层连续页缓冲保证与 flat 同量级吞吐（早期共享 chunk arena 版本每层页分散到多个 2 MiB 对齐段，1563-token 退化到 85.5 s，改为连续缓冲后 24.1 s 与 flat 24.4 s 持平）。逻辑 `kv_cap` 与触碰页数解耦（`G4_KV_PAGED=0` 保留 flat 回退）。
 
 ### 3.5 主机内存与 pinned 预算
 
@@ -400,6 +410,8 @@ xychart-beta
 
 Gemma4 QAT 同期数据（prompt 5 / max_new=4）：P2 2,375 ms → P3a 2,125 ms → P3b 1,984 ms → P3c 1,390 ms（输出 `[9079,236761,107,100]` 不变）；64-token prompt prefill：P3a 4,687 ms → P3b 4,765 ms → P3c 4,625 ms（I/O 主导，输出 `[7001]` 不变）。
 
+P4 设备内 KV 分页（native debug，每层连续页缓冲 + 2 的幂位掩码页表）：MedGemma 8-token paged `gen_ms=4,828`（PLANE 与 flat 逐项一致：hits1=2,456 / misses=2,664 / evictions=589 / miss_bytes=4,786,163,712 / replay_miss=120）；32-token paged 12,016；64-token paged 7,297；512-token paged 9,266；Gemma4 4-token paged 3,000、64-token 9,031。长上下文：1563-token paged 24,125 vs flat 24,360；2050-token（跨 SWA 页表 128 块回绕）paged 30,062 vs flat 29,782。paged 与 flat 全部输出 token 一致（MedGemma 8/32/64/512/1563/2050 与 Gemma4 4/64-token）。P4 的收益是 KV 容量（kv_cap=4096 为 960 MiB vs flat 1.72 GiB，SWA 部分不随 cap 增长），吞吐与 flat 同量级。
+
 ### 4.4 优化前后瓶颈诊断（论文 Discussion 强素材）
 
 | 阶段/场景 | 实测指标 | 瓶颈判断与对应动作 |
@@ -409,6 +421,7 @@ Gemma4 QAT 同期数据（prompt 5 / max_new=4）：P2 2,375 ms → P3a 2,125 ms
 | P3a 512-token prompt | misses=3,790，miss_bytes=6,809,144,320 B；gen_ms 16,172 ms（有效 0.42 GB/s，远低于 I/O 上限） | 计算/启动受限：逐 token GEMV（每组 8 token）重复解码权重、逐 token attention；引出 FlashAttention 与 32-token batch GEMM |
 | P3b 512-token | 16,172 → 12,453 ms（1.30×） | FlashAttention 消除逐 token attention launch 与全局 scores/probs；V 合并访问 |
 | P3c 512-token | 12,453 → 7,437 ms（1.67×，相对 P3a 2.17×） | 32-token 权重复用 + 32 行专家 gather/scatter 把专家权重解码次数从 ~8 token/次降到 ~32 token/次；注意 32-token 谓词空转问题通过“小组走 8-token、大组走 32-token”双宽度分派解决（中间实验 12,406→13,562 ms 的回退被定位并修复） |
+| P4 paged KV（MedGemma） | 8/32/64/512/1563/2050-token 输出与 flat 逐 token 一致；kv_cap=4096 容量 960 MiB（触碰 30 页 / 7.2 MB），Tier1 2.74 GB（flat 同 cap 1.90 GB）；1563 paged 24.1 s vs flat 24.4 s；2050 wrap paged 30.1 s vs flat 29.8 s | 透明替换 flat。长 prompt 已是 4–5 个 chunk 的专家 union I/O + O(n·window) 注意力主导（2050-token miss_bytes=18.79 GB）；实现上连续页缓冲避免多分配段 L2 组/局部性退化（85.5 s→24.1 s），后续 query tiling / paged GEMM 降 TTFT |
 | Nanbeige Q8 全常驻 | 48.75 ms/token，每 token 约 7.23 GB 设备权重读取 → 148 GB/s | 已贴近实测 D2D 峰值（145–149 GB/s），下一步要靠更低比特量化（Q4_K）或批量 prefill 摊销，而不是继续合并 launch |
 | 混合精度兼容（MedGemma vs Gemma4） | 同一架构，Q4_0/Q6_K/F32 vs Q8_0/Q4_K/Q5_0/F32；同一设备路径输出均与 oracle 对齐 | 以 ggml type id 驱动的 kernel 选择表 + 按类型对齐回退，而不是为每个量化组合写独立模型路径 |
 
@@ -436,7 +449,7 @@ Gemma4 QAT 同期数据（prompt 5 / max_new=4）：P2 2,375 ms → P3a 2,125 ms
 - 架构能力树用枚举组合表达（`ScheduleSpec` = Uniform | Hybrid | Looped；`FfnSpec` = Dense | Moe；`ResidualSpec` = Standard | HyperConnection；`FusedKind` 量化内核类型），层执行器按枚举分派，新增能力=加特征叶节点而不是复制层循环。
 - `Result[T, TransportError]` + `suberror` + `guard ... is Ok(_) else { return Err(...) }` / `const ... else` 模式让设备/传输错误在每个调用点显式传播；kernel 启动、加载失败、非法 shape 都带定位信息（例如 `load failed: gemv_q4k_b32`、`g4 prefill router sync failed rc=...`）。
 - 模式匹配对 JSON/元数据解析（`@json`）、`ModelSpec` 反序列化、`SpecError{path, reason}` 校验、`TensorRole` 匹配都很自然；L42 后公共结构体不再堆叠架构字段。
-- 静态防回归：`tools/check_l42_rules.py` 扫描 113 源文件 / 38,566 行，禁止收敛模块里的 `arch == "..."`、`model_key` 前缀分支，并检查公共结构体不得新增架构专属字段，0 违规。
+- 静态防回归：`tools/check_l42_rules.py` 扫描 115 源文件 / 39,077 行（P4 后），禁止收敛模块里的 `arch == "..."`、`model_key` 前缀分支，并检查公共结构体不得新增架构专属字段，0 违规。
 
 ### 5.3 原生编译、零 GC 负担的设备句柄与内存布局控制
 
@@ -535,7 +548,7 @@ Gemma4 QAT 同期数据（prompt 5 / max_new=4）：P2 2,375 ms → P3a 2,125 ms
 | RAM 15.7 GB（可用 3–8 GB） | 权重不入 host 常驻；pinned reader 槽 54–304 MiB；Tier2 300 MB 预算 | 原始量化字节流式；专家切片按需；staging 顺序复用并及时释放 |
 | NVMe 2.4–3.0 GB/s，单线程 0.7 GB/s | `E:` 实测；`F:` HDD 仅 77–88 MB/s（退出热路径） | 256 槽 / 4 worker 后台 reader；按层 union 预取；KV/会话归档与热权重分离；snapshot 页对齐 4 KiB |
 | 不同架构/量化混合 | 7 类模型；Q4_0/Q5_0/Q8_0/Q4_K/Q6_K/BF16/IQ 系列；Gemma4 QAT 全 Q4_0 vs MedGemma Q8_0/Q4_K/Q5_0 | 声明式 ModelSpec 特征树 + `FusedKind` 类型表 + 统一 op 层；模型路径仅按元数据/张量类型分派，不写死模型名 |
-| 长上下文 KV 压力 | Gemma4 家族 450,560 B/position；kv_cap=4096 → 1.72 GiB | 当前 flat KV 有 `kv_cap` 上限；`kv_tier`/`block_store`/`kv_snapshot_v2` 已有页/块/快照基础；P4 规划设备内 KV 分页 + 环形 SWA 回收 |
+| 长上下文 KV 压力 | Gemma4 家族 450,560 B/position；flat kv_cap=4096 → 1.72 GiB | P4 已落地设备内 KV 分页：16-token 页 + u64 页表（2 的幂位掩码）+ SWA 128 页环形回收（800 MiB 固定）+ full 按 cap 线性（40,960 B/position）；kv_cap=4096 总容量 960 MiB，kv_cap=64 与 flat 同容量 28.8 MB；每层连续页缓冲保证与 flat 同吞吐；表项按触碰填充；`G4_KV_PAGED=0` 回退；`kv_snapshot_v2`/block_store 序列化留待后续 |
 | 无 CUDA Toolkit / 仅驱动 | Windows 驱动 `nvcuda.dll` | PTX JIT 直接加载；C stub 动态加载驱动符号；无 nvcc 依赖；无驱动时显式报错/CPU sim 路径 |
 
 ### 7.2 多模型兼容矩阵（实际能力与边界）
@@ -571,8 +584,8 @@ Gemma4 QAT 同期数据（prompt 5 / max_new=4）：P2 2,375 ms → P3a 2,125 ms
 3. **System Design**：2.x 架构图、ModelSpec 特征树、WeightPlane 四级缓存、统一 op 层、KV/snapshot；引用 3.2 预算公式。
 4. **Implementation**：量化格式表、PTX JIT、batch GEMV/FlashAttention、selfcheck/测试；引用代码量统计（表 1.1）与 C/MoonBit 比例图。
 5. **Evaluation**：代码统计、内存账本、多模型吞吐、L45 优化曲线（4.3 图 + 表）、消融（pair-aware/LFU、FlashAttention、32-token、双宽度分派）、带宽 roofline 对照。
-6. **Discussion**：MoonBit 语言优势与边界（第 5 节）、硬件约束兼容设计（第 7 节）、实践经验/缺陷案例（第 6 节）、限制（KV 分页未实现、QSA 长上下文、release 强卡预测未测、单流/服务覆盖范围）。
-7. **Conclusion & Future Work**：P4 KV 分页、5.x 跨模型统一、release 强卡基线、tensor-core/WGMMA 评估。
+6. **Discussion**：MoonBit 语言优势与边界（第 5 节）、硬件约束兼容设计（第 7 节）、实践经验/缺陷案例（第 6 节）、限制（KV 分页首版已落地；剩余：paged KV 快照/磁盘层、QSA 长上下文、release 强卡预测未测、单流/服务覆盖范围）。
+7. **Conclusion & Future Work**：paged KV 的 snapshot/磁盘冷页与 5.x 跨模型统一、release 强卡基线、tensor-core/WGMMA 评估。
 
 ### 8.2 直接可用的图（本文件内）
 
@@ -591,13 +604,13 @@ Gemma4 QAT 同期数据（prompt 5 / max_new=4）：P2 2,375 ms → P3a 2,125 ms
 - **构建口径**：多数实测为 native debug；Nanbeige/部分历史数据给出 release 对照，论文中每个数字都应标注构建类型与测量日期。
 - **预热/热态**：`E:` 页面缓存、GPU 热态、桌面占用会造成 10–30% 波动（如 Gemma4 4-token 1.39–2.38 s、MiniCPM5 多次运行区间）；优先引用同会话 A/B 与区间而非单点。
 - **外推≠实测**：64/512-token 串行基线的 13.4 s / 105 s 是按 206 ms/forward 外推，不是单独测量；强卡预测数值均为推算上界，论文中不得写成实测。
-- **未完成项**：KV 分页（P4）尚未落地；SWA window >1024 边界尚未用真实长 prompt 实测（当前最长 512 token）；Qwen4exp QSA 长上下文、Gemma4 PLE/共享 KV、HTTP 服务对最新 GPU CLI 的覆盖均未完成。
+- **未完成项**：设备内 KV 分页（P4 首版）已落地；1563-token（跨 window=1024）与 2050-token（跨 SWA 页表 128 块回绕，2,048 token）prompt 均验证 paged=flat 输出与吞吐；尚未做的有 paged KV 的 `kv_snapshot_v2`/block_store 冷页落盘、4K 以上超长上下文实测、Qwen4exp QSA 长上下文、Gemma4 PLE/共享 KV、HTTP 服务对最新 GPU CLI 的覆盖。
 - **README 历史残留**：README 部分段落仍写“174/174”，当前实际测试为 **176/176**；论文与最终版 README 应统一为 176/176（并注明含 3 项 F: 盘块测试在无 F: 环境打印 SKIP 但计入通过的历史口径）。
 
 ### 8.4 待补实验/数据清单（论文后续）
 
-1. **KV 分页（L45 P4）**：实现设备内 KvArena/页表 + paged attention，测 kv_cap 64/512/4096 下 VRAM 不线性增长、Tier1 预算稳定、输出一致。
-2. **长上下文/SWA 边界**：>1024 token prompt 在 SWA 层（window=1024）与 full 层上的输出与吞吐；验证 FlashAttention window 裁剪是否正确。
+1. **KV 分页（L45 P4）**：设备内 paged 页表 + paged attention 首版已落地（2026-12-24）；kv_cap 64/512/4096 输出一致，容量 28.8 MB / 238 MB / 960 MiB（flat 同 cap 1.72 GiB），8-token kv_cap=4096 只触碰 30 页 / 7.2 MB；数据见 3.4 与证据日志；剩余：paged KV 与 kv_snapshot_v2/block_store 的序列化/磁盘冷页、4K 超长上下文实测。
+2. **长上下文/SWA 边界**：1563-token（4 chunk，跨 window=1024）paged/flat 输出均为 `[529,7001]`（24.1 vs 24.4 s）；2050-token（5 chunk，跨 128 块页表回绕）均为 `[7001,563]`（30.1 vs 29.8 s）；仍待补 4K 级长度与注意力 query tiling 后的 TTFT 数据。
 3. **release 构建全量基线**：在 Gemma4/MedGemma/MiniCPM5/Nanbeige 上补 release 与 debug 对照，给出论文主表最终口径。
 4. **强卡 roofline 实测**：如条件允许，在 24–32 GB 消费旗舰或 48–80 GB 工作站/数据中心卡上回填 L45 prefill/decode 实测，区分算力上限与当前 8 GB 瓶颈。
 5. **跨模型统一接口（P5）**：把 batch prefill/GEMM/FlashAttention/paged KV 抽象到 engine 层，接入 qwen4exp / MiniCPM5 / Nanbeige，评估代码复用率与性能。
@@ -615,6 +628,6 @@ Gemma4 QAT 同期数据（prompt 5 / max_new=4）：P2 2,375 ms → P3a 2,125 ms
 | 原始 KUDA 风格分层设计 | `docs/L3-moonkuda-design.md`、`docs/L4-full-engine-blueprint.md`、`docs/2026-12-06-moonkuda-delivery.md` |
 | 存储/KV 分层/快照 | `docs/blueprints/L28-gpu-ssd-tier.md`、`L29-windows-block-kv-tier.md`、`L30-kv-snapshot-resume.md`、`L34-coalesced-snapshot-v2.md`、`L39-e-nvme-gpu-coop.md` |
 | 模型 bring-up 与 GPU 路径 | `docs/evidence/gemma4-gpu-2026-12-21.log`、`medgemma-26b-gpu-2026-12-21.log`、`l44-nanbeige-q8-bench-2026-12-19.log`、`l44-nanbeige-attn-fusion-2026-12-19.log`、`l44-minicpm5-gpu-storage-reader-2026-12-21.log`、`l44-minicpm5-dspark-gpu-*.log`、`l37/l38/l39/l40-*.log` |
-| L45 Tier1/prefill 优化 | `docs/blueprints/L45-tier1-prefill-optimization.md`、`docs/evidence/l45-p0-baseline-2026-12-21.log`、`l45-p2-batch-prefill-2026-12-21.log`、`l45-p3-batch-gemv-2026-12-21.log`、`l45-p3-flash-attn-2026-12-22.log`、`l45-p3-batch32-2026-12-22.log` |
+| L45 Tier1/prefill 优化 | `docs/blueprints/L45-tier1-prefill-optimization.md`、`docs/evidence/l45-p0-baseline-2026-12-21.log`、`l45-p2-batch-prefill-2026-12-21.log`、`l45-p3-batch-gemv-2026-12-21.log`、`l45-p3-flash-attn-2026-12-22.log`、`l45-p3-batch32-2026-12-22.log`、`l45-p4-paged-kv-2026-12-24.log` |
 | 正确性契约/回归 | `docs/blueprints/self-consistency-contract.md`、`tools/check_l42_rules.py`、`docs/evidence/l42-phase*.log`、`l43-phase*.log` |
 | 代码规模/PTX/测试统计 | 本次直接统计（2026-12-22，HEAD `247eb4e`）：`src/` 143 `.mbt` / 44,909 行；`ffi/` 3,811 C + 320 MoonBit；`moon test` 176/176；`check_l42_rules.py` 113 源文件 / 38,566 行；`docs/evidence` 140 log / 11,021 行 |

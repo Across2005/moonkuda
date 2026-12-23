@@ -1626,6 +1626,10 @@ debug 约 0.145 tok/s），与引擎测试中的纯 GPU 设备层循环（93 tok
 <td><code>docs/evidence/l45-p3-batch32-2026-12-22.log</code></td>
 </tr>
 <tr>
+<td>L45 P4 设备内 KV 分页（u64 页表、SWA 128 页环形回收、连续页缓冲、paged flash/decode；paged vs flat 输出一致，kv_cap 4096 容量 960 MiB vs flat 1.72 GiB）</td>
+<td><code>docs/evidence/l45-p4-paged-kv-2026-12-24.log</code></td>
+</tr>
+<tr>
 <td>多语言文档页（README → HTML + translate.js）</td>
 <td><code>docs/index.html</code>、<code>tools/build_i18n_docs.py</code></td>
 </tr>

@@ -109,6 +109,11 @@ pub fn h2d_async(dst : UInt64, src : FixedArray[Float], bytes : Int64, stream : 
   @ffi.moonku_cu_memcpy_h2d_async(dst, src, bytes, stream)
 }
 
+///| Enqueue an async H2D copy from a UInt64 table (KV page table entries).
+pub fn h2d_async_u64(dst : UInt64, src : FixedArray[UInt64], bytes : Int64, stream : UInt64) -> Int {
+  @ffi.moonku_cu_memcpy_h2d_async_u64(dst, src, bytes, stream)
+}
+
 ///| Enqueue an async D2H copy into a host array (F32 payload).
 pub fn d2h_async(dst : FixedArray[Float], src : UInt64, bytes : Int64, stream : UInt64) -> Int {
   @ffi.moonku_cu_memcpy_d2h_async(dst, src, bytes, stream)

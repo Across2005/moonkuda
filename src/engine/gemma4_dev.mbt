@@ -29,6 +29,9 @@ struct G4Kernels {
   rope : KernelHandle
   attn : KernelHandle
   attn_flash : KernelHandle
+  kvwrite_paged : KernelHandle
+  attn_paged_d : KernelHandle
+  attn_paged_f : KernelHandle
   a1 : KernelHandle
   a2 : KernelHandle
   a3 : KernelHandle
@@ -141,6 +144,8 @@ pub struct G4TargetDev {
   layers : Array[G4LayerDev]
   kvks : Array[UInt64]
   kvvs : Array[UInt64]
+  kv_paged : Bool
+  kv_pager : G4KvPager
   hA : UInt64
   hB : UInt64
   ones : UInt64
@@ -227,6 +232,15 @@ fn g4_load_kernels() -> Result[G4Kernels, TransportError] {
       let attn_flash = match load_kernel(PTX_ATTN_G4_FLASH, "attn_g4_flash") {
         Ok(h) => h; Err(_) => return Err(Unsupported("load failed: attn_g4_flash"))
       }
+      let kvwrite_paged = match load_kernel(PTX_G4_KV_WRITE_PAGED, "kv_write_paged_g4") {
+        Ok(h) => h; Err(_) => return Err(Unsupported("load failed: kv_write_paged_g4"))
+      }
+      let attn_paged_d = match load_kernel(PTX_G4_ATTN_PAGED_DECODE, "attn_g4_paged_decode") {
+        Ok(h) => h; Err(_) => return Err(Unsupported("load failed: attn_g4_paged_decode"))
+      }
+      let attn_paged_f = match load_kernel(PTX_G4_ATTN_PAGED_FLASH, "attn_g4_paged_flash") {
+        Ok(h) => h; Err(_) => return Err(Unsupported("load failed: attn_g4_paged_flash"))
+      }
       let a1 = match load_kernel(PTX_ARGMAX_SCAN1, "argmax_scan1") {
         Ok(h) => h; Err(_) => return Err(Unsupported("load failed: argmax_scan1"))
       }
@@ -292,7 +306,8 @@ fn g4_load_kernels() -> Result[G4Kernels, TransportError] {
       }
       Ok({ km: km, q4_0: q4_0, q5_0: q5_0, q8_0: q8_0,
            gelu_mul: gelu_mul, rope: rope, attn: attn,
-           attn_flash: attn_flash,
+           attn_flash: attn_flash, kvwrite_paged: kvwrite_paged,
+           attn_paged_d: attn_paged_d, attn_paged_f: attn_paged_f,
            a1: a1, a2: a2, a3: a3, q4_0_b: q4_0_b, q5_0_b: q5_0_b,
            q8_0_b: q8_0_b, q4k_b: q4k_b, q6k_b: q6k_b, bf16_b: bf16_b,
            f32_b: f32_b, gelu_rows: gelu_rows, vec_mul_rows: vec_mul_rows,
@@ -729,20 +744,38 @@ fn g4_attn_dev(f : G4TargetDev, lw : G4LayerDev, cur_in : UInt64,
   guard rq is Ok(_) && rk is Ok(_) else {
     return Err(Unsupported("g4 rope failed"))
   }
-  let kw = launch2(f.kn.kvwrite_b, [kv_k, kv_v, s.k, s.v, pos.to_uint64(),
-                                      f.kv_cap.to_uint64(), hd.to_uint64()],
-                    nkv.reinterpret_as_uint(), 1U,
-                    hd.reinterpret_as_uint(), stream)
-  guard kw is Ok(_) else { return Err(Unsupported("g4 kv write failed")) }
   let seq = pos + 1
   let start = if lw.is_swa && seq > lw.window { seq - lw.window } else { 0 }
   let group = nh / nkv
-  let am = launch(f.kn.attn, [s.q, kv_k, kv_v, s.attn, s.scores, s.probs,
-                                 seq.to_uint64(), f.kv_cap.to_uint64(),
-                                 hd.to_uint64(), group.to_uint64(),
-                                 start.to_uint64(), f32p(1.0)],
-                    nh.reinterpret_as_uint(), 32U, stream)
-  guard am is Ok(_) else { return Err(Unsupported("g4 attention failed")) }
+  if f.kv_paged {
+    let pg = f.kv_pager.pages[lw.layer]
+    let plane = pg.plane_bytes.reinterpret_as_uint64()
+    let kw = launch2(f.kn.kvwrite_paged,
+      [pg.table_dev, s.k, s.v, pos.to_uint64(), pg.table_size.to_uint64(),
+       plane, hd.to_uint64()],
+      nkv.reinterpret_as_uint(), 1U, hd.reinterpret_as_uint(), stream)
+    guard kw is Ok(_) else { return Err(Unsupported("g4 paged kv write failed")) }
+    let am = launch(f.kn.attn_paged_d,
+      [s.q, s.attn, s.scores, s.probs, pg.table_dev,
+       seq.to_uint64(), f.kv_cap.to_uint64(), pg.table_size.to_uint64(),
+       hd.to_uint64(), group.to_uint64(), start.to_uint64(), plane, f32p(1.0)],
+      nh.reinterpret_as_uint(), 32U, stream)
+    guard am is Ok(_) else {
+      return Err(Unsupported("g4 paged attention failed"))
+    }
+  } else {
+    let kw = launch2(f.kn.kvwrite_b, [kv_k, kv_v, s.k, s.v, pos.to_uint64(),
+                                        f.kv_cap.to_uint64(), hd.to_uint64()],
+                      nkv.reinterpret_as_uint(), 1U,
+                      hd.reinterpret_as_uint(), stream)
+    guard kw is Ok(_) else { return Err(Unsupported("g4 kv write failed")) }
+    let am = launch(f.kn.attn, [s.q, kv_k, kv_v, s.attn, s.scores, s.probs,
+                                   seq.to_uint64(), f.kv_cap.to_uint64(),
+                                   hd.to_uint64(), group.to_uint64(),
+                                   start.to_uint64(), f32p(1.0)],
+                      nh.reinterpret_as_uint(), 32U, stream)
+    guard am is Ok(_) else { return Err(Unsupported("g4 attention failed")) }
+  }
   let ko = match g4_kernel_for(f.kn, lw.o_t) {
     Ok(k) => k; Err(e) => return Err(e)
   }
@@ -960,8 +993,9 @@ fn g4_ffn_dev(f : G4TargetDev, lw : G4LayerDev, attn_out : UInt64,
 fn g4_layer_dev(f : G4TargetDev, lw : G4LayerDev, cur_in : UInt64,
                 out_dev : UInt64, pos : Int, stream : UInt64)
   -> Result[Unit, TransportError] {
-  let ao = match g4_attn_dev(f, lw, cur_in, f.kvks[lw.layer],
-                                f.kvvs[lw.layer], pos, stream) {
+  let kv_k = if f.kv_paged { 0UL } else { f.kvks[lw.layer] }
+  let kv_v = if f.kv_paged { 0UL } else { f.kvvs[lw.layer] }
+  let ao = match g4_attn_dev(f, lw, cur_in, kv_k, kv_v, pos, stream) {
     Ok(a) => a
     Err(e) => return Err(e)
   }
@@ -1010,6 +1044,10 @@ pub fn g4_target_gpu_build(gguf_path : String, kv_cap : Int)
       let n_exp = if n_exp_raw > 0 { n_exp_raw } else { 1 }
       let topk = if topk_raw > 0 { topk_raw } else { 1 }
       let window = g4_int_or(m, pfx + "attention.sliding_window", 1024)
+      let kv_paged = match @env.get_env_var("G4_KV_PAGED") {
+        Some(v) => !(v == "0" || v == "false" || v == "off")
+        None => true
+      }
       let base_full = g4_float_or(m, pfx + "rope.freq_base", 1000000.0)
       let base_swa = g4_float_or(m, pfx + "rope.freq_base_swa", 10000.0)
       // per-layer geometry (SWA and full layers have different hd / nkv)
@@ -1120,17 +1158,63 @@ pub fn g4_target_gpu_build(gguf_path : String, kv_cap : Int)
       }
       let kvks : Array[UInt64] = []
       let kvvs : Array[UInt64] = []
-      for g in geoms {
-        let kvsz = g.n_kv * kv_cap * g.hd
-        let kk = match g4_alloc_f32(kvsz, scratch_devs) {
-          Ok(v) => v; Err(e) => return Err(e)
+      let kv_pages : Array[G4KvPageLayer] = []
+      if kv_paged {
+        let cap_blocks = (kv_cap + G4_KV_PAGE_TOKENS - 1) /
+          G4_KV_PAGE_TOKENS
+        for g in geoms {
+          let plane = (g.n_kv * G4_KV_PAGE_TOKENS * g.hd * 4).to_int64()
+          let pair_b = plane * 2L
+          // Page-table sizes are powers of two so the paged kernels index
+          // them with a bit mask instead of a runtime division.
+          let raw_tsz = if g.is_swa {
+            (window + G4_KV_PAGED_CHUNK + G4_KV_PAGE_TOKENS - 1) /
+            G4_KV_PAGE_TOKENS + 1
+          } else {
+            (kv_cap + G4_KV_PAGE_TOKENS - 1) / G4_KV_PAGE_TOKENS
+          }
+          let mut tsize = 1
+          while tsize < raw_tsz { tsize = tsize * 2 }
+          let capacity = if g.is_swa && tsize < cap_blocks {
+            tsize
+          } else {
+            cap_blocks
+          }
+          // One contiguous per-layer page buffer: worst-case capacity is
+          // deducted from the Tier1 budget below; page-table entries stay 0
+          // until tokens actually touch the page.
+          let buf = FixedArray::make(1, 0UL)
+          let bytes = pair_b * capacity.to_int64()
+          if bytes > 0L {
+            if dev_alloc(bytes, buf) != 0 {
+              return Err(Unsupported("g4 paged KV buffer alloc failed"))
+            }
+          }
+          scratch_devs.push(buf[0])
+          let thost = FixedArray::make(tsize, 0UL)
+          let tdev = match g4_alloc_f32(2 * tsize, scratch_devs) {
+            Ok(v) => v; Err(e) => return Err(e)
+          }
+          kv_pages.push({
+            is_swa: g.is_swa, plane_bytes: plane, pair_bytes: pair_b,
+            table_size: tsize, capacity_pages: capacity, base_dev: buf[0],
+            table_host: thost, table_dev: tdev, allocated_blocks: 0,
+          })
         }
-        let vv = match g4_alloc_f32(kvsz, scratch_devs) {
-          Ok(v) => v; Err(e) => return Err(e)
+      } else {
+        for g in geoms {
+          let kvsz = g.n_kv * kv_cap * g.hd
+          let kk = match g4_alloc_f32(kvsz, scratch_devs) {
+            Ok(v) => v; Err(e) => return Err(e)
+          }
+          let vv = match g4_alloc_f32(kvsz, scratch_devs) {
+            Ok(v) => v; Err(e) => return Err(e)
+          }
+          kvks.push(kk)
+          kvvs.push(vv)
         }
-        kvks.push(kk)
-        kvvs.push(vv)
       }
+      let kv_pager : G4KvPager = { pages: kv_pages }
       let logits = match g4_alloc_f32(vocab, scratch_devs) {
         Ok(v) => v; Err(e) => return Err(e)
       }
@@ -1384,8 +1468,11 @@ pub fn g4_target_gpu_build(gguf_path : String, kv_cap : Int)
       let grc = mem_get_info(gf, gt)
       let pool = if grc == 0 {
         let free64 = gf[0].reinterpret_as_int64()
-        let avail = if free64 > 805306368L {
-          free64 - 805306368L
+        // Both flat and paged KV buffers are allocated before this query, so
+        // the 768 MiB reserve only covers WDDM/scratch headroom.
+        let reserve = 805306368L
+        let avail = if free64 > reserve {
+          free64 - reserve
         } else {
           0L
         }
@@ -1395,9 +1482,10 @@ pub fn g4_target_gpu_build(gguf_path : String, kv_cap : Int)
       }
       plane_set_tier1_budget(plane, pool)
       let embed_scale = @math.powf(Float::from_int(dim), (0.5 : Float))
+      let kv_mode = if kv_paged { "paged" } else { "flat" }
       println("G4GPU BUILD: dim=\{dim} layers=\{n_layers} vocab=\{vocab} " +
               "experts=\{n_exp}/\{topk} fe=\{fe} kv_cap=\{kv_cap} " +
-              "max_slice=\{max_slice} slot=\{slot_b} tier1=\{pool}")
+              "max_slice=\{max_slice} slot=\{slot_b} tier1=\{pool} kv=\{kv_mode}")
       Ok({
         m: m,
         path: gguf_path,
@@ -1407,6 +1495,8 @@ pub fn g4_target_gpu_build(gguf_path : String, kv_cap : Int)
         layers: layers,
         kvks: kvks,
         kvvs: kvvs,
+        kv_paged: kv_paged,
+        kv_pager: kv_pager,
         hA: hA,
         hB: hB,
         ones: ones,
@@ -1451,6 +1541,12 @@ fn g4_target_forward(f : G4TargetDev, tok : Int, pos : Int)
     return Err(Unsupported("g4 position exceeds kv_cap"))
   }
   let stream = f.stream
+  if f.kv_paged {
+    match g4_kv_pager_ensure(f, pos + 1) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+  }
   match g4_embed_upload(f.m, f.path, tok, f.hA, f.dim, f.embed_scale, stream) {
     Ok(_) => ()
     Err(e) => return Err(e)
@@ -1840,22 +1936,42 @@ fn g4_prefill_layer_dev(f : G4TargetDev, bufs : G4PrefillBufs,
                      nkv.reinterpret_as_uint(), n_tok_u,
                      half.reinterpret_as_uint(), stream)
   guard rk is Ok(_) else { return Err(Unsupported("g4 prefill k rope failed")) }
-  let kw = launch2(f.kn.kvwrite_b, [f.kvks[lw.layer], f.kvvs[lw.layer],
-                                      bufs.k, bufs.v, base_pos.to_uint64(),
-                                      f.kv_cap.to_uint64(), hd.to_uint64()],
-                     nkv.reinterpret_as_uint(), n_tok_u,
-                     hd.reinterpret_as_uint(), stream)
-  guard kw is Ok(_) else { return Err(Unsupported("g4 prefill kv write failed")) }
   let group = nh / nkv
   let is_swa_u : UInt64 = if lw.is_swa { 1UL } else { 0UL }
-  let am = launch2(f.kn.attn_flash,
-    [bufs.q, f.kvks[lw.layer], f.kvvs[lw.layer], bufs.aout,
-     base_pos.to_uint64(), f.kv_cap.to_uint64(), hd.to_uint64(),
-     group.to_uint64(), nh.to_uint64(), is_swa_u,
-     lw.window.to_uint64(), f32p(1.0)],
-    nh.reinterpret_as_uint(), n_tok_u, hd.reinterpret_as_uint(), stream)
-  guard am is Ok(_) else {
-    return Err(Unsupported("g4 prefill flash attention failed"))
+  if f.kv_paged {
+    let pg = f.kv_pager.pages[lw.layer]
+    let plane = pg.plane_bytes.reinterpret_as_uint64()
+    let kw = launch2(f.kn.kvwrite_paged,
+      [pg.table_dev, bufs.k, bufs.v, base_pos.to_uint64(),
+       pg.table_size.to_uint64(), plane, hd.to_uint64()],
+      nkv.reinterpret_as_uint(), n_tok_u, hd.reinterpret_as_uint(), stream)
+    guard kw is Ok(_) else {
+      return Err(Unsupported("g4 prefill paged kv write failed"))
+    }
+    let am = launch2(f.kn.attn_paged_f,
+      [bufs.q, bufs.aout, pg.table_dev, base_pos.to_uint64(),
+       pg.table_size.to_uint64(), hd.to_uint64(), group.to_uint64(),
+       nh.to_uint64(), is_swa_u, lw.window.to_uint64(), plane, f32p(1.0)],
+      nh.reinterpret_as_uint(), n_tok_u, hd.reinterpret_as_uint(), stream)
+    guard am is Ok(_) else {
+      return Err(Unsupported("g4 prefill paged flash attention failed"))
+    }
+  } else {
+    let kw = launch2(f.kn.kvwrite_b, [f.kvks[lw.layer], f.kvvs[lw.layer],
+                                        bufs.k, bufs.v, base_pos.to_uint64(),
+                                        f.kv_cap.to_uint64(), hd.to_uint64()],
+                       nkv.reinterpret_as_uint(), n_tok_u,
+                       hd.reinterpret_as_uint(), stream)
+    guard kw is Ok(_) else { return Err(Unsupported("g4 prefill kv write failed")) }
+    let am = launch2(f.kn.attn_flash,
+      [bufs.q, f.kvks[lw.layer], f.kvvs[lw.layer], bufs.aout,
+       base_pos.to_uint64(), f.kv_cap.to_uint64(), hd.to_uint64(),
+       group.to_uint64(), nh.to_uint64(), is_swa_u,
+       lw.window.to_uint64(), f32p(1.0)],
+      nh.reinterpret_as_uint(), n_tok_u, hd.reinterpret_as_uint(), stream)
+    guard am is Ok(_) else {
+      return Err(Unsupported("g4 prefill flash attention failed"))
+    }
   }
   match g4_linear_batch_dev(f, lw.o_t, lw.attn_o, bufs.aout, bufs.proj,
                              dim, qd, n_tok, stream) {
@@ -2113,7 +2229,9 @@ pub fn g4_target_gpu_prefill(f : G4TargetDev, prompt : Array[Int])
     }
   }
   let stream = f.stream
-  let chunk_cap = if n_prompt < 512 { n_prompt } else { 512 }
+  let chunk_cap = if f.kv_paged {
+    if n_prompt < G4_KV_PAGED_CHUNK { n_prompt } else { G4_KV_PAGED_CHUNK }
+  } else if n_prompt < 512 { n_prompt } else { 512 }
   let total = chunk_cap * f.dim
   let h0 = match g4_alloc_f32(total, f.scratch_devs) { Ok(v)=>v; Err(e)=>return Err(e) }
   let h1 = match g4_alloc_f32(total, f.scratch_devs) { Ok(v)=>v; Err(e)=>return Err(e) }
@@ -2124,6 +2242,12 @@ pub fn g4_target_gpu_prefill(f : G4TargetDev, prompt : Array[Int])
   let mut base = 0
   while base < n_prompt {
     let n = if n_prompt - base < chunk_cap { n_prompt - base } else { chunk_cap }
+    if f.kv_paged {
+      match g4_kv_pager_ensure(f, base + n) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+    }
     match g4_embed_batch_upload(f.m, f.path, prompt, base, n, h0,
                                   f.dim, f.embed_scale, stream) {
       Ok(_) => ()

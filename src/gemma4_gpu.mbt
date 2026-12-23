@@ -19,7 +19,10 @@ pub fn run_gemma4_gpu(gidx_path : String, prompt : Array[Int],
     return false
   }
   let need = prompt.length() + max_new + 8
-  let kv_cap = if need > 64 { need } else { 64 }
+  let kv_cap = match @env.get_env_var("G4_KV_CAP") {
+    Some(v) => parse_int_arg(v)
+    None => if need > 64 { need } else { 64 }
+  }
   let t0 = @ffi.moonku_time_ms()
   let f = match @engine.g4_target_gpu_build(gguf_path, kv_cap) {
     Ok(x) => x
@@ -38,6 +41,7 @@ pub fn run_gemma4_gpu(gidx_path : String, prompt : Array[Int],
       println("G4GPU TIMING: build_ms=\{t1 - t0} gen_ms=\{t2 - t1} " +
               "tokens=\{toks.length()}")
       println("G4GPU PLANE: " + @engine.g4_target_plane_stats(f))
+      println("G4GPU KV: " + @engine.g4_target_kv_stats(f))
       @engine.g4_target_free(f)
       println("G4GPU: PASS")
       true

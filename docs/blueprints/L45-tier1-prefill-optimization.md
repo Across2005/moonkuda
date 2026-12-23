@@ -258,9 +258,17 @@
 
 ### P4 — KV 分页与长上下文衔接
 
-- WP5 接入 Gemma4/MedGemma（先设备内 paged arena + flat 开关回退），支持 kv_cap 512/4096 与 prefill 批量写入；FlashAttention 切换为 `flash_attn_paged`；评估与 `kv_snapshot_v2`/block_store 的兼容。
-- 目标：kv_cap 4096 下 VRAM 不随 cap 线性增长、Tier1 预算稳定；paged vs flat 输出一致；prefill 64/512 通过；可选后续接磁盘 KV（仅冷页，复用 L28/L29 纪律）。
-- 证据：`docs/evidence/l45-p4-paged-kv-2026-12-21.log`。
+- **设备内 paged KV 首版已落地（2026-12-24）**：
+  - `src/engine/gemma4_kv_page.mbt`：16-token 页（页对 = K plane + V plane，`plane_bytes = n_kv*16*hd*4`）、每层 u64 页表（页表大小取 2 的幂：SWA `>= ceil((window+chunk)/16)+1`，window=1024/chunk=512 时为 128 项；full `>= ceil(kv_cap/16)`；内核用位掩码索引，无运行期除法）；每层预分配一段**连续**页缓冲（容量 `min(table_size, ceil(kv_cap/16))` 页），表项在 token 实际触及时才填写并仅在变更时 `h2d_async_u64` 上传；`g4_target_kv_stats` 输出 `pages/bytes`（已触碰逻辑页）与 `alloc`（容量字节）。
+  - `src/engine/gemma4_kv_paged_ptx.mbt`：`kv_write_paged_g4`（按页表写 K/V）、`attn_g4_paged_flash`（在线 softmax + causal/SWA/GQA，按页循环读 K/V，页表项每页只由 thread0 读取并经 shared 广播）、`attn_g4_paged_decode`（两遍 decode，与 flat `attn_g4_v` 同求和顺序）；页内偏移与表索引均用位掩码（16 与 2^k）。
+  - `src/engine/gemma4_dev.mbt` / `src/gemma4_gpu.mbt`：`G4_KV_PAGED=0` 回退 flat（默认 paged）；`G4_KV_CAP` 覆盖逻辑 cap；`G4GPU KV: mode=paged pages=N bytes=B alloc=A`；paged KV 缓冲在 `mem_get_info` 前分配，Tier1 沿用 flat 的 768 MiB 规则（kv_cap=64 时 tier1=3,727,687,680 B 与 flat 完全一致）。
+  - 工程发现：先前的共享 32/33 页 chunk arena 版本输出正确但 1563-token prompt 比 flat 慢 3–3.7×（paged 85.5 s vs flat 27.9 s；临时计时显示 SWA paged attention 占 51 s），原因是同一层的页被分散到多个 2 MiB 对齐分配段（L2 组/局部性退化）；改为每层连续页缓冲 + 2 的幂位掩码后速度回到 flat 同量级（1563-token: 24.1 s vs 24.4 s；2050-token: 30.1 s vs 29.8 s）。
+- 正确性边界：SWA 页表回绕周期 128 块（2048 token）> window+chunk=1536 token，同一 chunk 批量写后做 flash attention 不会覆盖仍被最早 token 引用的页；full 层按 cap 分配、表项按需；decode/prefill 均经页表读；1563-token（跨 window=1024）与 2050-token（跨块 128 回绕）prompt paged vs flat 输出一致。
+- 结果：paged 与 flat 输出逐 token 一致——MedGemma 8-token `[9079,236761,106,107,818,5279,529,9405]`、32-token 基线序列、64-token `[7001]`、512-token `[5279]`、1563-token `[529,7001]`、2050-token `[7001,563]`；Gemma4 4-token `[9079,236761,107,100]`、64-token `[7001]`。PLANE 计数与 flat 逐项一致（8-token hits1=2,456/misses=2,664/evictions=589/miss_bytes=4,786,163,712/replay_miss=120；32-token hits1=12,948/misses=3,692/evictions=1,617/miss_bytes=6,633,076,736/replay_miss=494）。
+- 容量：kv_cap=64 alloc=28,835,840 B（=flat；8-token 触碰 30 页/7,208,960 B，32-token 90 页/21,626,880 B）；kv_cap=521 512-token alloc=237,895,680 B、触碰 960 页/230,686,720 B（tier1 3,461,349,376 B，`gen_ms=9,266`）；kv_cap=4096 alloc=1,006,632,960 B（960 MiB：25 SWA 层 ×128 页环 800 MiB + 5 full 层 ×256 页 160 MiB），8-token 只触碰 30 页/7,208,960 B，tier1=2,737,831,936 B（flat 同 cap 1,898,971,136 B，KV 线性 1,845,493,760 B）；kv_cap=1573 1563-token alloc=713,687,040 B、触碰 2,940 页/706,478,080 B，tier1 2,995,781,632 B（flat 2,932,867,072 B）；kv_cap=2060 2050-token alloc=923,402,240 B、触碰 3,845 页/923,402,240 B。
+- 验收：`moon check --target native --deny-warn`、`moon build --target native` 通过，`moon test --target native --no-parallelize` 176/176，`tools/check_l42_rules.py` PASS（115 源文件 / 39,077 行，0 违规）。
+- 后续：`kv_snapshot_v2`/block_store 的 paged 序列化与冷页落盘（复用 L28/L29 纪律）作为独立阶段。
+- 证据：`docs/evidence/l45-p4-paged-kv-2026-12-24.log`。
 
 ### P5 — 跨模型推广与发布基线
 

@@ -756,6 +756,7 @@ bash tools/run_batch_tests.sh \
 | L45 P3 token-major batch GEMV + 批量 prefill 编排（64-token 2.1×、512-token 16.2 s） | `docs/evidence/l45-p3-batch-gemv-2026-12-21.log` |
 | L45 P3 FlashAttention prefill + `[kh][cap][hd]` V 布局（64-token 3.34 s、512-token 12.45 s） | `docs/evidence/l45-p3-flash-attn-2026-12-22.log` |
 | L45 P3 32-token 宽寄存器 batch GEMM + 32 行专家 gather/scatter（64-token 3.06 s、512-token 7.44 s） | `docs/evidence/l45-p3-batch32-2026-12-22.log` |
+| L45 P4 设备内 KV 分页（u64 页表、SWA 128 页环形回收、连续页缓冲、paged flash/decode；paged vs flat 输出一致，kv_cap 4096 容量 960 MiB vs flat 1.72 GiB） | `docs/evidence/l45-p4-paged-kv-2026-12-24.log` |
 | 多语言文档页（README → HTML + translate.js） | `docs/index.html`、`tools/build_i18n_docs.py` |
 | DSpark 开源实现调研与 MoonKUDA 对齐 | `docs/evidence/minicpm5-dspark-research-2026-12-19.md` |
 | ModelScope 候选模型调研（2026-12-18） | `docs/evidence/modelscope-candidates-2026-12-18.md` |

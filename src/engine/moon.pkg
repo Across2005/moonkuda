@@ -3,5 +3,6 @@
 import {
   "across2005/moonkuda/ffi" @ffi,
   "moonbitlang/core/math" @math,
+  "moonbitlang/core/env" @env,
 }
 pkgtype(kind: "library")

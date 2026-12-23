@@ -1,0 +1,140 @@
+=== L45 P4 — Gemma4/MedGemma device-side paged KV cache (first slice) ===
+date: 2026-12-24
+baseline: 89a5df6 (docs: paper preparation)
+host: i7-14650HX / 15.7 GB RAM / RTX 5060 Laptop 8 GB / E: NVMe
+build: native debug (moon build --target native)
+
+--- implementation ---
+- new src/engine/gemma4_kv_page.mbt:
+  * 16-token KV pages: one page pair holds K plane then V plane, each
+    [n_kv][16][hd] F32 (plane_bytes = n_kv*16*hd*4, pair_bytes = 2*plane).
+  * G4KvPageLayer: per-layer u64 page table + contiguous per-layer page
+    buffer. Table sizes are powers of two: SWA >= ceil((window+chunk)/16)+1
+    (window=1024, chunk=512 -> raw 97 -> 128 entries), full >= ceil(kv_cap/16)
+    (power of two). Capacity pages = min(table_size, ceil(kv_cap/16)); the
+    buffer is allocated before mem_get_info (so Tier1 keeps the same flat
+    768 MiB reserve), while table entries stay 0 until tokens touch a page.
+  * G4KvPager + g4_kv_pager_ensure: fills newly touched table entries with
+    base_dev + idx*pair_bytes and uploads the table with h2d_async_u64 only
+    when an entry changed.
+  * g4_target_kv_stats: "mode=paged pages=N bytes=B alloc=A" where pages/bytes
+    count touched logical pages and alloc is the allocated capacity bytes.
+- new src/engine/gemma4_kv_paged_ptx.mbt:
+  * PTX_G4_KV_WRITE_PAGED (kv_write_paged_g4): grid=(nkv, n_tok), block=hd;
+    page index = (pos>>4) & (table_size-1), page offset = pos & 15 (bit masks).
+  * PTX_G4_ATTN_PAGED_FLASH (attn_g4_paged_flash): online softmax + causal +
+    SWA window + GQA, grid=(nh, n_tok), block=hd; walks KV page-by-page, page
+    table loaded once per block per page by thread0 and broadcast via shared
+    memory; page offset uses bit masks, no runtime divisions; no global
+    scores/probs.
+  * PTX_G4_ATTN_PAGED_DECODE (attn_g4_paged_decode): two-pass decode with the
+    same summation order as flat PTX_ATTN_G4_V, reading K/V through the table.
+- ffi/ffi.mbt + src/engine/transport.mbt:
+  * moonku_cu_memcpy_h2d_async_u64 / h2d_async_u64 for the u64 host page table.
+- src/engine/gemma4_dev.mbt / src/gemma4_gpu.mbt:
+  * G4Kernels adds kvwrite_paged, attn_paged_d, attn_paged_f;
+  * G4TargetDev adds kv_paged + kv_pager; G4_KV_PAGED=0 falls back to flat
+    (default is paged); G4_KV_CAP overrides the logical kv_cap;
+  * prefill and decode dispatch paged KV write / paged flash / paged decode;
+  * output adds "G4GPU KV: ..." line and G4GPU BUILD prints kv=paged|flat;
+  * paged KV buffers are allocated before the Tier1 budget query, so the
+    budget formula stays min(free - 768 MiB, 5.6 GB) for both modes.
+
+--- engineering note (found during validation) ---
+The first paged implementation used shared 32/33-page chunk arenas across
+layers. Outputs were identical, but a 1563-token prompt was 3-3.7x slower
+than flat (paged gen_ms 100,860 / 85,531 ms vs flat 27,859 ms). Temporary
+per-layer timing instrumentation (removed before this build) showed the SWA
+paged attention summed to ~51 s vs flat ~4.4 s for the same tokens: pages of
+one layer lived in several 2 MiB-aligned allocations (L2-set/low-address-bit
+aliasing and poor locality). Switching to one contiguous page buffer per
+layer (capacity reserved before the Tier1 query) plus power-of-two bit-mask
+table indexing restored parity: 1563-token paged 24,125 ms vs flat 24,360 ms,
+2050-token wrap prompt 30,062 ms vs flat 29,782 ms.
+
+--- output equality (MedGemma 2 26B-A4B Q4_K_M, G4_KV_PAGED=1 unless noted) ---
+prompt 2,818,5279,529,7001,563 max_new=8 (paged):
+  G4GPU TOKENS: [9079, 236761, 106, 107, 818, 5279, 529, 9405]  (== flat baseline)
+  G4GPU TIMING: build_ms=5312 gen_ms=4828 tokens=8
+  tier1=3727687680  (exact same as flat kv_cap=64 build)
+  G4GPU PLANE: hits1=2456 misses=2664 evictions=589 hit1_pct=47
+    miss_bytes=4786163712 evict_bytes=1058635776 first_miss=2544 replay_miss=120
+    (identical to flat)
+  G4GPU KV: mode=paged pages=30 bytes=7208960 alloc=28835840
+
+prompt 2,818,5279,529,7001,563 max_new=32 (paged):
+  G4GPU TOKENS: identical 32-token baseline sequence (ends 506)
+  G4GPU TIMING: build_ms=5328 gen_ms=12016 tokens=32
+  G4GPU PLANE: hits1=12948 misses=3692 evictions=1617 hit1_pct=77
+    miss_bytes=6633076736 evict_bytes=2905548800 first_miss=3198 replay_miss=494
+    (identical to flat)
+  G4GPU KV: mode=paged pages=90 bytes=21626880 alloc=28835840
+
+64-token pattern prompt, max_new=1 (paged):
+  G4GPU TOKENS: [7001]
+  G4GPU TIMING: build_ms=5391 gen_ms=7297 tokens=1
+  G4GPU PLANE: misses=3306 miss_bytes=5939586048 evictions=1244
+  G4GPU KV: mode=paged pages=120 bytes=28835840 alloc=36044800
+
+512-token pattern prompt, max_new=1 (paged):
+  G4GPU TOKENS: [5279]
+  G4GPU TIMING: build_ms=3703 gen_ms=9266 tokens=1
+  G4GPU PLANE: misses=3790 miss_bytes=6809144320 evictions=1864
+  G4GPU KV: mode=paged pages=960 bytes=230686720 alloc=237895680
+  tier1=3461349376
+
+G4_KV_CAP=4096, 8-token prompt (paged):
+  G4GPU TOKENS: [9079, 236761, 106, 107, 818, 5279, 529, 9405]
+  G4GPU TIMING: build_ms=3609 gen_ms=3406 tokens=8
+  tier1=2737831936  (flat same cap: 1898971136)
+  G4GPU KV: mode=paged pages=30 bytes=7208960 alloc=1006632960
+    (960 MiB = 25 SWA layers x 128-page ring 800 MiB + 5 full layers x 256
+     pages 160 MiB; only 30 pages touched by 8 tokens)
+
+1563-token pattern prompt, max_new=2 (crosses window=1024):
+  paged: G4GPU TOKENS: [529, 7001]
+    build_ms=2187 gen_ms=24125 tokens=2; tier1=2995781632
+    PLANE hits1=424 misses=9898 evictions=8231 miss_bytes=17782825984
+      evict_bytes=14788314112 first_miss=3880 replay_miss=6018
+    G4GPU KV: mode=paged pages=2940 bytes=706478080 alloc=713687040
+  flat:  G4GPU TOKENS: [529, 7001]
+    build_ms=3203 gen_ms=24360 tokens=2; tier1=2932867072
+    PLANE hits1=418 misses=9904 evictions=8272 miss_bytes=17793605632
+      evict_bytes=14861541376 first_miss=3880 replay_miss=6024
+    G4GPU KV: mode=flat
+
+2050-token pattern prompt, max_new=2 (crosses SWA table wrap at block 128 /
+2048 tokens):
+  paged: G4GPU TOKENS: [7001, 563]
+    build_ms=3313 gen_ms=30062 tokens=2; tier1=2811232256
+    PLANE hits1=834 misses=10458 evictions=8894 hit1_pct=7
+      miss_bytes=18788926464 evict_bytes=15979031552 first_miss=3904 replay_miss=6554
+    G4GPU KV: mode=paged pages=3845 bytes=923402240 alloc=923402240
+  flat:  G4GPU TOKENS: [7001, 563]
+    build_ms=3265 gen_ms=29782 tokens=2; tier1=2695888896
+    PLANE hits1=766 misses=10526 evictions=9026 hit1_pct=6
+      miss_bytes=18911095808 evict_bytes=16216183808 first_miss=3904 replay_miss=6622
+    G4GPU KV: mode=flat
+
+--- output equality (Gemma4 QAT 26B-A4B, G4_KV_PAGED=1) ---
+prompt 2,818,5279,529,7001,563 max_new=4:
+  G4GPU TOKENS: [9079, 236761, 107, 100]
+  G4GPU TIMING: build_ms=4031 gen_ms=3000 tokens=4
+  tier1=4713349120
+  G4GPU KV: mode=paged pages=30 bytes=7208960 alloc=28835840
+
+64-token pattern prompt, max_new=1:
+  G4GPU TOKENS: [7001]
+  G4GPU TIMING: build_ms=2234 gen_ms=9031 tokens=1
+  G4GPU PLANE: misses=3646 miss_bytes=6098678784
+  G4GPU KV: mode=paged pages=120 bytes=28835840 alloc=36044800
+
+--- gates ---
+moon check --target native --deny-warn: exit=0
+moon build --target native: exit=0
+moon test --target native --no-parallelize: exit=0, Total tests: 176, passed: 176, failed: 0
+tools/check_l42_rules.py: PASS (115 source files / 39,077 lines, violations=0)
+
+--- next slice ---
+- paged KV serialization into kv_snapshot_v2 / block_store cold pages;
+- optional 4K-level prompt benchmark and query-tiled paged attention.

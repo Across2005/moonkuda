@@ -10,12 +10,12 @@
 
 const MUSE_PREFILL_CHUNK : Int = 32
 
-pub struct MuseLayerSpan {
+struct MuseLayerSpan {
   file_off : Int64
   bytes : Int
 }
 
-pub struct MuseKernels {
+struct MuseKernels {
   rms : KernelHandle
   add : KernelHandle
   silu_mul : KernelHandle
@@ -38,7 +38,7 @@ pub struct MuseKernels {
   q6k_b : KernelHandle
 }
 
-pub struct MuseScratch {
+struct MuseScratch {
   xnorm : UInt64
   q : UInt64
   k : UInt64
@@ -64,10 +64,9 @@ pub struct MuseScratch {
   v2 : UInt64
   i2 : UInt64
   result : UInt64
-  bytes : Int64
 }
 
-pub struct MuseBatch {
+struct MuseBatch {
   h0 : UInt64
   h1 : UInt64
   xnorm : UInt64
@@ -339,7 +338,76 @@ fn muse_role_names() -> Array[String] {
   ]
 }
 
+fn muse_check_mat(t : GgufTensor, d0 : Int, d1 : Int, label : String)
+  -> Result[Unit, TransportError] {
+  let d = tensor_dims(t)
+  if d.length() < 2 || d[0] != d0 || d[1] != d1 ||
+     tensor_elems(t) != d0 * d1 {
+    return Err(Unsupported("muse shape mismatch: " + label))
+  }
+  Ok(())
+}
+
+fn muse_check_vec_f32(t : GgufTensor, n : Int, label : String)
+  -> Result[Unit, TransportError] {
+  let d = tensor_dims(t)
+  if tensor_ggml_type(t) != 0 || d.length() < 1 || d[0] != n ||
+     tensor_elems(t) != n {
+    return Err(Unsupported("muse norm shape/type mismatch: " + label))
+  }
+  Ok(())
+}
+
+fn muse_check_layer_shape(t : GgufTensor, idx : Int, dim : Int, ffn : Int,
+                          q_dim : Int, kv_dim : Int, head_dim : Int,
+                          label : String) -> Result[Unit, TransportError] {
+  match idx {
+    0 | 8 | 9 | 13 => muse_check_vec_f32(t, dim, label)
+    5 | 6 => muse_check_vec_f32(t, head_dim, label)
+    1 | 2 => muse_check_mat(t, dim, q_dim, label)
+    3 | 4 => muse_check_mat(t, dim, kv_dim, label)
+    7 => muse_check_mat(t, q_dim, dim, label)
+    10 | 11 => muse_check_mat(t, dim, ffn, label)
+    12 => muse_check_mat(t, ffn, dim, label)
+    _ => Err(Unsupported("muse unknown tensor role: " + label))
+  }
+}
+
+fn muse_alloc_track(bytes : Int64, owned : Array[UInt64])
+  -> Result[UInt64, TransportError] {
+  match muse_alloc(bytes) {
+    Ok(p) => {
+      owned.push(p)
+      Ok(p)
+    }
+    Err(e) => Err(e)
+  }
+}
+
+///| Build the Muse Glimmer context. Any failure frees the partially allocated
+///| device buffers, closes the reader and destroys the stream before returning.
 pub fn muse_dev_build(path : String, seq_cap : Int, resident_override : Int)
+  -> Result[MuseDev, TransportError] {
+  let owned : Array[UInt64] = []
+  let reader_box : Array[SliceReader] = []
+  let stream_box = FixedArray::make(1, 0UL)
+  match muse_dev_build_inner(path, seq_cap, resident_override, owned,
+                             reader_box, stream_box) {
+    Ok(f) => Ok(f)
+    Err(e) => {
+      let stream = stream_box[0]
+      if stream != 0UL { ignore(stream_sync(stream)) }
+      for p in owned { ignore(dev_free(p)) }
+      for r in reader_box { slice_reader_close(r) }
+      if stream != 0UL { ignore(stream_destroy(stream)) }
+      Err(e)
+    }
+  }
+}
+
+fn muse_dev_build_inner(path : String, seq_cap : Int, resident_override : Int,
+                        owned : Array[UInt64], reader_box : Array[SliceReader],
+                        stream_box : FixedArray[UInt64])
   -> Result[MuseDev, TransportError] {
   if seq_cap <= 0 { return Err(Unsupported("muse invalid seq_cap")) }
   match transport_init() {
@@ -351,6 +419,7 @@ pub fn muse_dev_build(path : String, seq_cap : Int, resident_override : Int)
     Ok(s) => s
     Err(e) => return Err(e)
   }
+  stream_box[0] = stream
   let m = match read_gguf_meta(path, 16 * 1024 * 1024) {
     Some(m) => m
     None => return Err(Unsupported("muse cannot read GGUF metadata"))
@@ -373,12 +442,26 @@ pub fn muse_dev_build(path : String, seq_cap : Int, resident_override : Int)
   let n_heads = gguf_int(m, "muse-glimmer.attention.head_count")
   let n_kv = gguf_int(m, "muse-glimmer.attention.head_count_kv")
   let head_dim = gguf_int(m, "muse-glimmer.attention.key_length")
-  if layers <= 0 || dim <= 0 || ffn <= 0 || n_heads <= 0 || n_kv <= 0 || head_dim <= 0 {
+  if layers <= 0 || dim <= 0 || ffn <= 0 || n_heads <= 0 || n_kv <= 0 ||
+     head_dim <= 0 || n_heads % n_kv != 0 || head_dim % 2 != 0 {
     return Err(Unsupported("muse invalid GGUF geometry metadata"))
   }
+  let q_dim = n_heads * head_dim
+  let kv_dim = n_kv * head_dim
   let td = tensor_dims(token_embd)
-  if td.length() < 2 { return Err(Unsupported("muse token_embd dims invalid")) }
+  if td.length() < 2 || td[0] != dim || td[1] <= 0 ||
+     tensor_elems(token_embd) != dim * td[1] {
+    return Err(Unsupported("muse token_embd shape mismatch"))
+  }
   let vocab = td[1]
+  match muse_check_mat(lm_head, dim, vocab, "output.weight") {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  match muse_check_vec_f32(output_norm, dim, "output_norm.weight") {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
   let eps0 = gguf_float(m, "muse-glimmer.attention.layer_norm_rms_epsilon")
   let eps = if eps0 > 0.0 { eps0 } else { 0.00001 }
   let post_eps : Float = 0.00000001
@@ -413,10 +496,15 @@ pub fn muse_dev_build(path : String, seq_cap : Int, resident_override : Int)
     let mut min_off = 0L
     let mut max_end = 0L
     let mut first = true
-    for suffix in roles {
+    for idx, suffix in roles {
       let t = match gguf_tensor(m, pre + suffix) {
         Some(t) => t
         None => return Err(Unsupported("muse missing " + pre + suffix))
+      }
+      match muse_check_layer_shape(t, idx, dim, ffn, q_dim, kv_dim,
+                                   head_dim, pre + suffix) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
       }
       let off = tensor_file_offset(m, t)
       let sz = tensor_bytes(t)
@@ -458,11 +546,9 @@ pub fn muse_dev_build(path : String, seq_cap : Int, resident_override : Int)
     Err(e) => return Err(e)
   }
   // Scratch.
-  let q_dim = n_heads * head_dim
-  let kv_dim = n_kv * head_dim
   let mut alloc : Int64 = 0L
   let alloc_f = fn(n : Int) -> Result[UInt64, TransportError] {
-    let p = match muse_alloc((n * 4).to_int64()) {
+    let p = match muse_alloc_track((n * 4).to_int64(), owned) {
       Ok(p) => p
       Err(e) => return Err(e)
     }
@@ -525,13 +611,13 @@ pub fn muse_dev_build(path : String, seq_cap : Int, resident_override : Int)
   let sc : MuseScratch = {
     xnorm, q, k, v, gate, gated, attn, scores, probs, proj, postn,
     ffn_inp, hn, fg, fu, fact, fdown, fpost, outnorm, logits, v1, i1,
-    v2, i2, result, bytes: alloc,
+    v2, i2, result,
   }
   let half = head_dim / 2
-  let cos_tab = match muse_alloc((seq_cap * half * 4).to_int64()) {
+  let cos_tab = match muse_alloc_track((seq_cap * half * 4).to_int64(), owned) {
     Ok(p) => p; Err(e) => return Err(e)
   }
-  let sin_tab = match muse_alloc((seq_cap * half * 4).to_int64()) {
+  let sin_tab = match muse_alloc_track((seq_cap * half * 4).to_int64(), owned) {
     Ok(p) => p; Err(e) => return Err(e)
   }
   alloc = alloc + (seq_cap * half * 8).to_int64()
@@ -545,8 +631,8 @@ pub fn muse_dev_build(path : String, seq_cap : Int, resident_override : Int)
   let kv_k : Array[UInt64] = []
   let kv_v : Array[UInt64] = []
   for _ in 0..<layers {
-    let kk = match muse_alloc(kv_bytes.to_int64()) { Ok(p) => p; Err(e) => return Err(e) }
-    let vv = match muse_alloc(kv_bytes.to_int64()) { Ok(p) => p; Err(e) => return Err(e) }
+    let kk = match muse_alloc_track(kv_bytes.to_int64(), owned) { Ok(p) => p; Err(e) => return Err(e) }
+    let vv = match muse_alloc_track(kv_bytes.to_int64(), owned) { Ok(p) => p; Err(e) => return Err(e) }
     muse_zero(kk, kv_bytes)
     muse_zero(vv, kv_bytes)
     kv_k.push(kk)
@@ -555,7 +641,7 @@ pub fn muse_dev_build(path : String, seq_cap : Int, resident_override : Int)
   }
   // Resident LM head / output norm / embedding-norm ones.
   let lm_bytes = tensor_bytes(lm_head)
-  let lm_head_dev = match muse_alloc(lm_bytes.to_int64()) { Ok(p) => p; Err(e) => return Err(e) }
+  let lm_head_dev = match muse_alloc_track(lm_bytes.to_int64(), owned) { Ok(p) => p; Err(e) => return Err(e) }
   alloc = alloc + lm_bytes.to_int64()
   match muse_upload_range(path, tensor_file_offset(m, lm_head), lm_bytes, lm_head_dev, stream) {
     Ok(_) => ()
@@ -565,13 +651,13 @@ pub fn muse_dev_build(path : String, seq_cap : Int, resident_override : Int)
   if norm_bytes != dim * 4 {
     return Err(Unsupported("muse output_norm must be F32 [dim]"))
   }
-  let output_norm_dev = match muse_alloc(norm_bytes.to_int64()) { Ok(p) => p; Err(e) => return Err(e) }
+  let output_norm_dev = match muse_alloc_track(norm_bytes.to_int64(), owned) { Ok(p) => p; Err(e) => return Err(e) }
   alloc = alloc + norm_bytes.to_int64()
   match muse_upload_range(path, tensor_file_offset(m, output_norm), norm_bytes, output_norm_dev, stream) {
     Ok(_) => ()
     Err(e) => return Err(e)
   }
-  let ones_dev = match muse_alloc((dim * 4).to_int64()) { Ok(p) => p; Err(e) => return Err(e) }
+  let ones_dev = match muse_alloc_track((dim * 4).to_int64(), owned) { Ok(p) => p; Err(e) => return Err(e) }
   alloc = alloc + (dim * 4).to_int64()
   let ones = FixedArray::make(dim, (1.0 : Float))
   match muse_upload_f32(ones, ones_dev, stream) {
@@ -609,18 +695,19 @@ pub fn muse_dev_build(path : String, seq_cap : Int, resident_override : Int)
   let mut stream_buf = 0UL
   let mut reader_opt : SliceReader? = None
   if need_stream {
-    stream_buf = match muse_alloc(span64) { Ok(p) => p; Err(e) => return Err(e) }
+    stream_buf = match muse_alloc_track(span64, owned) { Ok(p) => p; Err(e) => return Err(e) }
     alloc = alloc + span64
     let rd = match slice_reader_open(path, 2, max_span, 2) {
       Ok(r) => r
       Err(e) => return Err(Unsupported("muse slice reader: " + storage_error_string(e)))
     }
     reader_opt = Some(rd)
+    reader_box.push(rd)
   }
   let resident_bufs : Array[UInt64] = []
   for layer in 0..<resident {
     let sp = spans[layer]
-    let buf = match muse_alloc(sp.bytes.to_int64()) { Ok(p) => p; Err(e) => return Err(e) }
+    let buf = match muse_alloc_track(sp.bytes.to_int64(), owned) { Ok(p) => p; Err(e) => return Err(e) }
     match muse_upload_range(path, sp.file_off, sp.bytes, buf, stream) {
       Ok(_) => ()
       Err(e) => return Err(e)

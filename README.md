@@ -28,7 +28,7 @@ MoonKUDA 是 MoonBit 原生的本地大语言模型推理引擎核心。配置�
   - 8 GB RTX 5060 Laptop 默认规划 16/52 层常驻 VRAM、36 层经 SliceReader 双槽预取流式（layer_span=329,366,528 B，alloc≈6.36 GB）；`MUSE_RESIDENT`/`MUSE_KV_CAP` 可覆盖。
   - 验证：`The capital of France is` → `[13796,26,589,7963]` = ` Paris. The capital`（独立 Python GGUF 参考前向首 token argmax `13796` 一致）；`2 + 2 =` → ` 4\n2 + `；12-token 连续生成连贯；`resident=0` 全 52 层流式与默认输出逐 token 一致。边界：单 token 串行 prefill/decode（尚无批量 prefill/FlashAttention/paged KV），未接入 mmproj 视觉塔与 DFlash-2 草稿，CLI 输入为 token id 数组，8 GB 本机约 10 s/forward。
   - **批处理 prompt prefill 已落地（chunk=32）**：复用既有 token-major batch GEMV（Q4_K/Q6_K/Q8_0/F32，内部仍按 ≤8 token 分组；Q5_K 回退单 token 循环）与 `attn_g4_flash`（causal/SWA/GQA 在线 softmax），按层共享一次权重读取；新增 `MUSE_BATCH`（默认开，`0` 回退串行）与 `MUSE STATS` 的 `prefill_chunks`。密集模型不做 MoE 专家缓存/paged KV 等重优化：13-token prompt max_new=1 与串行一致（`[20589]`），`gen_ms` 136,328→10,641（12.8×；chunk=8 为 20,391）；9-token prompt max_new=4 `[7963,323,11698,373]`（`gen_ms` 52,547→39,469）；6-token `The capital of France is` max_new=4 仍为 `[13796,26,589,7963]`（1 chunk，144 reads）；34-token 双 chunk（32+2）→ ` Tokyo.`（`prefill_chunks=2`）。证据 `docs/evidence/l45-p5-muse-glimmer-batch-2026-12-24.log`。
-- **当前验收口径**：`moon check --target native --deny-warn`、`moon build --target native`、`moon test --target native --no-parallelize` **176/176**、`tools/check_l42_rules.py` **PASS（118 源文件 / 40,614 行，0 违规）**。
+- **当前验收口径**：`moon check --target native --deny-warn`、`moon build --target native`、`moon test --target native --no-parallelize` **176/176**、`tools/check_l42_rules.py` **PASS（118 源文件 / 40,709 行，0 违规）**。
 - 下方保留此前各阶段（L42/L43/L44 与历史验证日志）的原始说明与实测记录。
 
 ## 已测试模型与架构（实测覆盖）
@@ -621,7 +621,7 @@ SKIPPED 表示该架构的对应契约尚未定义；引擎不对其下结论，
 
 | 检查项 | 结果 | 证据 |
 | --- | --- | --- |
-| `moon check` / `moon test` | 0 error；176/176 通过（`check_l42_rules.py` 118 文件 / 40,614 行 0 违规） | 本地构建输出；L45 证据 `docs/evidence/l45-p4-paged-kv-2026-12-24.log`、`docs/evidence/l45-p5-muse-glimmer-gpu-2026-12-24.log`、`docs/evidence/l45-p5-muse-glimmer-batch-2026-12-24.log` |
+| `moon check` / `moon test` | 0 error；176/176 通过（`check_l42_rules.py` 118 文件 / 40,709 行 0 违规） | 本地构建输出；L45 证据 `docs/evidence/l45-p4-paged-kv-2026-12-24.log`、`docs/evidence/l45-p5-muse-glimmer-gpu-2026-12-24.log`、`docs/evidence/l45-p5-muse-glimmer-batch-2026-12-24.log` |
 | L42 Phase 4 收敛 | tokenizer 统一分派、service bind/completion 收敛、catalog/workbench 保存 tree_path/capability/missing_nodes、selfcheck 由 spec 生成 `SC SPEC`；qwen4exp/hy_v3/gemma4 selfcheck PASS | `docs/evidence/l42-phase4-service-tokenizer-selfcheck-2026-12-18.log` |
 | L42 Phase 5 清理与防回归 | `tools/check_l42_rules.py` 扫 92 个源文件/10 个收敛结构文件 0 违规；fixture 必须带 `.spec.json`；旧 legacy 分支降级并留说明；`runnercheck`/`selfcheck` 回归 PASS | `docs/evidence/l42-phase5-cleanup-guard-2026-12-18.log` |
 | L43 Phase 0 sidecar 迁移 | `LazySnapshot.source_path` + `specwrite`；qwen4-exp/hy-mt3/gemma4moe GIDX 全部 `META: source=*.spec.json`；162/162，selfcheck/q4full 基线不变 | `docs/evidence/l43-phase0-spec-sidecar-2026-12-19.log` |

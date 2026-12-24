@@ -187,7 +187,7 @@ body {
 <li>8 GB RTX 5060 Laptop 默认规划 16/52 层常驻 VRAM、36 层经 SliceReader 双槽预取流式（layer_span=329,366,528 B，alloc≈6.36 GB）；<code>MUSE_RESIDENT</code>/<code>MUSE_KV_CAP</code> 可覆盖。</li>
 <li>验证：<code>The capital of France is</code> → <code>[13796,26,589,7963]</code> = <code>Paris. The capital</code>（独立 Python GGUF 参考前向首 token argmax <code>13796</code> 一致）；<code>2 + 2 =</code> → <code>4\n2 +</code>；12-token 连续生成连贯；<code>resident=0</code> 全 52 层流式与默认输出逐 token 一致。边界：单 token 串行 prefill/decode（尚无批量 prefill/FlashAttention/paged KV），未接入 mmproj 视觉塔与 DFlash-2 草稿，CLI 输入为 token id 数组，8 GB 本机约 10 s/forward。</li>
 <li><strong>批处理 prompt prefill 已落地（chunk=32）</strong>：复用既有 token-major batch GEMV（Q4_K/Q6_K/Q8_0/F32，内部仍按 ≤8 token 分组；Q5_K 回退单 token 循环）与 <code>attn_g4_flash</code>（causal/SWA/GQA 在线 softmax），按层共享一次权重读取；新增 <code>MUSE_BATCH</code>（默认开，<code>0</code> 回退串行）与 <code>MUSE STATS</code> 的 <code>prefill_chunks</code>。密集模型不做 MoE 专家缓存/paged KV 等重优化：13-token prompt max_new=1 与串行一致（<code>[20589]</code>），<code>gen_ms</code> 136,328→10,641（12.8×；chunk=8 为 20,391）；9-token prompt max_new=4 <code>[7963,323,11698,373]</code>（<code>gen_ms</code> 52,547→39,469）；6-token <code>The capital of France is</code> max_new=4 仍为 <code>[13796,26,589,7963]</code>（1 chunk，144 reads）；34-token 双 chunk（32+2）→ <code>Tokyo.</code>（<code>prefill_chunks=2</code>）。证据 <code>docs/evidence/l45-p5-muse-glimmer-batch-2026-12-24.log</code>。</li>
-<li><strong>当前验收口径</strong>：<code>moon check --target native --deny-warn</code>、<code>moon build --target native</code>、<code>moon test --target native --no-parallelize</code> <strong>176/176</strong>、<code>tools/check_l42_rules.py</code> <strong>PASS（118 源文件 / 40,614 行，0 违规）</strong>。</li>
+<li><strong>当前验收口径</strong>：<code>moon check --target native --deny-warn</code>、<code>moon build --target native</code>、<code>moon test --target native --no-parallelize</code> <strong>176/176</strong>、<code>tools/check_l42_rules.py</code> <strong>PASS（118 源文件 / 40,709 行，0 违规）</strong>。</li>
 <li>下方保留此前各阶段（L42/L43/L44 与历史验证日志）的原始说明与实测记录。</li>
 </ul>
 <h2 id="_1">已测试模型与架构（实测覆盖）</h2>
@@ -1079,7 +1079,7 @@ debug 约 0.145 tok/s），与引擎测试中的纯 GPU 设备层循环（93 tok
 <tbody>
 <tr>
 <td><code>moon check</code> / <code>moon test</code></td>
-<td>0 error；176/176 通过（<code>check_l42_rules.py</code> 118 文件 / 40,614 行 0 违规）</td>
+<td>0 error；176/176 通过（<code>check_l42_rules.py</code> 118 文件 / 40,709 行 0 违规）</td>
 <td>本地构建输出；L45 证据 <code>docs/evidence/l45-p4-paged-kv-2026-12-24.log</code>、<code>docs/evidence/l45-p5-muse-glimmer-gpu-2026-12-24.log</code>、<code>docs/evidence/l45-p5-muse-glimmer-batch-2026-12-24.log</code></td>
 </tr>
 <tr>

@@ -7,6 +7,14 @@ pub fn run_muse_gpu(path : String, prompt : Array[Int], max_new : Int,
     println("MUSE: empty GGUF path")
     return false
   }
+  if prompt.length() == 0 {
+    println("MUSE: empty prompt")
+    return false
+  }
+  if max_new <= 0 {
+    println("MUSE: max_new_tokens must be > 0")
+    return false
+  }
   let need = prompt.length() + max_new + 8
   let seq_cap = match @env.get_env_var("MUSE_KV_CAP") {
     Some(v) => parse_int_arg(v)

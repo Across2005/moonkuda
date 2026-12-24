@@ -160,3 +160,35 @@ tools/check_l42_rules.py: PASS (118 source files / 40,614 lines, violations=0)
 - Gates: moon check --target native --deny-warn exit=0; moon build --target native
   exit=0; moon test --target native --no-parallelize 176/176; tools/check_l42_rules.py
   PASS (118 source files / 40,614 lines, 0 violations).
+
+--- engine code review fixes (same day) ---
+- src/engine/muse_dev.mbt:
+  * shape/type validation in build: token_embd dims must be [dim, vocab] with
+    dim*vocab elements; output.weight dims [dim, vocab]; output_norm F32 [dim];
+    all 14 per-layer tensors checked against expected matmul [in,out] shapes
+    (attn_gate/attn_q [dim, q_dim], attn_k/v [dim, kv_dim], attn_output
+    [q_dim, dim], ffn_gate/up [dim, ffn], ffn_down [ffn, dim]) or F32 norm
+    vectors (attn_norm/post_attention_norm/ffn_norm/post_ffw_norm [dim],
+    attn_q_norm/attn_k_norm [head_dim]); geometry requires n_heads % n_kv == 0
+    and head_dim % 2 == 0.
+  * build failure cleanup: every device allocation is tracked in an owned list;
+    on any Err path the stream is synced/destroyed, tracked device buffers are
+    freed and any opened SliceReader is closed (split into outer cleanup +
+    muse_dev_build_inner). This plugs the previous leak of stream, VRAM and
+    reader threads on malformed GGUF / OOM / invalid override failures.
+  * internal structs MuseLayerSpan/MuseKernels/MuseScratch/MuseBatch made
+    private (only MuseDev is public); dropped the stale unused MuseScratch.bytes.
+- src/muse_gpu.mbt: empty prompt and max_new_tokens <= 0 now fail explicitly
+  ("MUSE: empty prompt" / "MUSE: max_new_tokens must be > 0") instead of
+  reporting PASS with an empty token list.
+- Verification after fixes:
+  * 6-token prompt max_new=1: MUSE TOKENS [13796]; build_ms=5204; gen_ms=7812;
+    prefill_chunks=1; streamed_reads=36; bytes_read=10938613760; resident_hits=16.
+  * max_new=0 guard prints "MUSE: max_new_tokens must be > 0" (exit 0, no build).
+  * moon check --target native --deny-warn exit=0; moon build --target native
+    exit=0; moon test --target native --no-parallelize 176/176;
+    tools/check_l42_rules.py PASS (118 source files / 40,709 lines, 0 violations).
+- Residual note: if a device kernel launch fails mid-prefill, the reader may
+  still hold one pending prefetch slot until the next successful/closed reader
+  operation; normal error paths now clean up on build failure, and decode/
+  prefill errors are returned to the caller.

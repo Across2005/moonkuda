@@ -21,7 +21,7 @@ This English file is the English overview of the repository. The [Chinese README
   - On the 8 GB RTX 5060 Laptop the planner keeps 16/52 layers resident in VRAM and streams 36 layers through two SliceReader prefetch slots (layer span 329,366,528 B, alloc ≈6.36 GB); `MUSE_RESIDENT`/`MUSE_KV_CAP` override the defaults.
   - Verification: `The capital of France is` → `[13796,26,589,7963]` = ` Paris. The capital` (first-token argmax `13796` matches an independent Python GGUF reference forward); `2 + 2 =` → ` 4\n2 + `; 12-token generation is coherent; `resident=0` (all 52 layers streamed) produces the same tokens. Limits: single-token serial prefill/decode (no batch prefill/FlashAttention/paged KV yet), no mmproj vision tower or DFlash-2 draft, CLI accepts token ids only, ~10 s/forward on this 8 GB host.
   - **Batch prompt prefill landed (chunk=32)**: reuses the existing token-major batch GEMV kernels (Q4_K/Q6_K/Q8_0/F32, still grouped in ≤8-token calls; Q5_K falls back to the per-token single kernel) and `attn_g4_flash` (causal/SWA/GQA online softmax), sharing one weight pass per layer; adds `MUSE_BATCH` (enabled by default, `0` forces serial prefill) and `prefill_chunks` in `MUSE STATS`. As a dense model it keeps tuning lightweight (no MoE expert cache or paged KV): 13-token prompt max_new=1 matches serial (`[20589]`) with `gen_ms` 136,328→10,641 (12.8×; chunk=8 was 20,391); 9-token prompt max_new=4 `[7963,323,11698,373]` (`gen_ms` 52,547→39,469); 6-token `The capital of France is` max_new=4 still `[13796,26,589,7963]` (1 chunk, 144 reads); 34-token two-chunk (32+2) prompt outputs ` Tokyo.` (`prefill_chunks=2`). Evidence: `docs/evidence/l45-p5-muse-glimmer-batch-2026-12-24.log`.
-- **Current quality gates**: `moon check --target native --deny-warn`, `moon build --target native`, `moon test --target native --no-parallelize` **176/176**, and `tools/check_l42_rules.py` **PASS (118 source files / 40,614 lines, 0 violations)**.
+- **Current quality gates**: `moon check --target native --deny-warn`, `moon build --target native`, `moon test --target native --no-parallelize` **176/176**, and `tools/check_l42_rules.py` **PASS (118 source files / 40,709 lines, 0 violations)**.
 - New quality work does not add external oracle tests; correctness is enforced by the engine's own regression, self-consistency checks and baseline token sequences.
 
 ## Multilingual docs (translate.js)
@@ -189,7 +189,7 @@ Current gates on the repository:
 | `moon check --target native --deny-warn` | 0 errors, 0 warnings |
 | `moon build --target native` | PASS |
 | `moon test --target native --no-parallelize` | **176/176** |
-| `tools/check_l42_rules.py` | **PASS (118 source files / 40,614 lines, 0 violations)** |
+| `tools/check_l42_rules.py` | **PASS (118 source files / 40,709 lines, 0 violations)** |
 | Self-consistency contract | C1–C5 PASS for qwen4exp / hy_v3 / gemma4moe; undefined items SKIPPED |
 
 ### L45 prefill optimization curve (MedGemma Q4_K_M, native debug)

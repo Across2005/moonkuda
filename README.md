@@ -28,7 +28,11 @@ MoonKUDA 是 MoonBit 原生的本地大语言模型推理引擎核心。配置�
   - 8 GB RTX 5060 Laptop 默认规划 16/52 层常驻 VRAM、36 层经 SliceReader 双槽预取流式（layer_span=329,366,528 B，alloc≈6.36 GB）；`MUSE_RESIDENT`/`MUSE_KV_CAP` 可覆盖。
   - 验证：`The capital of France is` → `[13796,26,589,7963]` = ` Paris. The capital`（独立 Python GGUF 参考前向首 token argmax `13796` 一致）；`2 + 2 =` → ` 4\n2 + `；12-token 连续生成连贯；`resident=0` 全 52 层流式与默认输出逐 token 一致。边界：单 token 串行 prefill/decode（尚无批量 prefill/FlashAttention/paged KV），未接入 mmproj 视觉塔与 DFlash-2 草稿，CLI 输入为 token id 数组，8 GB 本机约 10 s/forward。
   - **批处理 prompt prefill 已落地（chunk=32）**：复用既有 token-major batch GEMV（Q4_K/Q6_K/Q8_0/F32，内部仍按 ≤8 token 分组；Q5_K 回退单 token 循环）与 `attn_g4_flash`（causal/SWA/GQA 在线 softmax），按层共享一次权重读取；新增 `MUSE_BATCH`（默认开，`0` 回退串行）与 `MUSE STATS` 的 `prefill_chunks`。密集模型不做 MoE 专家缓存/paged KV 等重优化：13-token prompt max_new=1 与串行一致（`[20589]`），`gen_ms` 136,328→10,641（12.8×；chunk=8 为 20,391）；9-token prompt max_new=4 `[7963,323,11698,373]`（`gen_ms` 52,547→39,469）；6-token `The capital of France is` max_new=4 仍为 `[13796,26,589,7963]`（1 chunk，144 reads）；34-token 双 chunk（32+2）→ ` Tokyo.`（`prefill_chunks=2`）。证据 `docs/evidence/l45-p5-muse-glimmer-batch-2026-12-24.log`。
-- **当前验收口径**：`moon check --target native --deny-warn`、`moon build --target native`、`moon test --target native --no-parallelize` **176/176**、`tools/check_l42_rules.py` **PASS（118 源文件 / 40,709 行，0 违规）**。
+- **全引擎代码审查与加固已完成**（证据 `docs/evidence/l45-p5-engine-audit-2026-12-24.log`）：
+  - 覆盖 118 个非测试源文件与 37 个 PTX 文件（寄存器声明/使用自动审计 + 二进制头解析器、HTTP 服务/UTF-8、Tokenizer、KV/快照、WeightPlane、各模型 GPU 构建与执行路径定向审查）。
+  - 已修确认缺陷：dequant_q4k 缺 `%w`、dequant_q6k 缺 `%sb`/重复声明（潜在于已关闭的 F32 中间路径，公开 API 启用时会 JIT 失败）；HTTP 请求 UTF-8 解码、代理对 UTF-8 编码与长度、JSON 控制字符转义；MKW1/MKT1/GIDX/.idx 与 GGUF 发现的越界/溢出/挂起防护（损坏 sidecar 返回错误而非 panic）；`upload_all` 与 8 个 scratch 分配器、`alloc_device_states` 的部分失败显存泄漏；`hy_layer` Tier0 同步失败释放与专家形状校验；`plane_fetch_expert` 预算/几何校验；GGUF `general.alignment` 与层索引排序；MiniCPM5/Hy GPU 前向 token/位置边界校验。
+  - 仍记录未修（证据日志列出）：gemma4/minicpm5/dspark/nanbeige 大型构建器部分失败清理、Nanbeige 复用需显式 reset、WeightPlane ring/legacy 混用边界、HTTP 单次 recv 不支持大/分片请求体、GGUF 固定头部读取窗口。
+- **当前验收口径**：`moon check --target native --deny-warn`、`moon build --target native`、`moon test --target native --no-parallelize` **176/176**、`tools/check_l42_rules.py` **PASS（118 源文件 / 40,934 行，0 违规）**。
 - 下方保留此前各阶段（L42/L43/L44 与历史验证日志）的原始说明与实测记录。
 
 ## 已测试模型与架构（实测覆盖）

@@ -84,7 +84,10 @@ pub fn upload_all(m : GgufMeta, names : Array[String], staging_bytes : Int)
       guard sres is Ok(stream) else { return Err(Unsupported("stream_create failed")) }
       let ho = FixedArray::make(1, 0UL)
       let hres = pinned_alloc(staging_bytes.to_int64(), 0U, ho)
-      guard hres is Ok(staging) else { return Err(NoHostAlloc) }
+      guard hres is Ok(staging) else {
+        ignore(stream_destroy(stream))
+        return Err(NoHostAlloc)
+      }
       let tensors : Array[ResidentTensor] = []
       let mut total = 0
       for nm in names {
@@ -92,6 +95,9 @@ pub fn upload_all(m : GgufMeta, names : Array[String], staging_bytes : Int)
           Some(t) => {
             match upload_tensor(m, t, stream, staging, staging_bytes) {
               Err(e) => {
+                for rt in tensors {
+                  ignore(dev_free(rt.dev))
+                }
                 ignore(pinned_release(staging))
                 ignore(stream_destroy(stream))
                 return Err(e)

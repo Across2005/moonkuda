@@ -132,9 +132,13 @@ fn read_meta_value(c : Cursor, vtype : Int) -> MetaValue {
     let n = c.u64()
     let mut first = 0
     if etype == 8 {
-      for _ in 0..<n { ignore(c.str()) }
+      for _ in 0..<n {
+        if c.pos >= c.len { break }
+        ignore(c.str())
+      }
     } else {
       for i in 0..<n {
+        if c.pos >= c.len { break }
         let elem = read_meta_value(c, etype)
         if i == 0 { first = elem.num }
       }
@@ -210,6 +214,7 @@ pub fn parse_gguf_header(buf : FixedArray[Byte], len : Int) -> GgufInfo {
   let mut ffn_exp = 0
 
   for _ in 0..<n_kv {
+    if c.pos >= len { break }
     let key = c.str()
     let vtype = c.u32()
     let v = read_meta_value(c, vtype)
@@ -259,6 +264,7 @@ pub fn parse_gguf_header(buf : FixedArray[Byte], len : Int) -> GgufInfo {
   let q_blocks : Array[String] = []
   let ssm_blocks : Array[String] = []
   for _ in 0..<n_tensors {
+    if c.pos >= len { break }
     let tname = c.str()
     let ndims = c.u32()
     let dims : Array[Int] = []

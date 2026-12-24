@@ -95,15 +95,18 @@ fn lw_read_all(path : String, cap : Int) -> (FixedArray[Byte], Int)? {
 ///| Load lazy snapshot: parse main header + .idx sidecar (small), no payload.
 pub fn load_lazy(snap_path : String) -> LazySnapshot? {
   let main_opt = lw_read_all_header(snap_path)
-  guard main_opt is Some((mb, _mlen)) else { return None }
+  guard main_opt is Some((mb, mlen)) else { return None }
   let idx_path = snap_path + ".idx"
   let idx_opt = lw_read_all(idx_path, 8 * 1024 * 1024)
   guard idx_opt is Some((ib, ilen)) else { return None }
 
   // main header: magic(4) ver(4) klen(4) key dims(20) eps(4) ssm(24)
   //   v3 adds moe(16), then nt(4)
+  if mlen < 12 { return None }
   let version = lw_rd_u32(mb, 4)
   let klen = lw_rd_u32(mb, 8)
+  let hdr_need = 12 + klen + 48 + (if version >= 3 { 16 } else { 0 })
+  if klen <= 0 || klen > 1024 || hdr_need > mlen { return None }
   let key = lw_ascii(mb, 12, klen)
   let hp = 12 + klen
   let dim = lw_rd_u32(mb, hp)
@@ -135,13 +138,16 @@ pub fn load_lazy(snap_path : String) -> LazySnapshot? {
   let mut pos = 0
   let tensors : Array[LazyTensor] = []
   while pos < ilen {
+    if pos + 4 > ilen { return None }
     let nl = lw_rd_u32(ib, pos)
     pos = pos + 4
     if nl <= 0 || nl > 1024 || pos + nl > ilen { return None }
     let name = lw_ascii(ib, pos, nl)
     pos = pos + nl
+    if pos + 4 > ilen { return None }
     let nd = lw_rd_u32(ib, pos)
     pos = pos + 4
+    if nd < 0 || nd > 4 || pos + nd * 8 + 16 > ilen { return None }
     let dims : Array[Int] = []
     for _ in 0..<nd {
       dims.push(lw_rd_u64(ib, pos).to_int())
@@ -151,6 +157,7 @@ pub fn load_lazy(snap_path : String) -> LazySnapshot? {
     pos = pos + 8
     let n = lw_rd_u64(ib, pos).to_int()
     pos = pos + 8
+    if off < 0L || n < 0 || n > 1073741824 { return None }
     tensors.push({ name, dims, data_off: off, n_elems: n, gg_type: 0 })
   }
   Some({
@@ -180,6 +187,10 @@ fn lw_read_all_header(path : String) -> (FixedArray[Byte], Int)? {
 pub fn lazy_tensor(snap : LazySnapshot, name : String) -> FixedArray[Float]? {
   for t in snap.tensors {
     if t.name == name {
+      if t.n_elems < 0 || t.n_elems > 1073741824 ||
+        (t.n_elems > 0 && t.data_off < 0L) {
+        return None
+      }
       let buf = FixedArray::make(t.n_elems, (0.0 : Float))
       let p = lw_path_bytes(snap.path)
       let got = if snap.is_direct {
@@ -295,7 +306,8 @@ pub fn load_gguf_direct(gidx_path : String) -> LazySnapshot? {
     // v2 extension: arch_len(u32)@hp+48, arch bytes@hp+52,
     // then 4 u32 (shexp/norm/gating/scale_bits) + nt(u32)
     let alen = lw_rd_u32(pb, hp + 48)
-    if alen > 0 && alen <= 64 {
+    if alen < 0 || alen > 64 { return None }
+    if alen > 0 {
       let mut a = ""
       for i in 0..<alen { a = a + (pb[hp + 52 + i].to_int()).unsafe_to_char().to_string() }
       arch = a
@@ -316,7 +328,7 @@ pub fn load_gguf_direct(gidx_path : String) -> LazySnapshot? {
     let v3 = body_off
     if v3 + 8 > plen + 512 { return None }
     let v3sz = lw_rd_u32(pb, v3)
-    if v3sz < 8 || v3sz > 4096 || v3 + v3sz > plen + 512 { return None }
+    if v3sz < 60 || v3sz > 4096 || v3 + v3sz > plen + 512 { return None }
     v_ssm_conv = lw_rd_u32(pb, v3 + 4)
     v_ssm_state = lw_rd_u32(pb, v3 + 8)
     v_ssm_group = lw_rd_u32(pb, v3 + 12)
@@ -328,11 +340,11 @@ pub fn load_gguf_direct(gidx_path : String) -> LazySnapshot? {
     indexer_heads = lw_rd_u32(pb, v3 + 48)
     ple_dim = lw_rd_u32(pb, v3 + 52)
     let np = lw_rd_u32(pb, v3 + 56)
-    if np > 256 { return None }
+    if np < 0 || np > 256 || 60 + np * 4 + 4 > v3sz { return None }
     for i in 0..<np { ple_vocab.push(lw_rd_u32(pb, v3 + 60 + i * 4)) }
     let off_f = v3 + 60 + np * 4
     let nf = lw_rd_u32(pb, off_f)
-    if nf > 1024 { return None }
+    if nf < 0 || nf > 1024 || off_f + 4 + nf * 4 > v3 + v3sz { return None }
     for i in 0..<nf { ffn_arr.push(lw_rd_u32(pb, off_f + 4 + i * 4)) }
     // P2-04a tail: hc + PLE n-gram block; only present when v3sz covers it
     let off_h = off_f + 4 + nf * 4
@@ -370,6 +382,7 @@ pub fn load_gguf_direct(gidx_path : String) -> LazySnapshot? {
   // ib[body_off..] holds tensor records
   let tensors : Array[LazyTensor] = []
   let mut pos = body_off
+  if nt < 0 || nt > 65536 || body_off < 0 || body_off > ilen { return None }
   for _ in 0..<nt {
     if pos + 4 > ilen { return None }
     let nl = lw_rd_u32(ib, pos)
@@ -377,8 +390,10 @@ pub fn load_gguf_direct(gidx_path : String) -> LazySnapshot? {
     if nl <= 0 || nl > 1024 || pos + nl > ilen { return None }
     let name = lw_ascii(ib, pos, nl)
     pos = pos + nl
+    if pos + 4 > ilen { return None }
     let nd = lw_rd_u32(ib, pos)
     pos = pos + 4
+    if nd < 0 || nd > 8 { return None }
     let dims : Array[Int] = []
     for _ in 0..<nd {
       if pos + 8 > ilen { return None }
@@ -392,6 +407,7 @@ pub fn load_gguf_direct(gidx_path : String) -> LazySnapshot? {
     pos = pos + 8
     let gt = lw_rd_u32(ib, pos)
     pos = pos + 4
+    if off < 0L || n < 0 || n > 1073741824 { return None }
     tensors.push({ name, dims, data_off: off, n_elems: n, gg_type: gt })
   }
   Some({

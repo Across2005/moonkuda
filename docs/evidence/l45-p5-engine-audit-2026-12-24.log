@@ -1,0 +1,117 @@
+=== L45 P5 — full MoonKUDA engine audit (bounded fixes) ===
+date: 2026-12-24
+baseline: 1f7ca39 (L45 P5: harden Muse GGUF validation and build cleanup)
+host: i7-14650HX / 15.7 GB RAM / RTX 5060 Laptop 8 GB / E: NVMe
+build: native debug (moon build --target native)
+
+--- scope ---
+- 118 non-test source files, 40,934 lines (after fixes).
+- Mechanical scans over all src/engine/*.mbt and src/*.mbt:
+  * PTX register audit: every .reg/.param/.local declaration vs every %use
+    across 37 static PTX files (gemma4_batch32_ptx.mbt assembles several
+    kernels dynamically, so its merged-scope findings were verified manual
+    false positives).
+  * `ignore(` audit (launch results, close/sync sites), `abort/panic`
+    inventory, scratch/owned allocation audit, binary header parser review.
+- Targeted full reads of GGUF/MKW1/GIDX/MKT1 parsers, server/service,
+  tokenizer (both families), host/model runners, KV tier/session/snapshot v2,
+  WeightPlane/block store, hy_forward/hy_layer, gemma4/minicpm5 GPU paths,
+  and the Muse path already hardened in 1f7ca39.
+
+--- confirmed defects fixed ---
+1. PTX assembly errors in the device-dequant kernels:
+   - src/engine/ptx_dequant_q4k.mbt:20 used %w without declaring it;
+     added %w to the .reg .u32 list (entry dequant_q4k).
+   - src/engine/ptx_dequant_q6k.mbt:17 declared %qf,%c32f twice and line 46
+     used undeclared %sb (ld.global.s8); removed the duplicate declaration
+     and added .reg .s8 %sb.
+   The current F32-intermediate dequant branch in kernels_ptx_test.mbt is
+   disabled (use_f32_path=false), so the kernels were latent; ptx_for_dequant
+   is public and would fail module load on CUDA when enabled.
+2. HTTP service encoding/escaping (src/server.mbt):
+   - bytes_to_string now decodes UTF-8 (replacement for malformed sequences)
+     instead of mapping bytes 1:1 to Latin-1 code points, so raw UTF-8
+     request bodies (e.g. CJK prompts) are no longer mojibaked.
+   - string_to_bytes and utf8_len handle UTF-16 surrogate pairs, so astral
+     characters (emoji) encode to valid 4-byte UTF-8 and Content-Length
+     matches the sent bytes.
+   - srv_json_escape now escapes \r, \t and all C0 control bytes as \u00XX.
+3. Unchecked binary parsing / overflow (crash on corrupt model sidecars):
+   - src/weights.mbt: bounds-check the klen read (len < 12), reject >2 GiB
+     snapshots before Int truncation, and validate tensor element count
+     against the remaining buffer instead of relying on wrapped n_elems*4.
+   - src/tokenizer.mbt: load_tokenizer validates token/merge counts and
+     every length/offset against the file size and returns ok=false instead
+     of panicking on truncated/corrupt MKT1 files (new tk_invalid helper).
+   - src/lazy_weights.mbt: load_lazy validates the header length/key length
+     against the bytes actually read and bounds-checks the whole .idx walk
+     (pos+4, name length, dims*8+16, offset/element range). load_gguf_direct
+     validates arch length before computing ep, requires v3 extension size
+     >= 60, bounds np/nf/ffn records to v3sz, bounds-checks dims before
+     reading, rejects negative offsets/counts and caps nt. lazy_tensor
+     rejects negative/oversized element counts and negative offsets.
+   - src/discover.mbt: metadata/array/tensor loops break when the cursor
+     reaches the buffer, preventing huge declared counts from hanging the
+     catalog scan on a malformed GGUF header.
+4. Device resource leaks on error paths:
+   - src/engine/weights_dev.mbt: upload_all now destroys the stream when
+     pinned_alloc fails and frees already-uploaded tensors before releasing
+     staging/stream on upload_tensor failure.
+   - Partial-failure cleanup added to scratch allocation helpers (free all
+     buffers already allocated before returning Err): attn_dev.attn_scratch_alloc,
+     ssm_dev.ssm_scratch_alloc, hy_attn.hy_attn_scratch_alloc,
+     moe_dev.moe_scratch_alloc, hy_layer.hy_dense_scratch_alloc,
+     attn_batch.attn_batch_scratch_alloc, lmhead_dev.lmhead_scratch_alloc_dim,
+     minicpm5_dev.m5_attn_scratch_alloc.
+   - src/engine/state_dev.mbt: alloc_device_states frees all earlier KV/conv/
+     delta allocations on any failure, computes byte sizes in Int64, rejects
+     max_tokens<=0 and mismatched layer/layer_ids lengths.
+   - src/engine/hy_layer.mbt: frees the uploaded tensor buffer when the
+     Tier0 sync fails; validates expert tensor dims/divisibility before
+     dividing by dims[2].
+   - src/engine/plane_dev.mbt: plane_fetch_expert rejects non-positive slice
+     sizes / negative file offsets and rejects a legacy-path slice larger
+     than the Tier2 budget (previously would H2D from a null pinned pointer);
+     slot_ring_new rejects non-positive sizes and uses Int64 for the
+     256 MiB cap check.
+5. Input/geometry validation:
+   - src/engine/gguf.mbt: read_gguf_meta honors general.alignment when it is
+     a positive power of two (default 32); gguf_attention_layers and
+     gguf_ssm_layers now return ascending sorted arrays like
+     gguf_layer_indices.
+   - src/engine/minicpm5_dev.mbt: m5_target_forward validates token id and
+     position; m5_target_forward_batch validates every token id and
+     start_pos >= 0 (matches gemma4 validation; prevents KV OOB writes via
+     the public API).
+   - src/engine/hy_forward.mbt: hy_forward_dev / hy_generate_dev /
+     hy_forward_step_dev validate token ids and positions; hy_generate_dev
+     returns Ok([]) for max_new <= 0.
+
+--- residual issues reported, not fixed in this pass ---
+- Partial-failure cleanup of the large model builders still allocates and
+  returns Err without freeing earlier buffers/streams/staging:
+  gemma4_dev.g4_target_gpu_build (after stream_create/pinned_alloc at ~1106),
+  minicpm5_dev.m5_target_gpu_build (~594), dspark_dev.m5_dspark_gpu_build,
+  nanbeige_dev.nb_dev_build (from stream_create ~280 onward; same class as
+  the Muse builder already converted to owned tracking in 1f7ca39).
+- nanbeige_dev.nb_dev_generate does not call nb_dev_reset; current callers
+  build a fresh NbDev per request, but reusing a context requires an
+  explicit reset.
+- plane_dev slot-ring eviction assumes the LRU victim is ring-backed; a
+  legacy dev_alloc entry mixed into a ring-attached plane would hit
+  "evicted entry has no ring slot" after being removed.
+- server handle_connection reads one recv() of up to 64 KiB and does not
+  wait for Content-Length; large or split HTTP bodies can be truncated.
+- gguf.mbt read_gguf_meta still requires callers to pass a sufficiently
+  large head_bytes window (16 MiB for most models, 64 MiB in model_runner).
+
+--- gates (after fixes) ---
+command: moon check --target native --deny-warn
+exit=0 (0 errors; only the pre-existing blackbox-test package warning)
+command: moon build --target native
+exit=0 (src.exe produced)
+command: moon test --target native --no-parallelize
+Total tests: 176, passed: 176, failed: 0
+command: python tools/check_l42_rules.py
+L42 RULES: scanned 118 source files / 40934 lines, field-guard files=12, violations=0
+L42 RULES: PASS

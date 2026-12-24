@@ -14,7 +14,8 @@ pub const PTX_DEQUANT_Q6K : String =
   " .reg .f16 %d16;\n" +
   " .reg .b16 %b16;\n" +
   " .reg .u8 %ub;\n" +
-  " .reg .f32 %qf,%c32f; .reg .u64 %pA,%py,%pa,%pb,%off64; .reg .f32 %a,%d,%sf,%qm,%dm,%mf,%qf,%c32f;\n" +
+  " .reg .s8 %sb;\n" +
+  " .reg .u64 %pA,%py,%pa,%pb,%off64; .reg .f32 %a,%d,%sf,%qm,%dm,%mf,%qf,%c32f;\n" +
   " mov.u32 %c1,1; mov.u32 %c2,2; mov.u32 %c4,4; mov.u32 %c5,5; mov.u32 %c6,6; mov.u32 %c7,7; mov.u32 %c8,8; mov.u32 %c15,15; mov.u32 %c16,16; mov.u32 %c24,24; mov.u32 %c31,31; mov.u32 %c32,32; mov.f32 %c32f,0f42000000; mov.u32 %c34,34; mov.u32 %c63,63; mov.u32 %c64,64; mov.u32 %c128,128; mov.u32 %c144,144; mov.u32 %c192,192; mov.u32 %c208,208; mov.u32 %c210,210; mov.u32 %c255,255; mov.u32 %c256,256; mov.u32 %c65536,65536;\n" +
   " ld.param.u64 %pA,[p_A]; ld.param.u64 %py,[p_y]; ld.param.u32 %k,[p_k];\n" +
   " mov.u32 %bid,%ctaid.x; mov.u32 %lane,%laneid;\n" +

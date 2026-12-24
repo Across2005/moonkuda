@@ -10,15 +10,87 @@ pub struct HttpRequest {
 
 fn bytes_to_string(buf : FixedArray[Byte], n : Int) -> String {
   let mut s = ""
-  for i in 0..<n { s = s + (buf[i].to_int()).unsafe_to_char().to_string() }
+  let mut i = 0
+  while i < n {
+    let b0 = buf[i].to_int() & 0xFF
+    if b0 < 0x80 {
+      s = s + (b0).unsafe_to_char().to_string()
+      i = i + 1
+    } else if b0 >= 0xC2 && b0 < 0xE0 && i + 1 < n {
+      let b1 = buf[i + 1].to_int() & 0xFF
+      if (b1 & 0xC0) == 0x80 {
+        let cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+        s = s + (cp).unsafe_to_char().to_string()
+        i = i + 2
+      } else {
+        s = s + "\u{FFFD}"
+        i = i + 1
+      }
+    } else if b0 >= 0xE0 && b0 < 0xF0 && i + 2 < n {
+      let b1 = buf[i + 1].to_int() & 0xFF
+      let b2 = buf[i + 2].to_int() & 0xFF
+      if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 {
+        let cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+        if cp >= 0x800 && !(cp >= 0xD800 && cp <= 0xDFFF) {
+          s = s + (cp).unsafe_to_char().to_string()
+          i = i + 3
+        } else {
+          s = s + "\u{FFFD}"
+          i = i + 1
+        }
+      } else {
+        s = s + "\u{FFFD}"
+        i = i + 1
+      }
+    } else if b0 >= 0xF0 && b0 < 0xF5 && i + 3 < n {
+      let b1 = buf[i + 1].to_int() & 0xFF
+      let b2 = buf[i + 2].to_int() & 0xFF
+      let b3 = buf[i + 3].to_int() & 0xFF
+      if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80 {
+        let cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) |
+          ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+        if cp >= 0x10000 && cp <= 0x10FFFF {
+          let v = cp - 0x10000
+          let hi = 0xD800 + (v >> 10)
+          let lo = 0xDC00 + (v & 0x3FF)
+          s = s + (hi).unsafe_to_char().to_string() +
+            (lo).unsafe_to_char().to_string()
+          i = i + 4
+        } else {
+          s = s + "\u{FFFD}"
+          i = i + 1
+        }
+      } else {
+        s = s + "\u{FFFD}"
+        i = i + 1
+      }
+    } else {
+      s = s + "\u{FFFD}"
+      i = i + 1
+    }
+  }
   s
 }
 
 fn string_to_bytes(s : String) -> (FixedArray[Byte], Int) {
   let b = FixedArray::make(s.length() * 4 + 1, b'\x00')
   let mut n = 0
-  for i in 0..<s.length() {
+  let mut i = 0
+  while i < s.length() {
     let cp = s[i].to_int()
+    if cp >= 0xD800 && cp <= 0xDBFF && i + 1 < s.length() {
+      let lo = s[i + 1].to_int()
+      if lo >= 0xDC00 && lo <= 0xDFFF {
+        let full = 0x10000 + ((cp - 0xD800) * 0x400) + (lo - 0xDC00)
+        b[n] = (0xF0 | (full >> 18)).to_byte()
+        b[n + 1] = (0x80 | ((full >> 12) & 0x3F)).to_byte()
+        b[n + 2] = (0x80 | ((full >> 6) & 0x3F)).to_byte()
+        b[n + 3] = (0x80 | (full & 0x3F)).to_byte()
+        n = n + 4
+        i = i + 2
+        continue
+      }
+    }
     if cp < 0x80 {
       b[n] = cp.to_byte()
       n = n + 1
@@ -38,16 +110,27 @@ fn string_to_bytes(s : String) -> (FixedArray[Byte], Int) {
       b[n + 3] = (0x80 | (cp & 0x3F)).to_byte()
       n = n + 4
     }
+    i = i + 1
   }
   (b, n)
 }
 
 fn utf8_len(s : String) -> Int {
   let mut n = 0
-  for i in 0..<s.length() {
+  let mut i = 0
+  while i < s.length() {
     let cp = s[i].to_int()
+    if cp >= 0xD800 && cp <= 0xDBFF && i + 1 < s.length() {
+      let lo = s[i + 1].to_int()
+      if lo >= 0xDC00 && lo <= 0xDFFF {
+        n = n + 4
+        i = i + 2
+        continue
+      }
+    }
     let step = if cp < 0x80 { 1 } else if cp < 0x800 { 2 } else if cp < 0x10000 { 3 } else { 4 }
     n = n + step
+    i = i + 1
   }
   n
 }
@@ -124,6 +207,15 @@ fn srv_json_escape(s : String) -> String {
       out = out + "\\\\"
     } else if c == 10 {
       out = out + "\\n"
+    } else if c == 13 {
+      out = out + "\\r"
+    } else if c == 9 {
+      out = out + "\\t"
+    } else if c < 32 {
+      let hex = "0123456789abcdef"
+      let hi = (hex[(c >> 4) & 15].to_int()).unsafe_to_char().to_string()
+      let lo = (hex[(c & 15)].to_int()).unsafe_to_char().to_string()
+      out = out + "\\u00" + hi + lo
     } else {
       out = out + (c).unsafe_to_char().to_string()
     }

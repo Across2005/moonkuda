@@ -377,8 +377,14 @@ pub fn plane_fetch_expert(p : WeightPlane, path : String, key : String,
   // L22 guard: a slice larger than the device cache budget could not be
   // tracked after admission (returned untracked, never evicted/freed — an
   // orphaned device buffer). Reject early instead.
+  if slice_bytes <= 0 || file_off < 0L {
+    return Err(Unsupported("invalid expert slice geometry: " + key))
+  }
   if slice_bytes.to_int64() > p.tier1_budget {
     return Err(Unsupported("expert slice exceeds tier1 budget: " + key))
+  }
+  if p.reader == 0L && slice_bytes.to_int64() > p.tier2_budget {
+    return Err(Unsupported("expert slice exceeds tier2 budget: " + key))
   }
   p.tick = p.tick + 1
   if p.lfu {
@@ -658,7 +664,10 @@ pub struct SlotRing {
 ///| Allocate the ring once (initialisation time, outside the transfer
 ///| window). k * slot_bytes must stay within the 256 MiB cap.
 pub fn slot_ring_new(k : Int, slot_bytes : Int) -> Result[SlotRing, TransportError] {
-  if k * slot_bytes > 256 * 1024 * 1024 {
+  if k <= 0 || slot_bytes <= 0 {
+    return Err(Unsupported("slot ring size must be positive"))
+  }
+  if k.to_int64() * slot_bytes.to_int64() > 268435456L {
     return Err(Unsupported("slot ring exceeds the 256 MiB cap"))
   }
   let slots : Array[UInt64] = []

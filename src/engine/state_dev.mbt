@@ -71,14 +71,26 @@ pub fn alloc_device_states(a : ArchSpec, max_tokens : Int)
       let conv_layers : Array[Int] = []
       let delta_dev : Array[UInt64] = []
       let delta_layers : Array[Int] = []
+      if max_tokens <= 0 {
+        return Err(Unsupported("max_tokens must be positive"))
+      }
+      if a.layers.length() != a.layer_ids.length() {
+        return Err(Unsupported("arch layer list length mismatch"))
+      }
+      let cleanup = fn() {
+        for d in kv_dev { ignore(dev_free(d)) }
+        for d in conv_dev { ignore(dev_free(d)) }
+        for d in delta_dev { ignore(dev_free(d)) }
+      }
       let stride = kv_stride(a)
       for pos in 0..<arch_layer_count(a) {
         let lid = a.layer_ids[pos]
         match a.layers[pos] {
           FullAttention => {
             let out = FixedArray::make(1, 0UL)
-            let bytes = (stride * max_tokens * 4).to_int64()
+            let bytes = stride.to_int64() * max_tokens.to_int64() * 4L
             if dev_alloc(bytes, out) != 0 {
+              cleanup()
               return Err(Unsupported("kv cache allocation failed for layer " + lid.to_string()))
             }
             kv_dev.push(out[0])
@@ -86,15 +98,17 @@ pub fn alloc_device_states(a : ArchSpec, max_tokens : Int)
           }
           Recurrent => {
             let oc = FixedArray::make(1, 0UL)
-            let cb = (ssm_conv_len(a) * 4).to_int64()
+            let cb = ssm_conv_len(a).to_int64() * 4L
             if dev_alloc(cb, oc) != 0 {
+              cleanup()
               return Err(Unsupported("conv state allocation failed for layer " + lid.to_string()))
             }
             conv_dev.push(oc[0])
             conv_layers.push(lid)
             let od = FixedArray::make(1, 0UL)
-            let db = (ssm_delta_len(a) * 4).to_int64()
+            let db = ssm_delta_len(a).to_int64() * 4L
             if dev_alloc(db, od) != 0 {
+              cleanup()
               return Err(Unsupported("delta state allocation failed for layer " + lid.to_string()))
             }
             delta_dev.push(od[0])

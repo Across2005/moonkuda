@@ -358,8 +358,14 @@ pub fn read_gguf_meta(path : String, head_bytes : Int) -> GgufMeta? {
     p = p + 8
     tensors.push({ name: name, dims: dims, ggml_type: ttype, offset: off })
   }
-  // tensor data starts at the next 32-byte boundary
-  let align = 32
+  // tensor data starts at the next `general.alignment` boundary (32 by default)
+  let mut align = 32
+  for kv in kvs {
+    if kv.key == "general.alignment" && kv.value > 0 &&
+      (kv.value & (kv.value - 1)) == 0 {
+      align = kv.value
+    }
+  }
   let data_off = (p + align - 1) / align * align
   Some({
     path: path,
@@ -437,7 +443,7 @@ pub fn gguf_attention_layers(m : GgufMeta) -> Array[Int] {
       if v >= 0 && !contains_int(seen, v) { seen.push(v) }
     }
   }
-  seen
+  sort_ints(seen)
 }
 
 ///| Layer indices whose tensors include an SSM path.
@@ -449,5 +455,5 @@ pub fn gguf_ssm_layers(m : GgufMeta) -> Array[Int] {
       if v >= 0 && !contains_int(seen, v) { seen.push(v) }
     }
   }
-  seen
+  sort_ints(seen)
 }

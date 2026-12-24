@@ -177,11 +177,14 @@ pub fn attn_scratch_alloc(dim : Int, q_dim : Int, kv_dim : Int, seq : Int,
     Ok(_) => {
       let mut bytes = 0
       let f32b : Int64 = 4L
+      let owned : Array[UInt64] = []
       let alloc = fn(n : Int) -> Result[UInt64, TransportError] {
         let out = FixedArray::make(1, 0UL)
         if dev_alloc((n.to_int64() * f32b), out) != 0 {
+          for p in owned { ignore(dev_free(p)) }
           Err(Unsupported("scratch alloc failed"))
         } else {
+          owned.push(out[0])
           bytes = bytes + n * 4
           Ok(out[0])
         }

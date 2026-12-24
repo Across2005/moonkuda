@@ -9,7 +9,7 @@ pub const PTX_DEQUANT_Q4K : String =
   ".target sm_90\n" +
   ".address_size 64\n" +
   ".visible .entry dequant_q4k(.param .u64 p_A,.param .u64 p_y,.param .u32 p_k){\n" +
-  " .reg .pred %p; .reg .u32 %k,%i,%e,%tid,%bid,%blk,%row,%nb,%off,%grp,%l,%half,%j,%qoff,%scoff,%scoff2,%scoff3,%q,%s,%m,%u;\n" +
+  " .reg .pred %p; .reg .u32 %k,%i,%e,%tid,%bid,%blk,%row,%nb,%off,%grp,%l,%half,%j,%qoff,%scoff,%scoff2,%scoff3,%q,%s,%m,%u,%w;\n" +
   " .reg .u32 %c1,%c2,%c4,%c5,%c6,%c8,%c15,%c16,%c24,%c31,%c32,%c34,%c63,%c64,%c128,%c144,%c192,%c208,%c210,%c255,%c256,%c65536;\n" +
   " .reg .f16 %d16,%dm16;\n" +
   " .reg .b16 %b16;\n" +

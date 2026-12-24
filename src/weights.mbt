@@ -50,6 +50,7 @@ fn read_snapshot_bytes(path : String, cap : Int) -> SnapshotBytes? {
   let p = path_bytes(path)
   let sz64 = @ffi.moonku_file_size(p, path.length())
   if sz64 <= 0 || (cap > 0 && sz64 > cap.to_int64()) { return None }
+  if sz64 > 2147483647L { return None }
   let sz = sz64.to_int()
   let out = FixedArray::make(sz, b'\x00')
   let chunk = 512 * 1024 * 1024
@@ -123,7 +124,7 @@ pub fn load_snapshot(path : String, cap : Int) -> WeightSnapshot? {
   }
   let bytes = sb.buf
   let len = sb.len
-  if len < 8 { return None }
+  if len < 12 { return None }
   let magic = ascii_string(bytes, 0, 4)
   if magic != "MKW1" { return None }
   let version = rd_u32(bytes, 4)
@@ -190,8 +191,8 @@ pub fn load_snapshot(path : String, cap : Int) -> WeightSnapshot? {
     let checksum = rd_u32(bytes, pos + 12)
     pos = pos + 16
 
+    if n_elems < 0 || n_elems > (len - pos) / 4 { return None }
     let data_bytes = n_elems * 4
-    if data_bytes < 0 || pos + data_bytes > len { return None }
     if checksum != 0 {
       let computed = if version >= 2 { fnv1a_sampled(bytes, pos, data_bytes) } else { fnv1a(bytes, pos, data_bytes) }
       if computed != checksum { return None }

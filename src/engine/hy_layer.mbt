@@ -51,11 +51,14 @@ pub fn hy_dense_scratch_alloc(dim : Int, ff : Int) -> Result[HyDenseScratch, Tra
     Err(e) => Err(e)
     Ok(_) => {
       let mut bytes = 0
+      let owned : Array[UInt64] = []
       let alloc = fn(n : Int) -> Result[UInt64, TransportError] {
         let out = FixedArray::make(1, 0UL)
         if dev_alloc((n.to_int64() * 4L), out) != 0 {
+          for p in owned { ignore(dev_free(p)) }
           Err(Unsupported("dense scratch alloc failed"))
         } else {
+          owned.push(out[0])
           bytes = bytes + n * 4
           Ok(out[0])
         }
@@ -186,6 +189,7 @@ fn hy_upload_tensor(m : GgufMeta, name : String, stream : UInt64,
   // does NOT sync; the caller must sync before the next pinned_write reuses
   // the staging (same discipline as upload_all), or payloads are corrupted.
   if stream_sync(stream) != 0 {
+    ignore(dev_free(rt.dev))
     return Err(Unsupported("tier0 upload sync failed: " + name))
   }
   plane_put_tier0(plane, name, rt.dev, rt.bytes)
@@ -242,6 +246,13 @@ pub fn hy_layer_weights_build(m : GgufMeta, layer : Int, stream : UInt64,
     }
     let td = match gguf_tensor(m, pre + "ffn_down_exps.weight") {
       Some(x) => x; None => return Err(Unsupported("missing down_exps"))
+    }
+    let valid_exps = fn(t : GgufTensor) -> Bool {
+      t.dims.length() >= 3 && t.dims[2] > 0 && tensor_bytes(t) > 0 &&
+        tensor_bytes(t) % t.dims[2] == 0
+    }
+    if !valid_exps(tg) || !valid_exps(tu) || !valid_exps(td) {
+      return Err(Unsupported("invalid expert tensor shape at layer " + layer.to_string()))
     }
     let ge = moe_expert_tensor_new(tensor_file_offset(m, tg), tensor_bytes(tg) / tg.dims[2], tg.ggml_type)
     let ue = moe_expert_tensor_new(tensor_file_offset(m, tu), tensor_bytes(tu) / tu.dims[2], tu.ggml_type)

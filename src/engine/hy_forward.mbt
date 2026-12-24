@@ -269,6 +269,9 @@ fn upload_f32_zeros(v : FixedArray[Float], stream : UInt64) -> Result[UInt64, Tr
 ///| recorded every 6 layers (and the last layer).
 pub fn hy_forward_dev(f : HyForward, tok : Int, stream : UInt64)
                        -> Result[(FixedArray[Float], Array[Float]), TransportError] {
+  if tok < 0 || tok >= f.vocab {
+    return Err(Unsupported("hy token id out of range"))
+  }
   let e = hy_embed_dev(f.ka.embed, f.embed_dev, f.hA, tok, f.dim, stream)
   guard e is Ok(_) else { return Err(Unsupported("forward embed failed")) }
   let norms : Array[Float] = []
@@ -365,7 +368,12 @@ fn hy_lmhead_dev(f : HyForward, hidden_dev : UInt64, stream : UInt64)
 pub fn hy_generate_dev(f : HyForward, prompt : Array[Int], max_new : Int,
                         stream : UInt64) -> Result[Array[Int], TransportError] {
   let out : Array[Int] = []
-  if prompt.length() == 0 { return Ok(out) }
+  if prompt.length() == 0 || max_new <= 0 { return Ok(out) }
+  for t in prompt {
+    if t < 0 || t >= f.vocab {
+      return Err(Unsupported("hy prompt token out of range"))
+    }
+  }
   let total = prompt.length() + max_new
   if total > f.kv_cap {
     return Err(Unsupported("generate exceeds kv capacity"))
@@ -397,6 +405,12 @@ pub fn hy_generate_dev(f : HyForward, prompt : Array[Int], max_new : Int,
 ///| into hA, run all layers at pos; the hidden result is in hA afterwards.
 pub fn hy_forward_step_dev(f : HyForward, tok : Int, pos : Int,
                             stream : UInt64) -> Result[Unit, TransportError] {
+  if tok < 0 || tok >= f.vocab {
+    return Err(Unsupported("hy token id out of range"))
+  }
+  if pos < 0 || pos >= f.kv_cap {
+    return Err(Unsupported("hy position exceeds kv_cap"))
+  }
   let e = hy_embed_dev(f.ka.embed, f.embed_dev, f.hA, tok, f.dim, stream)
   guard e is Ok(_) else { return Err(Unsupported("step embed failed")) }
   hy_layers(f, f.hA, pos, None, "step ", stream)

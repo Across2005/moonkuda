@@ -67,6 +67,12 @@ fn tk_detect_kind(tokens : Array[String]) -> TokenizerKind {
   TokenizerKind::Gpt2ByteBpe
 }
 
+fn tk_invalid(note : String) -> Tokenizer {
+  { tokens: [], token_ids: Map([], capacity=8), merge_ranks: Map([], capacity=8),
+    bos: 0, eos: 0, add_bos: false, add_eos: false, ok: false,
+    note, kind: TokenizerKind::Gpt2ByteBpe }
+}
+
 ///| Load an MKT1 file. Returns ok=false tokenizer on any format error.
 pub fn load_tokenizer(path : String, cap : Int) -> Tokenizer {
   let p = tk_path_bytes(path)
@@ -88,29 +94,38 @@ pub fn load_tokenizer(path : String, cap : Int) -> Tokenizer {
       bos: 0, eos: 0, add_bos: false, add_eos: false, ok: false,
       note: "bad magic", kind: TokenizerKind::Gpt2ByteBpe }
   }
+  let size = sz.to_int()
   let mut pos = 8
   let n_tokens = rd_u64(buf, pos)
   pos = pos + 8
+  if n_tokens < 0 || n_tokens > size { return tk_invalid("bad token count") }
   let tokens : Array[String] = []
   let ids : Map[String, Int] = Map([], capacity=8)
   for _ in 0..<n_tokens {
+    if pos + 4 > size { return tk_invalid("truncated token table") }
     let len = tk_rd_u32(buf, pos)
     pos = pos + 4
+    if len < 0 || pos + len > size { return tk_invalid("truncated token entry") }
     let tok = bytes_to_str(buf, pos, len)
     pos = pos + len
     tokens.push(tok)
     ids.set(tok, tokens.length() - 1)
   }
+  if pos + 8 > size { return tk_invalid("truncated merge table") }
   let n_merges = rd_u64(buf, pos)
   pos = pos + 8
+  if n_merges < 0 || n_merges > size { return tk_invalid("bad merge count") }
   let ranks : Map[String, Int] = Map([], capacity=8)
   for i in 0..<n_merges {
+    if pos + 4 > size { return tk_invalid("truncated merge table") }
     let len = tk_rd_u32(buf, pos)
     pos = pos + 4
+    if len < 0 || pos + len > size { return tk_invalid("truncated merge entry") }
     let m = bytes_to_str(buf, pos, len)
     pos = pos + len
     ranks.set(m, i)
   }
+  if pos + 8 > size { return tk_invalid("truncated header tail") }
   let bos = rd_u32(buf, pos)
   let eos = rd_u32(buf, pos + 4)
   let mut add_bos = false

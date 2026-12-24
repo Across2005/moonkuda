@@ -257,11 +257,16 @@ fn m5_attn_scratch_alloc(dim : Int, q_dim : Int, kv_dim : Int, n_heads : Int,
   match transport_init() {
     Err(e) => Err(e)
     Ok(_) => {
+      let owned : Array[UInt64] = []
       let alloc = fn(n : Int) -> Result[UInt64, TransportError] {
         let out = FixedArray::make(1, 0UL)
         if dev_alloc((n.to_int64() * 4L), out) != 0 {
+          for p in owned { ignore(dev_free(p)) }
           Err(Unsupported("m5 attn scratch alloc failed"))
-        } else { Ok(out[0]) }
+        } else {
+          owned.push(out[0])
+          Ok(out[0])
+        }
       }
       let x = match alloc(dim) { Ok(v)=>v; Err(e)=>return Err(e) }
       let q = match alloc(q_dim) { Ok(v)=>v; Err(e)=>return Err(e) }
@@ -796,6 +801,12 @@ pub fn m5_target_gpu_build(gguf_path : String, kv_cap : Int,
 ///| copied to feat_dst + slot*dim*4. Final hidden stays in hA.
 pub fn m5_target_forward(f : M5TargetDev, tok : Int, pos : Int,
                          feat_dst : UInt64) -> Result[Unit, TransportError] {
+  if tok < 0 || tok >= f.vocab {
+    return Err(Unsupported("m5 token id out of range"))
+  }
+  if pos < 0 || pos >= f.kv_cap {
+    return Err(Unsupported("m5 position exceeds kv_cap"))
+  }
   let stream = f.stream
   match m5_embed_upload(f.m, f.path, tok, f.hA, f.dim, stream) {
     Ok(_) => ()
@@ -1110,7 +1121,12 @@ pub fn m5_target_forward_batch(f : M5TargetDev, toks : Array[Int],
   if bsz > f.max_batch {
     return Err(Unsupported("m5 batch size exceeds max_batch"))
   }
-  if start_pos + bsz > f.kv_cap {
+  for t in toks {
+    if t < 0 || t >= f.vocab {
+      return Err(Unsupported("m5 token id out of range"))
+    }
+  }
+  if start_pos < 0 || start_pos + bsz > f.kv_cap {
     return Err(Unsupported("m5 batch exceeds kv_cap"))
   }
   // Single position: the sequential path is cheaper than the batched kernels

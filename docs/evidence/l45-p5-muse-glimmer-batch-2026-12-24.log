@@ -1,0 +1,122 @@
+=== L45 P5 — Muse-Glimmer 1.5 30B Q4_LynnStyle batch prompt prefill (chunk=8, FlashAttention) ===
+date: 2026-12-24
+baseline: b061c35 (L45 P5: Muse-Glimmer 1.5 30B dense text GPU path)
+host: i7-14650HX / 15.7 GB RAM / RTX 5060 Laptop 8 GB / E: NVMe
+build: native debug (moon build --target native)
+model: Muse-Glimmer-1.5-30B-Coder393-EfficientThink-Q4_LynnStyle.gguf
+  17,896,096,224 B (17.90 GB), 731 tensors, general.architecture=muse-glimmer
+
+--- implementation ---
+- src/engine/muse_dev.mbt:
+  * MuseKernels adds `attn_flash` (existing PTX_ATTN_G4_FLASH: causal + SWA +
+    GQA online-softmax prefill, grid=(nh, n_tok), blockDim=head_dim=128) and
+    token-major batch GEMV kernels `f32_b` (PTX_GEMV_F32_BATCH),
+    `q8_b` (PTX_GEMV_Q8_0_BATCH_TOK), `q4k_b` (PTX_GEMV_Q4K_BATCH),
+    `q6k_b` (PTX_GEMV_Q6K_BATCH).
+  * MuseBatch: token-major scratch for MUSE_PREFILL_CHUNK=8 tokens
+    (h0/h1, xnorm, q, k, v, gate, gated, attn, proj, postn, ffn_inp, hn,
+    fg, fu, fact, fdown, fpost): 9*8*6656 + 4*8*4096 + 2*8*256 + 3*8*19968
+    floats = 1,093,632 floats = 4,374,528 B. Total device alloc becomes
+    6,363,411,460 B (was 6,359,036,932 B); residency plan is unchanged
+    (16/52 resident, 36 streamed, layer span 329,366,528 B).
+  * muse_gemv_batch: Y[n][m] = A[m][k] * X[n][k] over token-major rows using
+    the shared batch kernels in groups of <=8 tokens; type 13 (Q5_K) has no
+    batch kernel and replays the existing single-token Q5_K kernel per token.
+    No new PTX source was added.
+  * muse_layer_batch_dev: row-wise RMSNorm (one warp per row) for attn_norm /
+    post norms / ffn_norm; batch GEMV for Q/K/V/gate and FFN gate/up/down;
+    per-head QK RMSNorm on token-major [n][heads][hd] rows; SWA interleaved
+    RoPE per token (same kernel, absolute pos=base_pos+t); per-token KV write
+    into [kv_head][cap][hd]; FlashAttention launch2 params
+    (q,k,v,out,base_pos,seq_cap,hd,group,nh,is_swa,window,1/sqrt(hd));
+    element-wise gate_mul / silu_mul / vec_add over n_tok*width.
+  * muse_run_layers: the resident/streamed layer loop and SliceReader prefetch
+    bookkeeping (one read ahead, two pinned slots) is now shared by the serial
+    decode path (batch=false, n_tok=1) and chunked prompt prefill
+    (batch=true, n_tok=1..8). Stats stay per layer pass: resident_hits +=16,
+    streamed_reads +=36, bytes_read += streamed span bytes per chunk.
+  * muse_embed_batch_upload: dequantizes n embedding rows from the Q5_K
+    token_embd on host into a token-major [n][dim] host buffer, one pinned H2D.
+  * muse_prefill_prompt: chunked prompt prefill in chunks of 8 tokens; each
+    chunk runs embedding weightless RMSNorm (ones, eps=1e-5) into b.h1,
+    all 52 layers once, sets f.pos=base+n and increments `prefill_chunks`;
+    after the last chunk runs LM head argmax on the last token row pointer
+    (final_h + (n-1)*dim*4). Earlier chunks only populate KV cache.
+  * muse_dev_generate_ex(f, prompt, max_new, batch_prefill): uses batch
+    prefill when batch_prefill && prompt.length()>=2, else serial token path;
+    muse_dev_generate wraps it with batch_prefill=true. `muse_dev_info` adds
+    `prefill_chunks=N`.
+- src/muse_gpu.mbt:
+  * `MUSE_BATCH` env switch (default enabled; `MUSE_BATCH=0` forces the serial
+    token-by-token prefill path) passed to muse_dev_generate_ex.
+  * Output lines unchanged except `MUSE INFO` / `MUSE STATS` gain
+    `prefill_chunks=`.
+
+--- verification (native debug, 8 GB RTX 5060 Laptop) ---
+1) "The capital of France is" = BOS+[954,7963,323,11698,373], max_new=4:
+   batch:
+     MUSE TOKENS: [13796, 26, 589, 7963]  (= serial baseline, " Paris. The capital")
+     MUSE TIMING: build_ms=5094 gen_ms=32516 tokens=4
+     MUSE STATS: prefill_chunks=1 streamed_reads=144
+                 bytes_read=43754455040 resident_hits=64
+   serial (P5 first slice baseline, same prompt/max_new):
+     MUSE TOKENS: [13796, 26, 589, 7963]
+     MUSE TIMING: build_ms=7594 gen_ms=89625 tokens=4
+     MUSE STATS: streamed_reads=324 bytes_read=98447523840 resident_hits=144
+   => identical tokens; gen_ms 89,625 -> 32,516 ms (2.76x faster);
+      streamed reads 324 -> 144, bytes 98.45 -> 43.75 GB (2.25x less).
+2) 13-token prompt "The capital of France is Paris. The capital of Germany is"
+   = BOS+[954,7963,323,11698,373,13796,26,589,7963,323,19584,373], max_new=1
+   (two chunks: 8+5):
+   batch:
+     MUSE TOKENS: [20589]
+     MUSE TIMING: build_ms=6734 gen_ms=20391 tokens=1
+     MUSE STATS: prefill_chunks=2 streamed_reads=72
+                 bytes_read=21877227520 resident_hits=32
+   serial (MUSE_BATCH=0):
+     MUSE TOKENS: [20589]
+     MUSE TIMING: build_ms=7406 gen_ms=136328 tokens=1
+     MUSE STATS: prefill_chunks=0 streamed_reads=468
+                 bytes_read=142201978880 resident_hits=208
+   => identical token; gen_ms 136,328 -> 20,391 ms (6.69x faster);
+      streamed reads 468 -> 72, bytes 142.20 -> 21.88 GB (6.50x less).
+3) 9-token prompt "The capital of France is Paris. The"
+   = BOS+[954,7963,323,11698,373,13796,26,589] (chunks 8+1, last chunk
+   single token; tests cross-chunk KV and FlashAttention n_tok=1):
+   batch max_new=4:
+     MUSE TOKENS: [7963, 323, 11698, 373] (" capital of France is")
+     MUSE TIMING: build_ms=7625 gen_ms=52547 tokens=4
+     MUSE STATS: prefill_chunks=2 streamed_reads=180
+                 bytes_read=54693068800 resident_hits=80
+   serial (MUSE_BATCH=0) max_new=2:
+     MUSE TOKENS: [7963, 323]  (prefix matches batch tokens)
+     MUSE TIMING: build_ms=7000 gen_ms=103953 tokens=2
+     MUSE STATS: prefill_chunks=0 streamed_reads=360
+                 bytes_read=109386137600 resident_hits=160
+4) "2 + 2 =" = BOS+[30,584,220,30,319], max_new=6:
+   batch:
+     MUSE TOKENS: [220, 32, 198, 30, 584, 220]  (= serial baseline, " 4\n2 + ")
+     MUSE TIMING: build_ms=7187 gen_ms=61735 tokens=6
+     MUSE STATS: prefill_chunks=1 streamed_reads=216
+                 bytes_read=65631682560 resident_hits=96
+   serial baseline (P5 first slice): same tokens, build_ms=6109
+     gen_ms=116594 streamed_reads=396 bytes_read=120324751360 resident_hits=176
+5) MUSE BUILD (all runs): layers=52 resident=16 streamed=36
+   layer_span_mb=329.366528 dim=6656 heads=32/2x128 ffn=19968
+   vocab=202048 seq_cap=64 free_gb=6.2652416 alloc_gb=6.36341146
+   alloc_bytes=6363411460.
+
+--- gates ---
+moon check --target native --deny-warn: exit=0
+moon build --target native: exit=0
+moon test --target native --no-parallelize: exit=0, Total tests: 176, passed: 176, failed: 0
+tools/check_l42_rules.py: PASS (118 source files / 40,614 lines, violations=0)
+
+--- boundaries / next ---
+- Batch prefill covers prompt tokens only (chunk=8); generated tokens use the
+  single-token decode path. No paged KV, no concurrent batching yet.
+- Q5_K matrices use the per-token single kernel fallback inside batch chunks.
+- FlashAttention/SWA boundary beyond 2048 positions still not executed on a
+  long prompt (streamed layer cost remains the limiting factor on 8 GB VRAM);
+  the same PTX_ATTN_G4_FLASH kernel is already validated for Gemma4/MedGemma.
+- Vision tower (mmproj) and DFlash-2 draft remain out of scope for this slice.

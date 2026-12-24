@@ -20,7 +20,8 @@ This English file is the English overview of the repository. The [Chinese README
   - New `muse`/`musegpu` path (`src/engine/muse_ptx.mbt`, `src/engine/muse_dev.mbt`, `src/muse_gpu.mbt`): 52-layer dense text decoder (39 SWA window=2048 with interleaved RoPE + 13 full NoPE), GQA 32/2×128, sigmoid attention-output gate, centered RMSNorm (pre eps 1e-5 / post eps 1e-8), SwiGLU FFN; Q4_K/Q5_K/Q6_K/Q8_0/F32 weights all use the existing fused GEMV kernels, with resident Q6_K LM head and three-stage device argmax (`logit_scale` 0.196116 and tanh softcap 20 are monotonic and do not change the greedy argmax).
   - On the 8 GB RTX 5060 Laptop the planner keeps 16/52 layers resident in VRAM and streams 36 layers through two SliceReader prefetch slots (layer span 329,366,528 B, alloc ≈6.36 GB); `MUSE_RESIDENT`/`MUSE_KV_CAP` override the defaults.
   - Verification: `The capital of France is` → `[13796,26,589,7963]` = ` Paris. The capital` (first-token argmax `13796` matches an independent Python GGUF reference forward); `2 + 2 =` → ` 4\n2 + `; 12-token generation is coherent; `resident=0` (all 52 layers streamed) produces the same tokens. Limits: single-token serial prefill/decode (no batch prefill/FlashAttention/paged KV yet), no mmproj vision tower or DFlash-2 draft, CLI accepts token ids only, ~10 s/forward on this 8 GB host.
-- **Current quality gates**: `moon check --target native --deny-warn`, `moon build --target native`, `moon test --target native --no-parallelize` **176/176**, and `tools/check_l42_rules.py` **PASS (118 source files / 40,193 lines, 0 violations)**.
+  - **Batch prompt prefill landed (chunk=8)**: reuses the existing token-major batch GEMV kernels (Q4_K/Q6_K/Q8_0/F32; Q5_K falls back to the per-token single kernel) and `attn_g4_flash` (causal/SWA/GQA online softmax), sharing one weight pass per layer; adds `MUSE_BATCH` (enabled by default, `0` forces serial prefill) and `prefill_chunks` in `MUSE STATS`. 6-token prompt `The capital of France is` max_new=4 still outputs `[13796,26,589,7963]` with `gen_ms` 89,625→32,516 (2.76×) and streamed reads 98.4→43.8 GB; 13-token multi-chunk prompt max_new=1 matches serial (`[20589]`) with `gen_ms` 136,328→20,391 (6.69×); 9-token (chunks 8+1) and `2 + 2 =` outputs match serial too. Evidence: `docs/evidence/l45-p5-muse-glimmer-batch-2026-12-24.log`.
+- **Current quality gates**: `moon check --target native --deny-warn`, `moon build --target native`, `moon test --target native --no-parallelize` **176/176**, and `tools/check_l42_rules.py` **PASS (118 source files / 40,614 lines, 0 violations)**.
 - New quality work does not add external oracle tests; correctness is enforced by the engine's own regression, self-consistency checks and baseline token sequences.
 
 ## Multilingual docs (translate.js)
@@ -39,7 +40,7 @@ Weights are not distributed in this repository; indexes and paths are under `doc
 | **Hy-MT3-30B-A3B** (`hy_v3`) | 48 MoE layers (top-8, Q4_K_M) | 19.5 GB GGUF (GIDX) | Host `hyfull` / GPU resident + streaming forward and `selfcheck` C1–C5 PASS; 8 GB GPU decode ~2.91 tok/s (344 ms/token, limited by `E:` NVMe streaming) |
 | **gemma4 MoE (Gemma 4 26B-A4B QAT Q4_0)** | 30 MoE layers (128 experts / top-8, expert_ffn=704, shared FFN 2112); 25 SWA layers (hd=256, n_kv=8, window 1024) + 5 full layers (hd=512, n_kv=2) | Q4_0/Q6_K/F32 | GGUF (GIDX or `.gguf`). Host `gfull` PASS; GPU `g4gpu`/`gemma4gpu` (Tier0 resident + WeightPlane streaming + background reader): 4-token greedy output matches llama.cpp CPU oracle token-for-token, debug ~270–310 ms/forward; L45 batch prefill/FlashAttention/paged KV verified (4-token `[9079,236761,107,100]`, 64-token `[7001]`). Limits: requires `embedding_length_per_layer_input=0`, `attention.shared_kv_layers=0` |
 | **MedGemma 2 26B-A4B** | Same Gemma 4 architecture, independent weights/quant mix; 30 MoE layers, 25 SWA + 5 full | Q8_0/Q4_K/Q5_0/F32 (16.39 GB Q4_K_M) | `G4GPU MODEL: medgemma-2-26b-a4b-q4_k_m`; same GPU path, static 2.58 GB, Tier1 ~3.73 GB, active experts 862 MB/token; prefix matches llama.cpp oracle; 32-token coherent; L45 paged KV default (`G4_KV_PAGED=1`) with flat fallback; same PLE/shared-KV limits |
-| **Muse-Glimmer 1.5 30B Coder393 EfficientThink** (`muse-glimmer`) | 52-layer dense text decoder: 39 SWA (window=2048, interleaved RoPE θ=500000) + 13 full (NoPE), GQA 32/2×128, dim=6656, ffn=19968, sigmoid attention-output gate, centered RMSNorm (pre eps 1e-5 / post eps 1e-8), vocab=202048; frozen 50-layer vision tower not integrated | Q4_LynnStyle GGUF 17,896,096,224 B (Q4_K/Q5_K/Q6_K/Q8_0/F32, 731 tensors) | GPU `muse`/`musegpu` (contiguous per-layer GGUF span + SliceReader prefetch; on 8 GB: 16/52 resident, alloc ≈6.36 GB): `The capital of France is` → `[13796,26,589,7963]` = ` Paris. The capital`, matching an independent Python GGUF reference argmax `13796`; `2 + 2 =` → ` 4\n2 + `; 12-token coherent; `resident=0` full-streaming output identical. Limits: single-token serial prefill/decode (no batch prefill/FlashAttention/paged KV), no mmproj vision or DFlash-2 draft |
+| **Muse-Glimmer 1.5 30B Coder393 EfficientThink** (`muse-glimmer`) | 52-layer dense text decoder: 39 SWA (window=2048, interleaved RoPE θ=500000) + 13 full (NoPE), GQA 32/2×128, dim=6656, ffn=19968, sigmoid attention-output gate, centered RMSNorm (pre eps 1e-5 / post eps 1e-8), vocab=202048; frozen 50-layer vision tower not integrated | Q4_LynnStyle GGUF 17,896,096,224 B (Q4_K/Q5_K/Q6_K/Q8_0/F32, 731 tensors) | GPU `muse`/`musegpu` (contiguous per-layer GGUF span + SliceReader prefetch; on 8 GB: 16/52 resident, alloc ≈6.36 GB): `The capital of France is` → `[13796,26,589,7963]` = ` Paris. The capital`, matching an independent Python GGUF reference argmax `13796`; `2 + 2 =` → ` 4\n2 + `; 12-token coherent; batch prompt prefill (chunk=8, `MUSE_BATCH=0` falls back to serial) + FlashAttention reuse: 6-token prompt `gen_ms` 32.5 s vs 89.6 s (2.76×), 13-token multi-chunk `gen_ms` 20.4 s vs 136.3 s (6.69×), outputs match serial; `resident=0` full-streaming output identical. Limits: decode remains single-token (no paged KV or concurrent batching), no mmproj vision or DFlash-2 draft |
 | **Nanbeige4.3-3B** | Looped Transformer 22×2 layers | F32 MKW1 snapshot / Q8_0 GGUF 4.43 GB | Host `nbfull`/`full`, GPU `nbgpu` (22/22 or 17/22 resident + NVMe prefetch); main output `[13,13]`, tiny Q8_0 fixture `[17,31]`; ~48.75 ms/token (20.5 tok/s) fused full-resident |
 | **Qwen3.8-0.8B / Qwen3.5-2B dense/SSM** | 24 layers (18 SSM + 6 full-attention) + MTP | F32 MKW1 snapshots (3.01 GB / 7.53 GB) | Host full layers, unified Host Runner and `full`/`bench`; 0.8B all 284 tensors (800,881,920 B) resident with zero read-back diff; `selfcheck` coverage |
 
@@ -188,7 +189,7 @@ Current gates on the repository:
 | `moon check --target native --deny-warn` | 0 errors, 0 warnings |
 | `moon build --target native` | PASS |
 | `moon test --target native --no-parallelize` | **176/176** |
-| `tools/check_l42_rules.py` | **PASS (118 source files / 40,193 lines, 0 violations)** |
+| `tools/check_l42_rules.py` | **PASS (118 source files / 40,614 lines, 0 violations)** |
 | Self-consistency contract | C1–C5 PASS for qwen4exp / hy_v3 / gemma4moe; undefined items SKIPPED |
 
 ### L45 prefill optimization curve (MedGemma Q4_K_M, native debug)
@@ -241,7 +242,7 @@ SKIPPED means the contract item is not defined for that architecture; it is not 
 | `m5gpu <target.gidx> <id1,id2,...> [max_new_tokens]` | MiniCPM5 GPU greedy generation |
 | `m5dspark <target.gidx> <draft.gidx> <id1,id2,...> [max_new_tokens] [p_min]` | MiniCPM5 + DSpark host speculative decoding |
 | `m5dsparkgpu <target.gidx> <draft.gidx> <id1,id2,...> [max_new_tokens] [p_min] [batch]` | MiniCPM5 + DSpark GPU speculative decoding |
-| `muse <model.gguf> <id1,id2,...> [max_new_tokens] [resident_layers]` (alias `musegpu`) | Muse-Glimmer 1.5 30B dense text GPU greedy generation (`<id>` includes BOS=200000; layer spans are packed resident/streamed automatically, `resident_layers` omitted/-1 auto, `0` streams all 52 layers; `MUSE_KV_CAP`/`MUSE_RESIDENT` overrides; prints `MUSE BUILD/INFO/TOKENS/TIMING/STATS`) |
+| `muse <model.gguf> <id1,id2,...> [max_new_tokens] [resident_layers]` (alias `musegpu`) | Muse-Glimmer 1.5 30B dense text GPU greedy generation (`<id>` includes BOS=200000; layer spans are packed resident/streamed automatically, `resident_layers` omitted/-1 auto, `0` streams all 52 layers; `MUSE_KV_CAP`/`MUSE_RESIDENT`/`MUSE_BATCH` overrides (`MUSE_BATCH=0` disables batch prefill, default chunk=8); prints `MUSE BUILD/INFO/TOKENS/TIMING/STATS`) |
 | `wbscan --roots <a;b> --depth <n> --timeout <ms> --cache <file>` | Disk-wide model discovery with cache |
 | `bench <snapshot.bin\|gidx> --tokens <n> --rounds <r>` | Full-layer generation metrics |
 
@@ -265,7 +266,7 @@ SKIPPED means the contract item is not defined for that architecture; it is not 
 | MedGemma 2 26B-A4B | 16,392,451,136 B (Q8_0/Q4_K/Q5_0/F32) | Tier0 static 2,578,676,856 B; KV F32 450,560 B/position; active experts 862,371,840 B/token; Tier1 ~3.73 GB |
 | MiniCPM5-15B-A2.5B | 9,115,883,936 B + DSpark draft 862,445,472 B | Host streaming 1,634,887,680 B/token; GPU target/draft paths above |
 | Nanbeige4.3-3B | MKW1 F32 16,679,202,816 B; Q8_0 GGUF 4,430,832,320 B | Q8_0 GPU 22/22 resident alloc 3,893,874,692 B; 17/22 streams 1,521,008,640 B/token; KV 360,448 B/token |
-| Muse-Glimmer 1.5 30B | 17,896,096,224 B (Q4_LynnStyle: Q4_K/Q5_K/Q6_K/Q8_0/F32) | 8 GB plan: 16/52 resident layers + Q6_K LM head + scratch alloc 6,359,036,932 B; layer span 329,366,528 B; 36 streamed layers read ~10.94 GB/forward; KV F32 ≈6.8 MB at seq_cap=64 |
+| Muse-Glimmer 1.5 30B | 17,896,096,224 B (Q4_LynnStyle: Q4_K/Q5_K/Q6_K/Q8_0/F32) | 8 GB plan: 16/52 resident layers + Q6_K LM head + scratch alloc 6,363,411,460 B (includes 4,374,528 B chunk=8 batch scratch); layer span 329,366,528 B; 36 streamed layers read ~10.94 GB/forward; KV F32 ≈6.8 MB at seq_cap=64 |
 
 Full breakdowns, per-layer sizes and formulas are in `docs/runtime-model-sizes.md`.
 
@@ -282,6 +283,7 @@ Full breakdowns, per-layer sizes and formulas are in `docs/runtime-model-sizes.m
 | Tier1/prefill/FlashAttention/paged KV (L45) | `docs/blueprints/L45-tier1-prefill-optimization.md`, `docs/evidence/l45-*.log` |
 | Paged KV evidence | `docs/evidence/l45-p4-paged-kv-2026-12-24.log` |
 | Muse-Glimmer 1.5 30B GPU evidence | `docs/evidence/l45-p5-muse-glimmer-gpu-2026-12-24.log` |
+| Muse-Glimmer 1.5 30B batch prefill evidence | `docs/evidence/l45-p5-muse-glimmer-batch-2026-12-24.log` |
 | Model size ledger | `docs/runtime-model-sizes.md` |
 | Paper preparation material | `docs/paper/MoonKUDA-paper-preparation.md` |
 | Multilingual docs page | `docs/index.html`, `tools/build_i18n_docs.py` |

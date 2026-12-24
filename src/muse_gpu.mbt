@@ -30,7 +30,11 @@ pub fn run_muse_gpu(path : String, prompt : Array[Int], max_new : Int,
   }
   let t1 = @ffi.moonku_time_ms()
   println("MUSE INFO: " + @engine.muse_dev_info(f))
-  let res = @engine.muse_dev_generate(f, prompt, max_new)
+  let batch = match @env.get_env_var("MUSE_BATCH") {
+    Some(v) => v != "0"
+    None => true
+  }
+  let res = @engine.muse_dev_generate_ex(f, prompt, max_new, batch)
   let t2 = @ffi.moonku_time_ms()
   match res {
     Ok(toks) => {

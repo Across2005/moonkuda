@@ -8,6 +8,8 @@
 ///| the Q4_LynnStyle GGUF (F32, Q8_0, Q4_K, Q5_K, Q6_K) use existing fused GEMV
 ///| kernels that read raw quantized bytes directly.
 
+const MUSE_PREFILL_CHUNK : Int = 8
+
 pub struct MuseLayerSpan {
   file_off : Int64
   bytes : Int
@@ -21,6 +23,7 @@ pub struct MuseKernels {
   rope : KernelHandle
   kvwrite : KernelHandle
   attn : KernelHandle
+  attn_flash : KernelHandle
   a1 : KernelHandle
   a2 : KernelHandle
   a3 : KernelHandle
@@ -29,6 +32,10 @@ pub struct MuseKernels {
   q4k : KernelHandle
   q5k : KernelHandle
   q6k : KernelHandle
+  f32_b : KernelHandle
+  q8_b : KernelHandle
+  q4k_b : KernelHandle
+  q6k_b : KernelHandle
 }
 
 pub struct MuseScratch {
@@ -58,6 +65,27 @@ pub struct MuseScratch {
   i2 : UInt64
   result : UInt64
   bytes : Int64
+}
+
+pub struct MuseBatch {
+  h0 : UInt64
+  h1 : UInt64
+  xnorm : UInt64
+  q : UInt64
+  k : UInt64
+  v : UInt64
+  gate : UInt64
+  gated : UInt64
+  attn : UInt64
+  proj : UInt64
+  postn : UInt64
+  ffn_inp : UInt64
+  hn : UInt64
+  fg : UInt64
+  fu : UInt64
+  fact : UInt64
+  fdown : UInt64
+  fpost : UInt64
 }
 
 pub struct MuseDev {
@@ -93,6 +121,7 @@ pub struct MuseDev {
   ones_dev : UInt64
   sk : MuseKernels
   sc : MuseScratch
+  batch : MuseBatch
   hidden_a : UInt64
   hidden_b : UInt64
   kv_k : Array[UInt64]
@@ -105,6 +134,7 @@ pub struct MuseDev {
   mut streamed_reads : Int
   mut bytes_read : Int64
   mut resident_hits : Int
+  mut prefill_chunks : Int
   mut freed : Bool
 }
 
@@ -253,6 +283,9 @@ fn load_muse_kernels() -> Result[MuseKernels, TransportError] {
   let attn = match muse_ld(PTX_ATTN_G4_V, "attn_g4_v") {
     Ok(h) => h; Err(e) => return Err(e)
   }
+  let attn_flash = match muse_ld(PTX_ATTN_G4_FLASH, "attn_g4_flash") {
+    Ok(h) => h; Err(e) => return Err(e)
+  }
   let a1 = match muse_ld(PTX_ARGMAX_SCAN1, "argmax_scan1") {
     Ok(h) => h; Err(e) => return Err(e)
   }
@@ -277,9 +310,22 @@ fn load_muse_kernels() -> Result[MuseKernels, TransportError] {
   let q6k = match muse_ld(ptx_for_fused(Q6K), name_for_fused(Q6K)) {
     Ok(h) => h; Err(e) => return Err(e)
   }
+  let f32_b = match muse_ld(PTX_GEMV_F32_BATCH, "gemv_f32_batch") {
+    Ok(h) => h; Err(e) => return Err(e)
+  }
+  let q8_b = match muse_ld(PTX_GEMV_Q8_0_BATCH_TOK, "gemv_q8_0_tok") {
+    Ok(h) => h; Err(e) => return Err(e)
+  }
+  let q4k_b = match muse_ld(PTX_GEMV_Q4K_BATCH, "gemv_q4k_batch") {
+    Ok(h) => h; Err(e) => return Err(e)
+  }
+  let q6k_b = match muse_ld(PTX_GEMV_Q6K_BATCH, "gemv_q6k_batch") {
+    Ok(h) => h; Err(e) => return Err(e)
+  }
   Ok({
-    rms, add, silu_mul, gate_mul, rope, kvwrite, attn, a1, a2, a3,
-    f32, q8, q4k, q5k, q6k,
+    rms, add, silu_mul, gate_mul, rope, kvwrite, attn, attn_flash,
+    a1, a2, a3, f32, q8, q4k, q5k, q6k,
+    f32_b, q8_b, q4k_b, q6k_b,
   })
 }
 
@@ -450,6 +496,32 @@ pub fn muse_dev_build(path : String, seq_cap : Int, resident_override : Int)
   let result = match alloc_f(1) { Ok(v) => v; Err(e) => return Err(e) }
   let hidden_a = match alloc_f(dim) { Ok(v) => v; Err(e) => return Err(e) }
   let hidden_b = match alloc_f(dim) { Ok(v) => v; Err(e) => return Err(e) }
+  // Token-major batch scratch (up to MUSE_PREFILL_CHUNK tokens per chunk).
+  let bn = MUSE_PREFILL_CHUNK
+  let b_h0 = match alloc_f(bn * dim) { Ok(v) => v; Err(e) => return Err(e) }
+  let b_h1 = match alloc_f(bn * dim) { Ok(v) => v; Err(e) => return Err(e) }
+  let b_xnorm = match alloc_f(bn * dim) { Ok(v) => v; Err(e) => return Err(e) }
+  let b_q = match alloc_f(bn * q_dim) { Ok(v) => v; Err(e) => return Err(e) }
+  let b_k = match alloc_f(bn * kv_dim) { Ok(v) => v; Err(e) => return Err(e) }
+  let b_v = match alloc_f(bn * kv_dim) { Ok(v) => v; Err(e) => return Err(e) }
+  let b_gate = match alloc_f(bn * q_dim) { Ok(v) => v; Err(e) => return Err(e) }
+  let b_gated = match alloc_f(bn * q_dim) { Ok(v) => v; Err(e) => return Err(e) }
+  let b_attn = match alloc_f(bn * q_dim) { Ok(v) => v; Err(e) => return Err(e) }
+  let b_proj = match alloc_f(bn * dim) { Ok(v) => v; Err(e) => return Err(e) }
+  let b_postn = match alloc_f(bn * dim) { Ok(v) => v; Err(e) => return Err(e) }
+  let b_ffn_inp = match alloc_f(bn * dim) { Ok(v) => v; Err(e) => return Err(e) }
+  let b_hn = match alloc_f(bn * dim) { Ok(v) => v; Err(e) => return Err(e) }
+  let b_fg = match alloc_f(bn * ffn) { Ok(v) => v; Err(e) => return Err(e) }
+  let b_fu = match alloc_f(bn * ffn) { Ok(v) => v; Err(e) => return Err(e) }
+  let b_fact = match alloc_f(bn * ffn) { Ok(v) => v; Err(e) => return Err(e) }
+  let b_fdown = match alloc_f(bn * dim) { Ok(v) => v; Err(e) => return Err(e) }
+  let b_fpost = match alloc_f(bn * dim) { Ok(v) => v; Err(e) => return Err(e) }
+  let batch : MuseBatch = {
+    h0: b_h0, h1: b_h1, xnorm: b_xnorm, q: b_q, k: b_k, v: b_v,
+    gate: b_gate, gated: b_gated, attn: b_attn, proj: b_proj,
+    postn: b_postn, ffn_inp: b_ffn_inp, hn: b_hn, fg: b_fg, fu: b_fu,
+    fact: b_fact, fdown: b_fdown, fpost: b_fpost,
+  }
   let sc : MuseScratch = {
     xnorm, q, k, v, gate, gated, attn, scores, probs, proj, postn,
     ffn_inp, hn, fg, fu, fact, fdown, fpost, outnorm, logits, v1, i1,
@@ -572,9 +644,10 @@ pub fn muse_dev_build(path : String, seq_cap : Int, resident_override : Int)
     window, swa, seq_cap, pos: 0, token_embd, lm_head, output_norm, lm_head_t,
     resident_layers: resident, streamed_layers, layer_span: max_span,
     spans, rels, types, resident_bufs, stream_buf, lm_head_dev,
-    output_norm_dev, ones_dev, sk, sc, hidden_a, hidden_b, kv_k, kv_v,
+    output_norm_dev, ones_dev, sk, sc, batch, hidden_a, hidden_b, kv_k, kv_v,
     cos_tab, sin_tab, stream, reader: reader_opt, alloc_bytes: alloc,
-    streamed_reads: 0, bytes_read: 0L, resident_hits: 0, freed: false,
+    streamed_reads: 0, bytes_read: 0L, resident_hits: 0,
+    prefill_chunks: 0, freed: false,
   })
 }
 
@@ -794,7 +867,386 @@ fn muse_forward_token(f : MuseDev, tok : Int) -> Result[Int, TransportError] {
     return Err(Unsupported("muse embedding norm failed"))
   }
   let pos = f.pos
-  let seq = pos + 1
+  let final_h = match muse_run_layers(f, f.hidden_b, f.hidden_a, pos, 1, false) {
+    Ok(h) => h
+    Err(e) => return Err(e)
+  }
+  let nt = match muse_lmhead_argmax(f, final_h) {
+    Ok(t) => t
+    Err(e) => return Err(e)
+  }
+  f.pos = pos + 1
+  Ok(nt)
+}
+
+///| Greedy generate `max_new` tokens from `prompt` (batch prompt prefill
+///| enabled by default).
+pub fn muse_dev_generate(f : MuseDev, prompt : Array[Int], max_new : Int)
+  -> Result[Array[Int], TransportError] {
+  muse_dev_generate_ex(f, prompt, max_new, true)
+}
+
+///| Greedy generate with an explicit prompt-prefill mode switch. Prompts of
+///| at least 2 tokens use token-major chunked batch prefill when
+///| `batch_prefill` is true, otherwise the serial single-token path.
+pub fn muse_dev_generate_ex(f : MuseDev, prompt : Array[Int], max_new : Int,
+                            batch_prefill : Bool)
+  -> Result[Array[Int], TransportError] {
+  if max_new <= 0 || prompt.length() == 0 { return Ok([]) }
+  if prompt.length() + max_new - 1 > f.seq_cap {
+    return Err(Unsupported("muse prompt+max_new exceeds seq_cap"))
+  }
+  muse_dev_reset(f)
+  let mut tok = -1
+  if batch_prefill && prompt.length() >= 2 {
+    match muse_prefill_prompt(f, prompt) {
+      Ok(id) => tok = id
+      Err(e) => return Err(e)
+    }
+  } else {
+    for t in prompt {
+      match muse_forward_token(f, t) {
+        Ok(id) => tok = id
+        Err(e) => return Err(e)
+      }
+    }
+  }
+  let out : Array[Int] = []
+  out.push(tok)
+  for _ in 1..<max_new {
+    match muse_forward_token(f, tok) {
+      Ok(id) => {
+        tok = id
+        out.push(tok)
+      }
+      Err(e) => return Err(e)
+    }
+  }
+  Ok(out)
+}
+
+pub fn muse_dev_reset(f : MuseDev) -> Unit {
+  let kv_dim = f.n_kv * f.head_dim
+  let kv_bytes = kv_dim * f.seq_cap * 4
+  for i in 0..<f.kv_k.length() {
+    muse_zero(f.kv_k[i], kv_bytes)
+    muse_zero(f.kv_v[i], kv_bytes)
+  }
+  f.pos = 0
+}
+
+pub fn muse_dev_info(f : MuseDev) -> String {
+  "resident=" + f.resident_layers.to_string() + "/" + f.layers.to_string() +
+  " streamed=" + f.streamed_layers.to_string() +
+  " layer_span=" + f.layer_span.to_string() +
+  " alloc_bytes=" + f.alloc_bytes.to_string() +
+  " prefill_chunks=" + f.prefill_chunks.to_string() +
+  " streamed_reads=" + f.streamed_reads.to_string() +
+  " bytes_read=" + f.bytes_read.to_string() +
+  " resident_hits=" + f.resident_hits.to_string()
+}
+
+pub fn muse_dev_free(f : MuseDev) -> Unit {
+  if f.freed { return }
+  f.freed = true
+  for p in f.resident_bufs { ignore(dev_free(p)) }
+  if f.stream_buf != 0UL { ignore(dev_free(f.stream_buf)) }
+  ignore(dev_free(f.lm_head_dev))
+  ignore(dev_free(f.output_norm_dev))
+  ignore(dev_free(f.ones_dev))
+  ignore(dev_free(f.hidden_a))
+  ignore(dev_free(f.hidden_b))
+  ignore(dev_free(f.cos_tab))
+  ignore(dev_free(f.sin_tab))
+  for p in f.kv_k { ignore(dev_free(p)) }
+  for p in f.kv_v { ignore(dev_free(p)) }
+  let sc = f.sc
+  ignore(dev_free(sc.xnorm)); ignore(dev_free(sc.q)); ignore(dev_free(sc.k))
+  ignore(dev_free(sc.v)); ignore(dev_free(sc.gate)); ignore(dev_free(sc.gated))
+  ignore(dev_free(sc.attn)); ignore(dev_free(sc.scores)); ignore(dev_free(sc.probs))
+  ignore(dev_free(sc.proj)); ignore(dev_free(sc.postn)); ignore(dev_free(sc.ffn_inp))
+  ignore(dev_free(sc.hn)); ignore(dev_free(sc.fg)); ignore(dev_free(sc.fu))
+  ignore(dev_free(sc.fact)); ignore(dev_free(sc.fdown)); ignore(dev_free(sc.fpost))
+  ignore(dev_free(sc.outnorm)); ignore(dev_free(sc.logits)); ignore(dev_free(sc.v1))
+  ignore(dev_free(sc.i1)); ignore(dev_free(sc.v2)); ignore(dev_free(sc.i2))
+  ignore(dev_free(sc.result))
+  let bb = f.batch
+  ignore(dev_free(bb.h0)); ignore(dev_free(bb.h1))
+  ignore(dev_free(bb.xnorm)); ignore(dev_free(bb.q)); ignore(dev_free(bb.k))
+  ignore(dev_free(bb.v)); ignore(dev_free(bb.gate)); ignore(dev_free(bb.gated))
+  ignore(dev_free(bb.attn)); ignore(dev_free(bb.proj)); ignore(dev_free(bb.postn))
+  ignore(dev_free(bb.ffn_inp)); ignore(dev_free(bb.hn)); ignore(dev_free(bb.fg))
+  ignore(dev_free(bb.fu)); ignore(dev_free(bb.fact)); ignore(dev_free(bb.fdown))
+  ignore(dev_free(bb.fpost))
+  match f.reader {
+    Some(r) => slice_reader_close(r)
+    None => ()
+  }
+  ignore(stream_destroy(f.stream))
+}
+
+fn muse_batch_kernel_for(kn : MuseKernels, t : Int)
+  -> Result[KernelHandle, TransportError] {
+  match t {
+    0 => Ok(kn.f32_b)
+    8 => Ok(kn.q8_b)
+    12 => Ok(kn.q4k_b)
+    14 => Ok(kn.q6k_b)
+    _ => Err(Unsupported("muse unsupported batch gemv type " + t.to_string()))
+  }
+}
+
+///| Token-major batch GEMV Y[n][m] = A[m][k] * X[n][k]. Q5_K has no batch
+///| kernel and replays the single-token kernel per token; all other types
+///| use the shared token-major batch GEMV kernels in groups of up to 8.
+fn muse_gemv_batch(f : MuseDev, w_dev : UInt64, t : Int, x_dev : UInt64,
+                   y_dev : UInt64, m : Int, k : Int, n : Int)
+  -> Result[Unit, TransportError] {
+  if n <= 0 || m <= 0 || k <= 0 { return Ok(()) }
+  if t == 13 {
+    let kh = match muse_kernel_for(f.sk, t) {
+      Ok(h) => h
+      Err(e) => return Err(e)
+    }
+    for b in 0..<n {
+      let xb = muse_ptr_add(x_dev, b * k * 4)
+      let yb = muse_ptr_add(y_dev, b * m * 4)
+      match launch_fused_gemv(kh, w_dev, xb, yb, m, k, f.stream) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+    }
+    return Ok(())
+  }
+  let kh = match muse_batch_kernel_for(f.sk, t) {
+    Ok(h) => h
+    Err(e) => return Err(e)
+  }
+  let mut base = 0
+  while base < n {
+    let rem = n - base
+    let cnt = if rem > 8 { 8 } else { rem }
+    let xb = muse_ptr_add(x_dev, base * k * 4)
+    let yb = muse_ptr_add(y_dev, base * m * 4)
+    match launch_gemv_batch(kh, w_dev, xb, yb, m, k, cnt, f.stream) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+    base = base + cnt
+  }
+  Ok(())
+}
+
+fn muse_embed_batch_upload(f : MuseDev, prompt : Array[Int],
+                           base : Int, n : Int, dev_dst : UInt64)
+  -> Result[Unit, TransportError] {
+  if n <= 0 { return Ok(()) }
+  let t = f.token_embd
+  let row_bytes = muse_row_bytes(t.ggml_type, f.dim)
+  if row_bytes <= 0 {
+    return Err(Unsupported("muse token_embd row bytes invalid"))
+  }
+  let file_off = tensor_file_offset(f.m, t)
+  let pb = gg_path_bytes(f.path)
+  let big = FixedArray::make(n * f.dim, (0.0 : Float))
+  let row = FixedArray::make(f.dim, (0.0 : Float))
+  for j in 0..<n {
+    let tok = prompt[base + j]
+    if tok < 0 || tok >= f.vocab {
+      return Err(Unsupported("muse token out of range: " + tok.to_string()))
+    }
+    let off = file_off + tok.to_int64() * row_bytes.to_int64()
+    let got = @ffi.moonku_gguf_dequant(pb, f.path.length(), off,
+                                       t.ggml_type, row, f.dim)
+    if got != f.dim {
+      return Err(Unsupported("muse batch embedding row dequant failed rc=" +
+        got.to_string()))
+    }
+    let dstoff = j * f.dim
+    for i in 0..<f.dim { big[dstoff + i] = row[i] }
+  }
+  if h2d_async(dev_dst, big, (n * f.dim * 4).to_int64(), f.stream) != 0 {
+    return Err(Unsupported("muse batch embedding H2D failed"))
+  }
+  if stream_sync(f.stream) != 0 {
+    return Err(Unsupported("muse batch embedding H2D sync failed"))
+  }
+  Ok(())
+}
+
+///| Token-major batch decoder layer: same math/ordering as muse_layer_dev,
+///| with shared weight reads across up to MUSE_PREFILL_CHUNK tokens and the
+///| existing FlashAttention kernel for causal/SWA/GQA attention.
+fn muse_layer_batch_dev(f : MuseDev, base : UInt64, layer : Int,
+                        h_in : UInt64, h_out : UInt64, base_pos : Int,
+                        n_tok : Int) -> Result[Unit, TransportError] {
+  let r = f.rels[layer]
+  let tp = f.types[layer]
+  let b = f.batch
+  let dim = f.dim
+  let ffn = f.ffn
+  let q_dim = f.n_heads * f.head_dim
+  let nkv_dim = f.n_kv * f.head_dim
+  let group = f.n_heads / f.n_kv
+  let half = f.head_dim / 2
+  let stream = f.stream
+  let block = 256
+  let n_tok_u = n_tok.reinterpret_as_uint()
+  let n_dim = n_tok * dim
+  let n_q = n_tok * q_dim
+  let n_ffn = n_tok * ffn
+  let w_norm = muse_ptr_add(base, r[0])
+  let w_gate = muse_ptr_add(base, r[1])
+  let w_q = muse_ptr_add(base, r[2])
+  let w_k = muse_ptr_add(base, r[3])
+  let w_v = muse_ptr_add(base, r[4])
+  let w_qn = muse_ptr_add(base, r[5])
+  let w_kn = muse_ptr_add(base, r[6])
+  let w_o = muse_ptr_add(base, r[7])
+  let w_pan = muse_ptr_add(base, r[8])
+  let w_fn = muse_ptr_add(base, r[9])
+  let w_fg = muse_ptr_add(base, r[10])
+  let w_fu = muse_ptr_add(base, r[11])
+  let w_fd = muse_ptr_add(base, r[12])
+  let w_pfn = muse_ptr_add(base, r[13])
+  // 1) pre-attention RMSNorm over all chunk rows
+  guard launch(f.sk.rms,
+    [h_in, w_norm, b.xnorm, dim.to_uint64(), f32p(f.eps)],
+    n_tok_u, 32U, stream) is Ok(_) else {
+    return Err(Unsupported("muse batch attn norm failed"))
+  }
+  // 2) Q/K/V + attention gate batch GEMV
+  match muse_gemv_batch(f, w_q, tp[2], b.xnorm, b.q, q_dim, dim, n_tok) {
+    Ok(_) => (); Err(e) => return Err(e)
+  }
+  match muse_gemv_batch(f, w_k, tp[3], b.xnorm, b.k, nkv_dim, dim, n_tok) {
+    Ok(_) => (); Err(e) => return Err(e)
+  }
+  match muse_gemv_batch(f, w_v, tp[4], b.xnorm, b.v, nkv_dim, dim, n_tok) {
+    Ok(_) => (); Err(e) => return Err(e)
+  }
+  match muse_gemv_batch(f, w_gate, tp[1], b.xnorm, b.gate, q_dim, dim, n_tok) {
+    Ok(_) => (); Err(e) => return Err(e)
+  }
+  // 3) per-head Q/K RMSNorm (token-major [n][heads][hd] rows)
+  guard launch(f.sk.rms,
+    [b.q, w_qn, b.q, f.head_dim.to_uint64(), f32p(f.eps)],
+    (n_tok * f.n_heads).reinterpret_as_uint(), 32U, stream) is Ok(_) else {
+    return Err(Unsupported("muse batch q norm failed"))
+  }
+  guard launch(f.sk.rms,
+    [b.k, w_kn, b.k, f.head_dim.to_uint64(), f32p(f.eps)],
+    (n_tok * f.n_kv).reinterpret_as_uint(), 32U, stream) is Ok(_) else {
+    return Err(Unsupported("muse batch k norm failed"))
+  }
+  // 4) SWA interleaved RoPE per token
+  if f.swa[layer] {
+    for t in 0..<n_tok {
+      let pos = base_pos + t
+      let qoff = t * q_dim * 4
+      let koff = t * nkv_dim * 4
+      guard launch(f.sk.rope,
+        [muse_ptr_add(b.q, qoff), muse_ptr_add(b.q, qoff), f.cos_tab,
+         f.sin_tab, pos.to_uint64(), f.head_dim.to_uint64(),
+         half.to_uint64()],
+        f.n_heads.reinterpret_as_uint(), half.reinterpret_as_uint(),
+        stream) is Ok(_) else {
+        return Err(Unsupported("muse batch q rope failed"))
+      }
+      guard launch(f.sk.rope,
+        [muse_ptr_add(b.k, koff), muse_ptr_add(b.k, koff), f.cos_tab,
+         f.sin_tab, pos.to_uint64(), f.head_dim.to_uint64(),
+         half.to_uint64()],
+        f.n_kv.reinterpret_as_uint(), half.reinterpret_as_uint(),
+        stream) is Ok(_) else {
+        return Err(Unsupported("muse batch k rope failed"))
+      }
+    }
+  }
+  // 5) KV write per token, then FlashAttention over the chunk
+  for t in 0..<n_tok {
+    let pos = base_pos + t
+    let off = t * nkv_dim * 4
+    guard launch(f.sk.kvwrite,
+      [muse_ptr_add(b.k, off), muse_ptr_add(b.v, off), f.kv_k[layer],
+       f.kv_v[layer], pos.to_uint64(), f.seq_cap.to_uint64(),
+       f.head_dim.to_uint64()],
+      f.n_kv.reinterpret_as_uint(), f.head_dim.reinterpret_as_uint(),
+      stream) is Ok(_) else {
+      return Err(Unsupported("muse batch kv write failed"))
+    }
+  }
+  let inv_sqrt : Float = (1.0 : Float) /
+    @math.powf(Float::from_int(f.head_dim), (0.5 : Float))
+  let is_swa_u : UInt64 = if f.swa[layer] { 1UL } else { 0UL }
+  guard launch2(f.sk.attn_flash,
+    [b.q, f.kv_k[layer], f.kv_v[layer], b.attn,
+     base_pos.to_uint64(), f.seq_cap.to_uint64(), f.head_dim.to_uint64(),
+     group.to_uint64(), f.n_heads.to_uint64(), is_swa_u,
+     f.window.to_uint64(), f32p(inv_sqrt)],
+    f.n_heads.reinterpret_as_uint(), n_tok_u,
+    f.head_dim.reinterpret_as_uint(), stream) is Ok(_) else {
+    return Err(Unsupported("muse batch attention failed"))
+  }
+  // 6) sigmoid attention output gate
+  guard launch(f.sk.gate_mul, [b.attn, b.gate, b.gated, n_q.to_uint64()],
+               grid_for(n_q, block), block.reinterpret_as_uint(),
+               stream) is Ok(_) else {
+    return Err(Unsupported("muse batch attention gate failed"))
+  }
+  // 7) output projection + post-attention norm + residual
+  match muse_gemv_batch(f, w_o, tp[7], b.gated, b.proj, dim, q_dim, n_tok) {
+    Ok(_) => (); Err(e) => return Err(e)
+  }
+  guard launch(f.sk.rms,
+    [b.proj, w_pan, b.postn, dim.to_uint64(), f32p(f.post_eps)],
+    n_tok_u, 32U, stream) is Ok(_) else {
+    return Err(Unsupported("muse batch post_attn norm failed"))
+  }
+  guard launch(f.sk.add, [b.postn, h_in, b.ffn_inp, n_dim.to_uint64()],
+               grid_for(n_dim, block), block.reinterpret_as_uint(),
+               stream) is Ok(_) else {
+    return Err(Unsupported("muse batch attn residual failed"))
+  }
+  // 8) pre-FFN norm + dense SwiGLU FFN + post-FFN norm + residual
+  guard launch(f.sk.rms,
+    [b.ffn_inp, w_fn, b.hn, dim.to_uint64(), f32p(f.eps)],
+    n_tok_u, 32U, stream) is Ok(_) else {
+    return Err(Unsupported("muse batch ffn norm failed"))
+  }
+  match muse_gemv_batch(f, w_fg, tp[10], b.hn, b.fg, ffn, dim, n_tok) {
+    Ok(_) => (); Err(e) => return Err(e)
+  }
+  match muse_gemv_batch(f, w_fu, tp[11], b.hn, b.fu, ffn, dim, n_tok) {
+    Ok(_) => (); Err(e) => return Err(e)
+  }
+  guard launch(f.sk.silu_mul, [b.fg, b.fu, b.fact, n_ffn.to_uint64()],
+               grid_for(n_ffn, block), block.reinterpret_as_uint(),
+               stream) is Ok(_) else {
+    return Err(Unsupported("muse batch silu_mul failed"))
+  }
+  match muse_gemv_batch(f, w_fd, tp[12], b.fact, b.fdown, dim, ffn, n_tok) {
+    Ok(_) => (); Err(e) => return Err(e)
+  }
+  guard launch(f.sk.rms,
+    [b.fdown, w_pfn, b.fpost, dim.to_uint64(), f32p(f.post_eps)],
+    n_tok_u, 32U, stream) is Ok(_) else {
+    return Err(Unsupported("muse batch post_ffw norm failed"))
+  }
+  guard launch(f.sk.add, [b.fpost, b.ffn_inp, h_out, n_dim.to_uint64()],
+               grid_for(n_dim, block), block.reinterpret_as_uint(),
+               stream) is Ok(_) else {
+    return Err(Unsupported("muse batch ffn residual failed"))
+  }
+  Ok(())
+}
+
+///| Run all 52 layers once for a single token (batch=false) or a token-major
+///| chunk (batch=true), keeping the same resident/streamed layer plan and
+///| reader prefetch bookkeeping. Returns the final hidden pointer.
+fn muse_run_layers(f : MuseDev, h_in0 : UInt64, h_out0 : UInt64,
+                   base_pos : Int, n_tok : Int, batch : Bool)
+  -> Result[UInt64, TransportError] {
   let streamed = f.layers - f.resident_layers
   let mut next_si = 0
   let mut slot = -1
@@ -813,8 +1265,8 @@ fn muse_forward_token(f : MuseDev, tok : Int) -> Result[Int, TransportError] {
       None => return Err(Unsupported("muse missing slice reader for streamed layers"))
     }
   }
-  let mut h_in = f.hidden_b
-  let mut h_out = f.hidden_a
+  let mut h_in = h_in0
+  let mut h_out = h_out0
   for layer in 0..<f.layers {
     let mut base = 0UL
     if layer < f.resident_layers {
@@ -857,98 +1309,63 @@ fn muse_forward_token(f : MuseDev, tok : Int) -> Result[Int, TransportError] {
       }
       base = f.stream_buf
     }
-    match muse_layer_dev(f, base, layer, h_in, h_out, pos, seq) {
-      Ok(_) => ()
-      Err(e) => return Err(e)
+    if batch {
+      match muse_layer_batch_dev(f, base, layer, h_in, h_out, base_pos, n_tok) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+    } else {
+      match muse_layer_dev(f, base, layer, h_in, h_out, base_pos, base_pos + 1) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
     }
     let tmp = h_in
     h_in = h_out
     h_out = tmp
   }
-  let nt = match muse_lmhead_argmax(f, h_in) {
-    Ok(t) => t
-    Err(e) => return Err(e)
-  }
-  f.pos = pos + 1
-  Ok(nt)
+  Ok(h_in)
 }
 
-///| Greedy generate `max_new` tokens from `prompt`.
-pub fn muse_dev_generate(f : MuseDev, prompt : Array[Int], max_new : Int)
-  -> Result[Array[Int], TransportError] {
-  if max_new <= 0 || prompt.length() == 0 { return Ok([]) }
-  if prompt.length() + max_new - 1 > f.seq_cap {
-    return Err(Unsupported("muse prompt+max_new exceeds seq_cap"))
+///| Chunked token-major prompt prefill. Appends prompt KV at positions
+///| 0..n_prompt-1 and returns the LM-head argmax after the last prompt token.
+fn muse_prefill_prompt(f : MuseDev, prompt : Array[Int])
+  -> Result[Int, TransportError] {
+  let n_prompt = prompt.length()
+  if n_prompt <= 0 { return Err(Unsupported("muse empty prompt")) }
+  if n_prompt > f.seq_cap {
+    return Err(Unsupported("muse prompt exceeds seq_cap"))
   }
-  muse_dev_reset(f)
-  let mut tok = -1
-  for t in prompt {
-    match muse_forward_token(f, t) {
-      Ok(id) => tok = id
+  let b = f.batch
+  let mut base = 0
+  let mut next_tok = -1
+  while base < n_prompt {
+    let rem = n_prompt - base
+    let n = if rem > MUSE_PREFILL_CHUNK { MUSE_PREFILL_CHUNK } else { rem }
+    match muse_embed_batch_upload(f, prompt, base, n, b.h0) {
+      Ok(_) => ()
       Err(e) => return Err(e)
     }
-  }
-  let out : Array[Int] = []
-  out.push(tok)
-  for _ in 1..<max_new {
-    match muse_forward_token(f, tok) {
-      Ok(id) => {
-        tok = id
-        out.push(tok)
+    // weightless embedding RMSNorm (rows) into b.h1, layer 0 starts from it
+    guard launch(f.sk.rms,
+      [b.h0, f.ones_dev, b.h1, f.dim.to_uint64(), f32p(f.eps)],
+      n.reinterpret_as_uint(), 32U, f.stream) is Ok(_) else {
+      return Err(Unsupported("muse batch embedding norm failed"))
+    }
+    let final_h = match muse_run_layers(f, b.h1, b.h0, base, n, true) {
+      Ok(h) => h
+      Err(e) => return Err(e)
+    }
+    base = base + n
+    f.pos = base
+    f.prefill_chunks += 1
+    if base >= n_prompt {
+      let last = muse_ptr_add(final_h, (n - 1) * f.dim * 4)
+      match muse_lmhead_argmax(f, last) {
+        Ok(t) => next_tok = t
+        Err(e) => return Err(e)
       }
-      Err(e) => return Err(e)
     }
   }
-  Ok(out)
-}
-
-pub fn muse_dev_reset(f : MuseDev) -> Unit {
-  let kv_dim = f.n_kv * f.head_dim
-  let kv_bytes = kv_dim * f.seq_cap * 4
-  for i in 0..<f.kv_k.length() {
-    muse_zero(f.kv_k[i], kv_bytes)
-    muse_zero(f.kv_v[i], kv_bytes)
-  }
-  f.pos = 0
-}
-
-pub fn muse_dev_info(f : MuseDev) -> String {
-  "resident=" + f.resident_layers.to_string() + "/" + f.layers.to_string() +
-  " streamed=" + f.streamed_layers.to_string() +
-  " layer_span=" + f.layer_span.to_string() +
-  " alloc_bytes=" + f.alloc_bytes.to_string() +
-  " streamed_reads=" + f.streamed_reads.to_string() +
-  " bytes_read=" + f.bytes_read.to_string() +
-  " resident_hits=" + f.resident_hits.to_string()
-}
-
-pub fn muse_dev_free(f : MuseDev) -> Unit {
-  if f.freed { return }
-  f.freed = true
-  for p in f.resident_bufs { ignore(dev_free(p)) }
-  if f.stream_buf != 0UL { ignore(dev_free(f.stream_buf)) }
-  ignore(dev_free(f.lm_head_dev))
-  ignore(dev_free(f.output_norm_dev))
-  ignore(dev_free(f.ones_dev))
-  ignore(dev_free(f.hidden_a))
-  ignore(dev_free(f.hidden_b))
-  ignore(dev_free(f.cos_tab))
-  ignore(dev_free(f.sin_tab))
-  for p in f.kv_k { ignore(dev_free(p)) }
-  for p in f.kv_v { ignore(dev_free(p)) }
-  let sc = f.sc
-  ignore(dev_free(sc.xnorm)); ignore(dev_free(sc.q)); ignore(dev_free(sc.k))
-  ignore(dev_free(sc.v)); ignore(dev_free(sc.gate)); ignore(dev_free(sc.gated))
-  ignore(dev_free(sc.attn)); ignore(dev_free(sc.scores)); ignore(dev_free(sc.probs))
-  ignore(dev_free(sc.proj)); ignore(dev_free(sc.postn)); ignore(dev_free(sc.ffn_inp))
-  ignore(dev_free(sc.hn)); ignore(dev_free(sc.fg)); ignore(dev_free(sc.fu))
-  ignore(dev_free(sc.fact)); ignore(dev_free(sc.fdown)); ignore(dev_free(sc.fpost))
-  ignore(dev_free(sc.outnorm)); ignore(dev_free(sc.logits)); ignore(dev_free(sc.v1))
-  ignore(dev_free(sc.i1)); ignore(dev_free(sc.v2)); ignore(dev_free(sc.i2))
-  ignore(dev_free(sc.result))
-  match f.reader {
-    Some(r) => slice_reader_close(r)
-    None => ()
-  }
-  ignore(stream_destroy(f.stream))
+  Ok(next_tok)
 }

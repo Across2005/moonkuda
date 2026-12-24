@@ -120,3 +120,43 @@ tools/check_l42_rules.py: PASS (118 source files / 40,614 lines, violations=0)
   long prompt (streamed layer cost remains the limiting factor on 8 GB VRAM);
   the same PTX_ATTN_G4_FLASH kernel is already validated for Gemma4/MedGemma.
 - Vision tower (mmproj) and DFlash-2 draft remain out of scope for this slice.
+
+--- chunk=32 update (same day) ---
+- MUSE_PREFILL_CHUNK 8 -> 32 (dense model: keep the rough optimization simple;
+  no new kernels). Batch GEMV still groups <=8 tokens per call on the same
+  weight matrix (Q5_K keeps its single-token fallback loop), FlashAttention
+  grid.y handles 32 tokens, and the batch embedding host buffer is 32*dim
+  floats. Batch scratch grows to 17,498,112 B (+13,123,584 B vs chunk=8);
+  total alloc becomes 6,376,535,044 B; the residency plan is unchanged
+  (16/52 resident, 36 streamed, layer_span=329,366,528 B;
+  MUSE BUILD free_gb=6.246367232 alloc_gb=6.376535044).
+- Verification:
+  * 13-token prompt (BOS+[954,7963,323,11698,373,13796,26,589,7963,323,19584,373])
+    max_new=1:
+      MUSE TOKENS: [20589]  (same as serial and chunk=8)
+      MUSE TIMING: build_ms=7000 gen_ms=10641 tokens=1
+      MUSE STATS: prefill_chunks=1 streamed_reads=36
+                  bytes_read=10938613760 resident_hits=16
+    (chunk=8 gen_ms=20391, serial gen_ms=136328 => 12.8x vs serial, 1.92x vs chunk=8)
+  * 9-token prompt (was chunks 8+1 at chunk=8, now 1 chunk) max_new=4:
+      MUSE TOKENS: [7963, 323, 11698, 373]
+      MUSE TIMING: build_ms=6828 gen_ms=39469 tokens=4
+      MUSE STATS: prefill_chunks=1 streamed_reads=144
+                  bytes_read=43754455040 resident_hits=64
+    (chunk=8 gen_ms=52547; serial max_new=2 gen_ms=103953)
+  * 6-token prompt max_new=4:
+      MUSE TOKENS: [13796, 26, 589, 7963]  (unchanged)
+      MUSE TIMING: build_ms=7657 gen_ms=42062 tokens=4
+      MUSE STATS: prefill_chunks=1 streamed_reads=144
+                  bytes_read=43754455040 resident_hits=64
+    (one chunk, same 144 reads as chunk=8; the earlier chunk=8 run was 32516 ms,
+     per-forward NVMe timing varies run to run)
+  * 34-token prompt (chunks 32+2) max_new=2:
+    ids BOS+[954,7963,323,11698,373,13796,26,589,7963,323,19584,373,20589,26,589,7963,323,26049,373,30827,26,589,7963,323,31154,373,19305,26,589,7963,323,11197,373]
+      MUSE TOKENS: [40171, 26] = " Tokyo."
+      MUSE TIMING: build_ms=6750 gen_ms=32360 tokens=2
+      MUSE STATS: prefill_chunks=2 streamed_reads=108
+                  bytes_read=32815841280 resident_hits=48
+- Gates: moon check --target native --deny-warn exit=0; moon build --target native
+  exit=0; moon test --target native --no-parallelize 176/176; tools/check_l42_rules.py
+  PASS (118 source files / 40,614 lines, 0 violations).

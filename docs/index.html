@@ -186,7 +186,7 @@ body {
 <li>新增 <code>muse</code>/<code>musegpu</code> 路径（<code>src/engine/muse_ptx.mbt</code>、<code>src/engine/muse_dev.mbt</code>、<code>src/muse_gpu.mbt</code>）：52 层稠密文本解码器（39 SWA window=2048 + interleaved RoPE、13 full NoPE）、GQA 32/2×128、attention 输出 sigmoid gate、centered RMSNorm（pre 1e-5 / post 1e-8）、SwiGLU FFN；Q4_K/Q5_K/Q6_K/Q8_0/F32 均走现有融合 GEMV，Q6_K LM head 常驻 + 设备端三段 argmax（logit_scale 0.196116 与 tanh softcap 20 对贪心选择单调，不改变 argmax）。</li>
 <li>8 GB RTX 5060 Laptop 默认规划 16/52 层常驻 VRAM、36 层经 SliceReader 双槽预取流式（layer_span=329,366,528 B，alloc≈6.36 GB）；<code>MUSE_RESIDENT</code>/<code>MUSE_KV_CAP</code> 可覆盖。</li>
 <li>验证：<code>The capital of France is</code> → <code>[13796,26,589,7963]</code> = <code>Paris. The capital</code>（独立 Python GGUF 参考前向首 token argmax <code>13796</code> 一致）；<code>2 + 2 =</code> → <code>4\n2 +</code>；12-token 连续生成连贯；<code>resident=0</code> 全 52 层流式与默认输出逐 token 一致。边界：单 token 串行 prefill/decode（尚无批量 prefill/FlashAttention/paged KV），未接入 mmproj 视觉塔与 DFlash-2 草稿，CLI 输入为 token id 数组，8 GB 本机约 10 s/forward。</li>
-<li><strong>批处理 prompt prefill 已落地（chunk=8）</strong>：复用既有 token-major batch GEMV（Q4_K/Q6_K/Q8_0/F32；Q5_K 回退单 token 循环）与 <code>attn_g4_flash</code>（causal/SWA/GQA 在线 softmax），按层共享一次权重读取；新增 <code>MUSE_BATCH</code>（默认开，<code>0</code> 回退串行）与 <code>MUSE STATS</code> 的 <code>prefill_chunks</code>。6-token prompt <code>The capital of France is</code> max_new=4 输出仍为 <code>[13796,26,589,7963]</code>，<code>gen_ms</code> 89,625→32,516（2.76×），流式读取 98.4→43.8 GB；13-token 多 chunk prompt max_new=1 与串行一致（<code>[20589]</code>），<code>gen_ms</code> 136,328→20,391（6.69×）；9-token（8+1 尾 chunk）与 <code>2 + 2 =</code> 输出均与串行一致。证据 <code>docs/evidence/l45-p5-muse-glimmer-batch-2026-12-24.log</code>。</li>
+<li><strong>批处理 prompt prefill 已落地（chunk=32）</strong>：复用既有 token-major batch GEMV（Q4_K/Q6_K/Q8_0/F32，内部仍按 ≤8 token 分组；Q5_K 回退单 token 循环）与 <code>attn_g4_flash</code>（causal/SWA/GQA 在线 softmax），按层共享一次权重读取；新增 <code>MUSE_BATCH</code>（默认开，<code>0</code> 回退串行）与 <code>MUSE STATS</code> 的 <code>prefill_chunks</code>。密集模型不做 MoE 专家缓存/paged KV 等重优化：13-token prompt max_new=1 与串行一致（<code>[20589]</code>），<code>gen_ms</code> 136,328→10,641（12.8×；chunk=8 为 20,391）；9-token prompt max_new=4 <code>[7963,323,11698,373]</code>（<code>gen_ms</code> 52,547→39,469）；6-token <code>The capital of France is</code> max_new=4 仍为 <code>[13796,26,589,7963]</code>（1 chunk，144 reads）；34-token 双 chunk（32+2）→ <code>Tokyo.</code>（<code>prefill_chunks=2</code>）。证据 <code>docs/evidence/l45-p5-muse-glimmer-batch-2026-12-24.log</code>。</li>
 <li><strong>当前验收口径</strong>：<code>moon check --target native --deny-warn</code>、<code>moon build --target native</code>、<code>moon test --target native --no-parallelize</code> <strong>176/176</strong>、<code>tools/check_l42_rules.py</code> <strong>PASS（118 源文件 / 40,614 行，0 违规）</strong>。</li>
 <li>下方保留此前各阶段（L42/L43/L44 与历史验证日志）的原始说明与实测记录。</li>
 </ul>
@@ -242,7 +242,7 @@ body {
 <td><strong>Muse-Glimmer 1.5 30B Coder393 EfficientThink</strong>（<code>muse-glimmer</code>）</td>
 <td>52 层稠密文本解码器：39 SWA（window=2048，interleaved RoPE θ=500000）+ 13 full（NoPE），GQA 32/2×128，dim=6656，ffn=19968，attention 输出 sigmoid gate，centered RMSNorm（pre 1e-5 / post 1e-8），vocab=202048；冻结 50 层视觉塔（未接入）</td>
 <td>Q4_LynnStyle GGUF 17,896,096,224 B（Q4_K/Q5_K/Q6_K/Q8_0/F32，731 张量）</td>
-<td>GPU <code>muse</code>/<code>musegpu</code>（层连续 span + SliceReader 预取流式；8 GB 本机默认 16/52 层常驻、alloc≈6.36 GB）：<code>The capital of France is</code> → <code>[13796,26,589,7963]</code> = <code>Paris. The capital</code>（独立 Python GGUF 参考首 token argmax <code>13796</code> 一致）；<code>2 + 2 =</code> → <code>4\n2 +</code>；12-token 连续生成连贯；batch prompt prefill（chunk=8，<code>MUSE_BATCH=0</code> 回退串行）+ FlashAttention 复用：6-token prompt <code>gen_ms</code> 32.5 s vs 89.6 s（2.76×），13-token 多 chunk <code>gen_ms</code> 20.4 s vs 136.3 s（6.69×）且与串行输出一致；<code>resident=0</code> 全流式与默认输出一致。限制：decode 仍为单 token（无 paged KV/并发批处理），未接入 mmproj 视觉与 DFlash-2 草稿</td>
+<td>GPU <code>muse</code>/<code>musegpu</code>（层连续 span + SliceReader 预取流式；8 GB 本机默认 16/52 层常驻、alloc≈6.36 GB）：<code>The capital of France is</code> → <code>[13796,26,589,7963]</code> = <code>Paris. The capital</code>（独立 Python GGUF 参考首 token argmax <code>13796</code> 一致）；<code>2 + 2 =</code> → <code>4\n2 +</code>；12-token 连续生成连贯；batch prompt prefill（chunk=32，<code>MUSE_BATCH=0</code> 回退串行）+ FlashAttention 复用：13-token prompt <code>gen_ms</code> 136.3 s→10.6 s（12.8×），9-token 52.5→39.5 s，34-token 双 chunk 输出 <code>Tokyo.</code>；<code>resident=0</code> 全流式与默认输出一致。限制：decode 仍为单 token（无 paged KV/并发批处理），未接入 mmproj 视觉与 DFlash-2 草稿</td>
 </tr>
 <tr>
 <td><strong>Nanbeige4.3-3B</strong></td>
@@ -1011,7 +1011,7 @@ debug 约 0.145 tok/s），与引擎测试中的纯 GPU 设备层循环（93 tok
 </tr>
 <tr>
 <td><code>muse &lt;model.gguf&gt; &lt;id1,id2,...&gt; [max_new_tokens] [resident_layers]</code>（别名 <code>musegpu</code>）</td>
-<td>Muse-Glimmer 1.5 30B 稠密文本 GPU 贪心生成（<code>&lt;id&gt;</code> 为含 BOS=200000 的 token id 数组；层 span 驻留/流式自动规划，<code>resident_layers</code> 省略/-1 自动、<code>0</code> 全 52 层流式；<code>MUSE_KV_CAP</code>/<code>MUSE_RESIDENT</code>/<code>MUSE_BATCH</code> 可覆盖（<code>MUSE_BATCH=0</code> 回退串行 prefill，默认 chunk=8 批处理 prefill）；输出 <code>MUSE BUILD/INFO/TOKENS/TIMING/STATS</code>）</td>
+<td>Muse-Glimmer 1.5 30B 稠密文本 GPU 贪心生成（<code>&lt;id&gt;</code> 为含 BOS=200000 的 token id 数组；层 span 驻留/流式自动规划，<code>resident_layers</code> 省略/-1 自动、<code>0</code> 全 52 层流式；<code>MUSE_KV_CAP</code>/<code>MUSE_RESIDENT</code>/<code>MUSE_BATCH</code> 可覆盖（<code>MUSE_BATCH=0</code> 回退串行 prefill，默认 chunk=32 批处理 prefill）；输出 <code>MUSE BUILD/INFO/TOKENS/TIMING/STATS</code>）</td>
 </tr>
 <tr>
 <td><code>wbscan --roots &lt;a;b&gt; --depth &lt;n&gt; --timeout &lt;ms&gt; --cache &lt;file&gt;</code></td>
@@ -1659,7 +1659,7 @@ debug 约 0.145 tok/s），与引擎测试中的纯 GPU 设备层循环（93 tok
 <td><code>docs/evidence/l45-p5-muse-glimmer-gpu-2026-12-24.log</code></td>
 </tr>
 <tr>
-<td>L45 P5 Muse-Glimmer 批处理 prompt prefill（chunk=8、token-major batch GEMV + FlashAttention 复用、6-token 2.76×、13-token 6.69×、输出与串行一致）</td>
+<td>L45 P5 Muse-Glimmer 批处理 prompt prefill（chunk=32、token-major batch GEMV + FlashAttention 复用、13-token 12.8×、34-token 双 chunk、输出与串行一致）</td>
 <td><code>docs/evidence/l45-p5-muse-glimmer-batch-2026-12-24.log</code></td>
 </tr>
 <tr>

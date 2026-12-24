@@ -8,7 +8,7 @@
 ///| the Q4_LynnStyle GGUF (F32, Q8_0, Q4_K, Q5_K, Q6_K) use existing fused GEMV
 ///| kernels that read raw quantized bytes directly.
 
-const MUSE_PREFILL_CHUNK : Int = 8
+const MUSE_PREFILL_CHUNK : Int = 32
 
 pub struct MuseLayerSpan {
   file_off : Int64

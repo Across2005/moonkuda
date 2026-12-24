@@ -115,9 +115,40 @@ fn m5_dspark_host_conf(draft_path : String, off : Int64, ggml_type : Int,
   Some(out)
 }
 
+priv struct DSparkBuildTrack {
+  mut target : M5TargetDev?
+  mut staging : UInt64
+  mut dasc : M5AttnScratch?
+  mut mvec_pin : UInt64
+  draft_devs : Array[UInt64]
+  devs : Array[UInt64]
+}
+
+fn dspark_build_track_free(t : DSparkBuildTrack) -> Unit {
+  for d in t.devs { ignore(dev_free(d)) }
+  for d in t.draft_devs { ignore(dev_free(d)) }
+  match t.dasc { Some(s) => m5_attn_scratch_free(s); None => () }
+  if t.mvec_pin != 0UL { ignore(pinned_release(t.mvec_pin)) }
+  if t.staging != 0UL { ignore(pinned_release(t.staging)) }
+  match t.target { Some(tt) => m5_target_free(tt); None => () }
+}
+
 ///| Build the combined GPU target + DSpark draft context.
 pub fn m5_dspark_gpu_build(target_path : String, draft_path : String,
                            kv_cap : Int) -> Result[M5DSparkGpu, TransportError] {
+  let tr : DSparkBuildTrack = {
+    target: None, staging: 0UL, dasc: None, mvec_pin: 0UL,
+    draft_devs: [], devs: [],
+  }
+  match m5_dspark_gpu_build_inner(target_path, draft_path, kv_cap, tr) {
+    Ok(v) => Ok(v)
+    Err(e) => { dspark_build_track_free(tr); Err(e) }
+  }
+}
+
+fn m5_dspark_gpu_build_inner(target_path : String, draft_path : String,
+                             kv_cap : Int, tr : DSparkBuildTrack)
+                             -> Result[M5DSparkGpu, TransportError] {
   let draft_m = match read_gguf_meta(draft_path, 16 * 1024 * 1024) {
     Some(x) => x
     None => return Err(Unsupported("cannot read draft GGUF meta"))
@@ -149,6 +180,7 @@ pub fn m5_dspark_gpu_build(target_path : String, draft_path : String,
     Ok(x) => x
     Err(e) => return Err(e)
   }
+  tr.target = Some(target)
   let stream = target.stream
   let dim = gguf_int(draft_m, dpfx + "embedding_length")
   let nh = gguf_int(draft_m, dpfx + "attention.head_count")
@@ -169,7 +201,8 @@ pub fn m5_dspark_gpu_build(target_path : String, draft_path : String,
     Ok(x) => x
     Err(e) => return Err(e)
   }
-  let draft_devs : Array[UInt64] = []
+  tr.staging = staging
+  let draft_devs = tr.draft_devs
   let up = fn(m : GgufMeta, name : String) -> Result[(UInt64, Int), TransportError] {
     m5_upload(m, name, stream, staging, staging_bytes, draft_devs)
   }
@@ -237,15 +270,24 @@ pub fn m5_dspark_gpu_build(target_path : String, draft_path : String,
     })
   }
   ignore(pinned_release(staging))
+  tr.staging = 0UL
   let qdim = nh * hd
   let kvdim = nkv * hd
   let half = hd / 2
   let dasc = match m5_attn_scratch_alloc(dim, qdim, kvdim, nh, kv_cap, half) {
     Ok(x)=>x; Err(e)=>return Err(e)
   }
+  tr.dasc = Some(dasc)
   match hy_upload_rope_tables(dasc.cos_tab, dasc.sin_tab, theta, half, kv_cap, stream) {
     Ok(_) => ()
     Err(e) => return Err(e)
+  }
+  let base_alloc_zero = m5_alloc_zero
+  let m5_alloc_zero = fn(n : Int, s : UInt64) -> Result[UInt64, TransportError] {
+    match base_alloc_zero(n, s) {
+      Ok(p) => { tr.devs.push(p); Ok(p) }
+      Err(e) => Err(e)
+    }
   }
   let dkv_k : Array[UInt64] = []
   let dkv_v : Array[UInt64] = []
@@ -269,6 +311,7 @@ pub fn m5_dspark_gpu_build(target_path : String, draft_path : String,
                                     FixedArray::make(1, 0UL)) {
     Ok(x)=>x; Err(e)=>return Err(e)
   }
+  tr.mvec_pin = mvec_pin
   let vf = match m5_alloc_zero((block_size + 1) * feat_dim, stream) {
     Ok(x)=>x; Err(e)=>return Err(e)
   }

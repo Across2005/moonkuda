@@ -197,6 +197,77 @@ fn find_sub(s : String, needle : String) -> Int {
   -1
 }
 
+const SRV_MAX_REQUEST_BYTES : Int = 4 * 1024 * 1024
+const SRV_RECV_CHUNK : Int = 65536
+
+fn srv_find_header_end(buf : FixedArray[Byte], n : Int) -> Int {
+  if n < 4 { return -1 }
+  let mut i = 0
+  while i + 3 < n {
+    if buf[i] == b'\r' && buf[i + 1] == b'\n' &&
+      buf[i + 2] == b'\r' && buf[i + 3] == b'\n' {
+      return i + 4
+    }
+    i += 1
+  }
+  -1
+}
+
+fn srv_lower_byte(c : Int) -> Int {
+  if c >= 65 && c <= 90 { c + 32 } else { c }
+}
+
+///| Parse Content-Length from the header lines in [0, header_end).
+///| Returns -1 when absent, -2 when malformed.
+fn srv_content_length(buf : FixedArray[Byte], header_end : Int) -> Int {
+  let name = "content-length:"
+  let name_len = name.length()
+  let mut line_start = 0
+  while line_start < header_end && buf[line_start] != b'\n' {
+    line_start += 1
+  }
+  if line_start < header_end { line_start += 1 }
+  while line_start < header_end {
+    let mut line_end = line_start
+    while line_end < header_end && buf[line_end] != b'\n' {
+      line_end += 1
+    }
+    if line_end - line_start >= name_len {
+      let mut matched = true
+      for k in 0..<name_len {
+        if srv_lower_byte(buf[line_start + k].to_int()) !=
+          name[k].to_int() {
+          matched = false
+          break
+        }
+      }
+      if matched {
+        let mut j = line_start + name_len
+        while j < line_end &&
+          (buf[j].to_int() == 32 || buf[j].to_int() == 9) {
+          j += 1
+        }
+        if j >= line_end { return -2 }
+        let mut v = 0
+        let mut digits = 0
+        while j < line_end && buf[j].to_int() != 13 &&
+          buf[j].to_int() != 32 && buf[j].to_int() != 9 {
+          let d = buf[j].to_int()
+          if d < 48 || d > 57 { return -2 }
+          v = v * 10 + (d - 48)
+          if v > SRV_MAX_REQUEST_BYTES { return -2 }
+          digits += 1
+          j += 1
+        }
+        if digits == 0 { return -2 }
+        return v
+      }
+    }
+    line_start = line_end + 1
+  }
+  -1
+}
+
 fn srv_json_escape(s : String) -> String {
   let mut out = ""
   for i in 0..<s.length() {
@@ -301,10 +372,66 @@ fn srv_completion_reply(b : BoundModel, model : String, prompt : Array[Int],
 ///| model and release it after the dialog goes idle.
 pub fn handle_connection(sock : UInt64, models : Array[ModelEntry], bound : BoundModel?,
                          wb : WorkbenchConfig) -> (Bool, BoundModel?) {
-  let buf = FixedArray::make(65536, b'\x00')
-  let n = @ffi.moonku_sock_recv(sock, buf, buf.length())
-  if n <= 0 { ignore(@ffi.moonku_sock_close(sock)); return (false, bound) }
-  let req = parse_request(buf, n)
+  let buf = FixedArray::make(SRV_MAX_REQUEST_BYTES, b'\x00')
+  let chunk = FixedArray::make(SRV_RECV_CHUNK, b'\x00')
+  let mut n = 0
+  let mut header_end = -1
+  let mut need = -1
+  let mut bad = false
+  let mut too_large = false
+  while !bad {
+    if header_end >= 0 && n >= need { break }
+    if n >= SRV_MAX_REQUEST_BYTES {
+      too_large = true
+      bad = true
+      break
+    }
+    let room = SRV_MAX_REQUEST_BYTES - n
+    let ask = if room < SRV_RECV_CHUNK { room } else { SRV_RECV_CHUNK }
+    let got = @ffi.moonku_sock_recv(sock, chunk, ask)
+    if got <= 0 {
+      if n == 0 {
+        ignore(@ffi.moonku_sock_close(sock))
+        return (false, bound)
+      }
+      bad = true
+      break
+    }
+    if got > ask {
+      bad = true
+      break
+    }
+    for i in 0..<got { buf[n + i] = chunk[i] }
+    n += got
+    if header_end < 0 {
+      header_end = srv_find_header_end(buf, n)
+      if header_end >= 0 {
+        let cl = srv_content_length(buf, header_end)
+        if cl == -2 {
+          bad = true
+          break
+        }
+        let body_len = if cl >= 0 { cl } else { 0 }
+        if header_end + body_len > SRV_MAX_REQUEST_BYTES {
+          too_large = true
+          bad = true
+          break
+        }
+        need = header_end + body_len
+      }
+    }
+  }
+  if bad || header_end < 0 || n < need {
+    let status = if too_large { "413 Payload Too Large" } else { "400 Bad Request" }
+    let msg = if too_large { "request too large" } else { "malformed request" }
+    let resp = http_response(status, "application/json",
+      "{\"error\":{\"message\":\"" + msg + "\",\"type\":\"invalid_request\"}}")
+    let ok = send_all(sock, resp)
+    ignore(@ffi.moonku_sock_close(sock))
+    return (ok, bound)
+  }
+  let req_len = if need > 0 { need } else { n }
+  let req = parse_request(buf, req_len)
   if !req.ok {
     let resp = http_response("400 Bad Request", "application/json",
       "{\"error\":{\"message\":\"malformed request\",\"type\":\"invalid_request\"}}")

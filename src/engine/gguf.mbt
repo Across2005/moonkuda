@@ -131,8 +131,13 @@ pub fn tensor_file_offset(m : GgufMeta, t : GgufTensor) -> Int64 {
   m.data_offset + t.offset
 }
 
+priv enum GgufParseFail {
+  GgufBad
+  GgufNeedMore
+}
+
 fn gg_ok(b : FixedArray[Byte], p : Int, n : Int) -> Bool {
-  p >= 0 && n >= 0 && p + n <= b.length()
+  p >= 0 && n >= 0 && p <= b.length() && n <= b.length() - p
 }
 
 fn gg_rd_u32(b : FixedArray[Byte], p : Int) -> Int {
@@ -200,51 +205,57 @@ fn gg_rd_scalar(b : FixedArray[Byte], p : Int, t : Int) -> (Int, Int) {
   }
 }
 
-///| Skip a metadata value of the given type, returning the new position
-///| (-1 when the value would run past the buffer).
+///| Skip a metadata value of the given type, returning the new position.
+///| -1 = malformed/unsupported, -2 = buffer ended before the value did.
 fn gg_skip_value(b : FixedArray[Byte], p : Int, t : Int) -> Int {
   match t {
     8 => {
-      if !gg_ok(b, p, 8) { return -1 }
+      if !gg_ok(b, p, 8) { return -2 }
       let n = gg_rd_u64(b, p).to_int()
-      if n < 0 || !gg_ok(b, p + 8, n) { return -1 }
+      if n < 0 { return -1 }
+      if !gg_ok(b, p + 8, n) { return -2 }
       p + 8 + n
     }
     9 => {
-      if !gg_ok(b, p, 12) { return -1 }
+      if !gg_ok(b, p, 12) { return -2 }
       let et = gg_rd_u32(b, p)
       let cnt = gg_rd_u64(b, p + 4).to_int()
+      if cnt < 0 { return -1 }
       let mut q = p + 12
       if et == 8 {
         for _ in 0..<cnt {
-          if !gg_ok(b, q, 8) { return -1 }
+          if !gg_ok(b, q, 8) { return -2 }
           let n = gg_rd_u64(b, q).to_int()
-          if n < 0 || !gg_ok(b, q + 8, n) { return -1 }
+          if n < 0 { return -1 }
+          if !gg_ok(b, q + 8, n) { return -2 }
           q = q + 8 + n
         }
       } else {
         let w = gg_scalar_width(et)
-        if !gg_ok(b, q, w * cnt) { return -1 }
+        if w == 0 { return -1 }
+        if cnt > (b.length() - q) / w { return -2 }
         q = q + w * cnt
       }
       q
     }
     _ => {
       let w = gg_scalar_width(t)
-      if !gg_ok(b, p, w) { return -1 }
+      if w == 0 { return -1 }
+      if !gg_ok(b, p, w) { return -2 }
       p + w
     }
   }
 }
 
 ///| Read an integer array value, returning (values, new_position).
+///| new_position: -1 = malformed, -2 = needs a larger header buffer.
 fn gg_rd_int_array(b : FixedArray[Byte], p : Int) -> (Array[Int], Int) {
-  if !gg_ok(b, p, 12) { return ([], -1) }
+  if !gg_ok(b, p, 12) { return ([], -2) }
   let et = gg_rd_u32(b, p)
   let cnt = gg_rd_u64(b, p + 4).to_int()
   let w = gg_scalar_width(et)
   if w == 0 || cnt < 0 { return ([], -1) }
-  if !gg_ok(b, p + 12, w * cnt) { return ([], -1) }
+  if cnt > (b.length() - (p + 12)) / w { return ([], -2) }
   let vals : Array[Int] = []
   for i in 0..<cnt {
     let (v, _) = gg_rd_scalar(b, p + 12 + i * w, et)
@@ -254,12 +265,13 @@ fn gg_rd_int_array(b : FixedArray[Byte], p : Int) -> (Array[Int], Int) {
 }
 
 ///| Read a boolean array value, returning (values, new_position).
+///| new_position: -1 = not a bool array/malformed, -2 = needs larger buffer.
 fn gg_rd_bool_array(b : FixedArray[Byte], p : Int) -> (Array[Bool], Int) {
-  if !gg_ok(b, p, 12) { return ([], -1) }
+  if !gg_ok(b, p, 12) { return ([], -2) }
   let et = gg_rd_u32(b, p)
   let cnt = gg_rd_u64(b, p + 4).to_int()
   if et != 7 || cnt < 0 { return ([], -1) }
-  if !gg_ok(b, p + 12, cnt) { return ([], -1) }
+  if !gg_ok(b, p + 12, cnt) { return ([], -2) }
   let vals : Array[Bool] = []
   for i in 0..<cnt {
     vals.push(b[p + 12 + i].to_int() != 0)
@@ -267,20 +279,18 @@ fn gg_rd_bool_array(b : FixedArray[Byte], p : Int) -> (Array[Bool], Int) {
   (vals, p + 12 + cnt)
 }
 
-///| Parse the GGUF header and tensor index.
-///| `head_bytes` bounds how much of the file is read; the header of a model
-///| with a tokenizer vocab runs to several MiB, so this must be sized for it.
-pub fn read_gguf_meta(path : String, head_bytes : Int) -> GgufMeta? {
-  let pb = gg_path_bytes(path)
-  let buf = FixedArray::make(head_bytes, b'\x00')
-  let got = @ffi.moonku_read_file_at(pb, path.length(), 0L, buf, head_bytes)
-  if got < 24 { return None }
-  if buf[0] != b'G' || buf[1] != b'G' || buf[2] != b'U' || buf[3] != b'F' { return None }
+fn gg_parse_meta(path : String, buf : FixedArray[Byte])
+  -> Result[GgufMeta, GgufParseFail] {
+  if buf.length() < 24 { return Err(GgufNeedMore) }
+  if buf[0] != b'G' || buf[1] != b'G' || buf[2] != b'U' || buf[3] != b'F' {
+    return Err(GgufBad)
+  }
   let version = gg_rd_u32(buf, 4)
-  if version != 2 && version != 3 { return None }
+  if version != 2 && version != 3 { return Err(GgufBad) }
   let n_tensors = gg_rd_u64(buf, 8).to_int()
   let n_kv = gg_rd_u64(buf, 16).to_int()
-  if n_tensors < 0 || n_kv < 0 { return None }
+  if n_tensors < 0 || n_kv < 0 { return Err(GgufBad) }
+  if n_kv > buf.length() / 12 { return Err(GgufNeedMore) }
   let mut p = 24
   let mut arch = ""
   let kvs : Array[GgufIntKv] = []
@@ -288,18 +298,20 @@ pub fn read_gguf_meta(path : String, head_bytes : Int) -> GgufMeta? {
   let bools : Array[GgufBoolArrayKv] = []
   let int_arrays : Array[GgufIntArrayKv] = []
   for _ in 0..<n_kv {
-    if !gg_ok(buf, p, 8) { return None }
+    if !gg_ok(buf, p, 8) { return Err(GgufNeedMore) }
     let nlen = gg_rd_u64(buf, p).to_int()
-    if nlen < 0 || !gg_ok(buf, p + 8, nlen) { return None }
+    if nlen < 0 { return Err(GgufBad) }
+    if !gg_ok(buf, p + 8, nlen) { return Err(GgufNeedMore) }
     let key = gg_ascii(buf, p + 8, nlen)
     p = p + 8 + nlen
-    if !gg_ok(buf, p, 4) { return None }
+    if !gg_ok(buf, p, 4) { return Err(GgufNeedMore) }
     let vtype = gg_rd_u32(buf, p)
     p = p + 4
     if key == "general.architecture" && vtype == 8 {
-      if !gg_ok(buf, p, 8) { return None }
+      if !gg_ok(buf, p, 8) { return Err(GgufNeedMore) }
       let slen = gg_rd_u64(buf, p).to_int()
-      if slen < 0 || !gg_ok(buf, p + 8, slen) { return None }
+      if slen < 0 { return Err(GgufBad) }
+      if !gg_ok(buf, p + 8, slen) { return Err(GgufNeedMore) }
       arch = gg_ascii(buf, p + 8, slen)
       p = p + 8 + slen
     } else if vtype == 9 {
@@ -307,53 +319,63 @@ pub fn read_gguf_meta(path : String, head_bytes : Int) -> GgufMeta? {
       if bnp >= 0 {
         bools.push({ key: key, values: bvals })
         p = bnp
+      } else if bnp == -2 {
+        return Err(GgufNeedMore)
       } else {
         let (ivals, inp) = gg_rd_int_array(buf, p)
         if inp >= 0 {
           int_arrays.push({ key: key, values: ivals })
           p = inp
+        } else if inp == -2 {
+          return Err(GgufNeedMore)
         } else {
-          p = gg_skip_value(buf, p, vtype)
-          if p < 0 { return None }
+          let np = gg_skip_value(buf, p, vtype)
+          if np == -2 { return Err(GgufNeedMore) }
+          if np < 0 { return Err(GgufBad) }
+          p = np
         }
       }
     } else if vtype == 6 {
-      if !gg_ok(buf, p, 4) { return None }
+      if !gg_ok(buf, p, 4) { return Err(GgufNeedMore) }
       let bits = gg_rd_u32(buf, p)
       floats.push({ key: key, value: Float::reinterpret_from_int(bits) })
       p = p + 4
     } else if vtype == 0 || vtype == 1 || vtype == 2 || vtype == 3 || vtype == 4 ||
               vtype == 5 || vtype == 7 || vtype == 10 || vtype == 11 {
       let (v, np) = gg_rd_scalar(buf, p, vtype)
-      if np < 0 { return None }
+      if np < 0 { return Err(GgufNeedMore) }
       p = np
       kvs.push({ key: key, value: v })
     } else {
-      p = gg_skip_value(buf, p, vtype)
-      if p < 0 { return None }
+      let np = gg_skip_value(buf, p, vtype)
+      if np == -2 { return Err(GgufNeedMore) }
+      if np < 0 { return Err(GgufBad) }
+      p = np
     }
   }
+  if n_tensors > (buf.length() - p) / 24 { return Err(GgufNeedMore) }
   let tensors : Array[GgufTensor] = []
   for _ in 0..<n_tensors {
-    if !gg_ok(buf, p, 8) { return None }
+    if !gg_ok(buf, p, 8) { return Err(GgufNeedMore) }
     let nlen = gg_rd_u64(buf, p).to_int()
-    if nlen < 0 || !gg_ok(buf, p + 8, nlen) { return None }
+    if nlen < 0 { return Err(GgufBad) }
+    if !gg_ok(buf, p + 8, nlen) { return Err(GgufNeedMore) }
     let name = gg_ascii(buf, p + 8, nlen)
     p = p + 8 + nlen
-    if !gg_ok(buf, p, 4) { return None }
+    if !gg_ok(buf, p, 4) { return Err(GgufNeedMore) }
     let nd = gg_rd_u32(buf, p)
     p = p + 4
-    if nd < 0 || nd > 8 { return None }
+    if nd < 0 || nd > 8 { return Err(GgufBad) }
     let dims : Array[Int] = []
     for _ in 0..<nd {
-      if !gg_ok(buf, p, 8) { return None }
+      if !gg_ok(buf, p, 8) { return Err(GgufNeedMore) }
       dims.push(gg_rd_u64(buf, p).to_int())
       p = p + 8
     }
-    if !gg_ok(buf, p, 4) { return None }
+    if !gg_ok(buf, p, 4) { return Err(GgufNeedMore) }
     let ttype = gg_rd_u32(buf, p)
     p = p + 4
-    if !gg_ok(buf, p, 8) { return None }
+    if !gg_ok(buf, p, 8) { return Err(GgufNeedMore) }
     let off = gg_rd_u64(buf, p)
     p = p + 8
     tensors.push({ name: name, dims: dims, ggml_type: ttype, offset: off })
@@ -367,7 +389,7 @@ pub fn read_gguf_meta(path : String, head_bytes : Int) -> GgufMeta? {
     }
   }
   let data_off = (p + align - 1) / align * align
-  Some({
+  Ok({
     path: path,
     arch: arch,
     kv_ints: kvs,
@@ -377,6 +399,46 @@ pub fn read_gguf_meta(path : String, head_bytes : Int) -> GgufMeta? {
     tensors: tensors,
     data_offset: data_off.to_int64(),
   })
+}
+
+///| Parse the GGUF header and tensor index.
+///| `head_bytes` is only the initial read window: a larger header (for example
+///| a huge tokenizer vocabulary) automatically grows the window up to the file
+///| size (capped at 512 MiB) instead of failing at a fixed caller limit.
+pub fn read_gguf_meta(path : String, head_bytes : Int) -> GgufMeta? {
+  let pb = gg_path_bytes(path)
+  let fsz = @ffi.moonku_file_size(pb, path.length())
+  let max_cap = 512 * 1024 * 1024
+  let mut cap = if head_bytes > 0 { head_bytes } else { 16 * 1024 * 1024 }
+  if cap > max_cap { cap = max_cap }
+  while true {
+    if fsz > 0L && fsz < cap.to_int64() { cap = fsz.to_int() }
+    if cap < 24 { return None }
+    let raw = FixedArray::make(cap, b'\x00')
+    let got = @ffi.moonku_read_file_at(pb, path.length(), 0L, raw, cap)
+    if got < 24 { return None }
+    let buf = if got == cap {
+      raw
+    } else {
+      let b = FixedArray::make(got, b'\x00')
+      for i in 0..<got { b[i] = raw[i] }
+      b
+    }
+    match gg_parse_meta(path, buf) {
+      Ok(m) => return Some(m)
+      Err(GgufBad) => return None
+      Err(GgufNeedMore) => {
+        if fsz > 0L && cap.to_int64() >= fsz { return None }
+        let mut next = cap * 2
+        if next <= cap { return None }
+        if next > max_cap { next = max_cap }
+        if fsz > 0L && next.to_int64() > fsz { next = fsz.to_int() }
+        if next <= cap { return None }
+        cap = next
+      }
+    }
+  }
+  None
 }
 
 ///| Layer index encoded in a `blk.N....` tensor name, or -1 when absent.

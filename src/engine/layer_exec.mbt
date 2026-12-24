@@ -85,11 +85,14 @@ pub fn ffn_scratch_alloc(dim : Int, ffn : Int) -> Result[FfnScratch, TransportEr
     Err(e) => Err(e)
     Ok(_) => {
       let mut bytes = 0
+      let owned : Array[UInt64] = []
       let alloc = fn(n : Int) -> Result[UInt64, TransportError] {
         let out = FixedArray::make(1, 0UL)
         if dev_alloc((n.to_int64() * 4L), out) != 0 {
+          for p in owned { ignore(dev_free(p)) }
           Err(Unsupported("ffn scratch alloc failed"))
         } else {
+          owned.push(out[0])
           bytes = bytes + n * 4
           Ok(out[0])
         }

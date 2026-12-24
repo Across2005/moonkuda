@@ -1,0 +1,69 @@
+=== L45 P5 — engine audit follow-up: residual fixes ===
+date: 2026-12-24
+baseline: efdbf7d (L45 P5: audit full engine and harden parsers, GPU cleanup, and HTTP UTF-8)
+host: i7-14650HX / 15.7 GB RAM / RTX 5060 Laptop 8 GB / E: NVMe
+build: native debug (moon build --target native)
+
+--- fixes ---
+1. Full partial-failure cleanup for the four large GPU builders (same
+   wrapper + tracker pattern as muse_dev in 1f7ca39):
+   - src/engine/gemma4_dev.mbt: g4_target_gpu_build -> wrapper +
+     g4_target_gpu_build_inner with G4BuildTrack {stream, staging, plane,
+     scratch_devs, static_devs}. On any Err the tracker frees all scratch and
+     static device buffers, plane_free (releasing its attached reader),
+     pinned staging and the stream. All allocations were already recorded
+     through g4_alloc_f32/g4_upload_*/scratch_devs; the tracked arrays are now
+     owned by the tracker.
+   - src/engine/minicpm5_dev.mbt: m5_target_gpu_build -> wrapper +
+     m5_target_gpu_build_inner with M5BuildTrack {stream, staging, plane, asc,
+     msc, dsc, devs, static_devs}. m5_alloc_zero is shadowed by a tracking
+     closure for every target allocation (kvks/kvvs/activation/batch/logits),
+     hl_alloc records its buffers in devs, and the tracker frees devs,
+     static_devs, all three scratch structs, plane, staging and stream on
+     failure. m5_upload now frees rt.dev if stream_sync fails (also fixes
+     gemma4's g4_upload_named path, which shares m5_upload).
+   - src/engine/dspark_dev.mbt: m5_dspark_gpu_build -> wrapper +
+     m5_dspark_gpu_build_inner with DSparkBuildTrack {target, staging, dasc,
+     mvec_pin, draft_devs, devs}. The tracker frees draft/target device
+     buffers, dasc scratch, mvec_pin, staging and finally m5_target_free(target)
+     on any failure; the target itself is registered immediately after build.
+   - src/engine/nanbeige_dev.mbt: nb_dev_build -> wrapper +
+     nb_dev_build_inner with NbBuildTrack {stream, reader, asc, ffn_sc, lm_sc,
+     devs}. nb_alloc is shadowed by a tracking closure; the tracker releases
+     all device buffers, the three scratch structs, the SliceReader and the
+     stream on any failure.
+   - src/engine/layer_exec.mbt: ffn_scratch_alloc also frees partial
+     allocations on failure (same root cause as the 8 helpers fixed in
+     efdbf7d).
+2. src/engine/nanbeige_dev.mbt: nb_dev_generate calls nb_dev_reset(f) after
+   validating prompt/max_new, so reusing a context starts from pos=0 with
+   clean KV/scores instead of depending on callers to reset explicitly.
+3. src/engine/plane_dev.mbt: slot-ring eviction loop now handles legacy
+   dev_alloc entries mixed into a ring-backed plane: it releases the legacy
+   device buffer and keeps taking LRU victims until a ring-backed slot is
+   found (previously returned "evicted entry has no ring slot" after removing
+   and leaking the legacy entry).
+4. src/server.mbt: handle_connection now reads until the complete header and
+   Content-Length body arrive (chunked 64 KiB recv + copy into a 4 MiB buffer),
+   parsing Content-Length case-insensitively; split/oversized bodies get 400 or
+   413 instead of silent truncation. Helpers: SRV_MAX_REQUEST_BYTES=4 MiB,
+   srv_find_header_end, srv_content_length. parse_request receives the exact
+   request length.
+5. src/engine/gguf.mbt: read_gguf_meta now treats head_bytes as an initial
+   window and grows it automatically (doubling, capped at file size / 512 MiB)
+   when the parser reports a truncated header (gg_skip_value / array readers
+   distinguish malformed vs need-more; gg_ok uses overflow-safe bounds;
+   n_kv/n_tensors are bounded by the buffer before looping). Existing callers
+   keep their 16/64 MiB hints but no longer impose a hard header limit;
+   general.alignment handling and sorted layer lists are unchanged.
+
+--- gates (after follow-up fixes) ---
+command: moon check --target native --deny-warn
+exit=0 (0 errors; only the pre-existing blackbox-test package warning)
+command: moon build --target native
+exit=0 (src.exe produced)
+command: moon test --target native --no-parallelize
+Total tests: 176, passed: 176, failed: 0
+command: python tools/check_l42_rules.py
+L42 RULES: scanned 118 source files / 41319 lines, field-guard files=12, violations=0
+L42 RULES: PASS

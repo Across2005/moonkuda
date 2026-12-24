@@ -251,6 +251,24 @@ fn nb_role_names() -> Array[String] {
   ]
 }
 
+priv struct NbBuildTrack {
+  mut stream : UInt64
+  mut reader : SliceReader?
+  mut asc : AttnScratch?
+  mut ffn_sc : FfnScratch?
+  mut lm_sc : LmHeadScratch?
+  devs : Array[UInt64]
+}
+
+fn nb_build_track_free(t : NbBuildTrack) -> Unit {
+  for d in t.devs { ignore(dev_free(d)) }
+  match t.asc { Some(s) => attn_scratch_free(s); None => () }
+  match t.ffn_sc { Some(s) => ffn_scratch_free(s); None => () }
+  match t.lm_sc { Some(s) => lmhead_scratch_free(s); None => () }
+  match t.reader { Some(r) => slice_reader_close(r); None => () }
+  if t.stream != 0UL { ignore(stream_destroy(t.stream)) }
+}
+
 ///| Build the Nanbeige device runner from a Q8_0 GGUF.
 ///| `resident_override`: -1 = auto from free VRAM; >=0 forces that many
 ///| resident physical layers (and streams the rest through NVMe).
@@ -269,6 +287,33 @@ pub fn nb_dev_build(
   seq_cap : Int,
   resident_override : Int,
 ) -> Result[NbDev, TransportError] {
+  let tr : NbBuildTrack = {
+    stream: 0UL, reader: None, asc: None, ffn_sc: None, lm_sc: None, devs: [],
+  }
+  match nb_dev_build_inner(path, dim, ffn, head_dim, n_heads, n_kv, layers,
+                           loops, vocab, eps, rope_theta, seq_cap,
+                           resident_override, tr) {
+    Ok(v) => Ok(v)
+    Err(e) => { nb_build_track_free(tr); Err(e) }
+  }
+}
+
+fn nb_dev_build_inner(
+  path : String,
+  dim : Int,
+  ffn : Int,
+  head_dim : Int,
+  n_heads : Int,
+  n_kv : Int,
+  layers : Int,
+  loops : Int,
+  vocab : Int,
+  eps : Float,
+  rope_theta : Float,
+  seq_cap : Int,
+  resident_override : Int,
+  tr : NbBuildTrack,
+) -> Result[NbDev, TransportError] {
   if seq_cap <= 0 || layers <= 0 || loops <= 0 {
     return Err(Unsupported("nanbeige invalid geometry"))
   }
@@ -276,11 +321,19 @@ pub fn nb_dev_build(
     Err(e) => return Err(e)
     Ok(_) => ()
   }
+  let base_nb_alloc = nb_alloc
+  let nb_alloc = fn(bytes : Int64) -> Result[UInt64, TransportError] {
+    match base_nb_alloc(bytes) {
+      Ok(p) => { tr.devs.push(p); Ok(p) }
+      Err(e) => Err(e)
+    }
+  }
   let st = FixedArray::make(1, 0UL)
   let stream = match stream_create(st) {
     Ok(s) => s
     Err(e) => return Err(e)
   }
+  tr.stream = stream
   let m = match read_gguf_meta(path, 16 * 1024 * 1024) {
     Some(m) => m
     None => return Err(Unsupported("nanbeige cannot read GGUF metadata"))
@@ -355,10 +408,13 @@ pub fn nb_dev_build(
   let asc = match attn_scratch_alloc(dim, q_dim, kv_dim, seq_cap, n_heads, seq_cap) {
     Ok(s) => s; Err(e) => return Err(e)
   }
+  tr.asc = Some(asc)
   let ffn_sc = match ffn_scratch_alloc(dim, ffn) { Ok(s) => s; Err(e) => return Err(e) }
+  tr.ffn_sc = Some(ffn_sc)
   let lm_sc = match lmhead_scratch_alloc_dim(vocab, dim) {
     Ok(s) => s; Err(e) => return Err(e)
   }
+  tr.lm_sc = Some(lm_sc)
   let mut alloc : Int64 = 0L
   alloc = alloc + asc.bytes.to_int64() + ffn_sc.bytes.to_int64() + lm_sc.bytes.to_int64()
   // scores/probs start zero: softmax writes only 0..seq, weighted sum reads
@@ -449,6 +505,7 @@ pub fn nb_dev_build(
       Err(e) => return Err(Unsupported("nanbeige slice reader: " + storage_error_string(e)))
     }
     reader_opt = Some(rd)
+    tr.reader = Some(rd)
   }
   let resident_bufs : Array[UInt64] = []
   for layer in 0..<resident {
@@ -628,6 +685,7 @@ pub fn nb_dev_generate(f : NbDev, prompt : Array[Int], max_new : Int)
   if prompt.length() + max_new - 1 > f.seq_cap {
     return Err(Unsupported("nanbeige prompt+max_new exceeds seq_cap"))
   }
+  nb_dev_reset(f)
   let mut tok = -1
   for t in prompt {
     match nb_forward_token(f, t) {

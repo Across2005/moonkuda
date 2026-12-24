@@ -241,6 +241,7 @@ fn m5_upload(m : GgufMeta, name : String, stream : UInt64, staging : UInt64,
     Err(e) => return Err(e)
   }
   if stream_sync(stream) != 0 {
+    ignore(dev_free(rt.dev))
     return Err(Unsupported("tier0 upload sync failed: " + name))
   }
   devs.push(rt.dev)
@@ -561,9 +562,44 @@ fn m5_layer_dev(f : M5TargetDev, lw : M5LayerDev, h_dev : UInt64,
   Ok(())
 }
 
+priv struct M5BuildTrack {
+  mut stream : UInt64
+  mut staging : UInt64
+  mut plane : WeightPlane?
+  mut asc : M5AttnScratch?
+  mut msc : MoeScratch?
+  mut dsc : HyDenseScratch?
+  devs : Array[UInt64]
+  static_devs : Array[UInt64]
+}
+
+fn m5_build_track_free(t : M5BuildTrack) -> Unit {
+  for d in t.devs { ignore(dev_free(d)) }
+  for d in t.static_devs { ignore(dev_free(d)) }
+  match t.asc { Some(s) => m5_attn_scratch_free(s); None => () }
+  match t.msc { Some(s) => moe_scratch_free(s); None => () }
+  match t.dsc { Some(s) => hy_dense_scratch_free(s); None => () }
+  match t.plane { Some(p) => plane_free(p); None => () }
+  if t.staging != 0UL { ignore(pinned_release(t.staging)) }
+  if t.stream != 0UL { ignore(stream_destroy(t.stream)) }
+}
+
 ///| Build the MiniCPM5 GPU target context from GGUF metadata/path.
 pub fn m5_target_gpu_build(gguf_path : String, kv_cap : Int,
                            capture_layers : Array[Int])
+  -> Result[M5TargetDev, TransportError] {
+  let tr : M5BuildTrack = {
+    stream: 0UL, staging: 0UL, plane: None, asc: None, msc: None, dsc: None,
+    devs: [], static_devs: [],
+  }
+  match m5_target_gpu_build_inner(gguf_path, kv_cap, capture_layers, tr) {
+    Ok(v) => Ok(v)
+    Err(e) => { m5_build_track_free(tr); Err(e) }
+  }
+}
+
+fn m5_target_gpu_build_inner(gguf_path : String, kv_cap : Int,
+                             capture_layers : Array[Int], tr : M5BuildTrack)
   -> Result[M5TargetDev, TransportError] {
   match transport_init() {
     Err(e) => Err(e)
@@ -600,6 +636,7 @@ pub fn m5_target_gpu_build(gguf_path : String, kv_cap : Int,
         Ok(s) => s
         Err(e) => return Err(e)
       }
+      tr.stream = stream
       let kn = match m5_load_kernels() { Ok(x)=>x; Err(e)=>return Err(e) }
       let q_dim = nh * hd
       let kv_dim = nkv * hd
@@ -610,17 +647,29 @@ pub fn m5_target_gpu_build(gguf_path : String, kv_cap : Int,
         Ok(x) => x
         Err(e) => return Err(e)
       }
+      tr.staging = staging
       let asc = match m5_attn_scratch_alloc(dim, q_dim, kv_dim, nh, kv_cap, half) {
         Ok(x)=>x; Err(e)=>return Err(e)
       }
+      tr.asc = Some(asc)
       match hy_upload_rope_tables(asc.cos_tab, asc.sin_tab, theta, half, kv_cap, stream) {
         Ok(_) => ()
         Err(e) => return Err(e)
       }
       let msc = match moe_scratch_alloc(dim, fe, n_exp) { Ok(x)=>x; Err(e)=>return Err(e) }
+      tr.msc = Some(msc)
       let dsc = match hy_dense_scratch_alloc(dim, ff) { Ok(x)=>x; Err(e)=>return Err(e) }
+      tr.dsc = Some(dsc)
       let plane = plane_new64(1900000000L, 300000000L)
-      let static_devs : Array[UInt64] = []
+      tr.plane = Some(plane)
+      let static_devs = tr.static_devs
+      let base_alloc_zero = m5_alloc_zero
+      let m5_alloc_zero = fn(n : Int, s : UInt64) -> Result[UInt64, TransportError] {
+        match base_alloc_zero(n, s) {
+          Ok(p) => { tr.devs.push(p); Ok(p) }
+          Err(e) => Err(e)
+        }
+      }
       let output = match m5_upload(m, "output.weight", stream, staging,
                                    staging_bytes, static_devs) {
         Ok(x)=>x; Err(e)=>return Err(e)
@@ -750,7 +799,10 @@ pub fn m5_target_gpu_build(gguf_path : String, kv_cap : Int,
         let out = FixedArray::make(1, 0UL)
         if dev_alloc((n.to_int64() * 4L), out) != 0 {
           Err(Unsupported("m5 lmhead scratch alloc failed"))
-        } else { Ok(out[0]) }
+        } else {
+          tr.devs.push(out[0])
+          Ok(out[0])
+        }
       }
       let logits = match hl_alloc(vocab) { Ok(x)=>x; Err(e)=>return Err(e) }
       let hl_v1 = match hl_alloc(vocab) { Ok(x)=>x; Err(e)=>return Err(e) }
@@ -759,6 +811,7 @@ pub fn m5_target_gpu_build(gguf_path : String, kv_cap : Int,
       let hl_i2 = match hl_alloc(1024) { Ok(x)=>x; Err(e)=>return Err(e) }
       let hl_result = match hl_alloc(1) { Ok(x)=>x; Err(e)=>return Err(e) }
       ignore(pinned_release(staging))
+      tr.staging = 0UL
       // 256 pinned slots cover the largest per-layer expert union (~237
       // slices at B=8) so a layer can be prefetched without mid-layer sync;
       // 4 reader workers overlap NVMe/page-cache reads with compute.

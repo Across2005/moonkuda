@@ -504,28 +504,35 @@ pub fn plane_fetch_expert(p : WeightPlane, path : String, key : String,
       match ring.free.pop() {
         Some(i) => slot_idx = i
         None => {
-          let (victim, eo) = plane_take_tier1_victim(p)
-          let vdev = match eo { Some(e) => e.dev; None => 0UL }
-          if victim == "" {
-            return Err(Unsupported("slot ring full with no tier1 entry"))
-          }
-          match eo {
-            Some(e) => {
-              p.tier1_bytes = p.tier1_bytes - e.bytes.to_int64()
-              p.evictions = p.evictions + 1
-              p.evict_bytes = p.evict_bytes + e.bytes.to_int64()
-            }
-            None => ()
-          }
-          let victim_dev = vdev
-          for i in 0..<ring.slots.length() {
-            if ring.slots[i] == victim_dev {
-              slot_idx = i
-              break
+          while slot_idx < 0 {
+            let (victim, eo) = plane_take_tier1_victim(p)
+            if victim == "" { break }
+            match eo {
+              Some(e) => {
+                p.tier1_bytes = p.tier1_bytes - e.bytes.to_int64()
+                p.evictions = p.evictions + 1
+                p.evict_bytes = p.evict_bytes + e.bytes.to_int64()
+                let mut found = -1
+                for i in 0..<ring.slots.length() {
+                  if ring.slots[i] == e.dev {
+                    found = i
+                    break
+                  }
+                }
+                if found >= 0 {
+                  slot_idx = found
+                } else if e.dev != 0UL {
+                  // Legacy dev_alloc entry mixed into a ring plane: free it
+                  // and keep looking for a ring-backed victim instead of
+                  // leaking its buffer behind an error.
+                  ignore(dev_free(e.dev))
+                }
+              }
+              None => ()
             }
           }
           if slot_idx < 0 {
-            return Err(Unsupported("evicted entry has no ring slot"))
+            return Err(Unsupported("slot ring full with no evictable ring slot"))
           }
         }
       }

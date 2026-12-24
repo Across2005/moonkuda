@@ -1003,7 +1003,35 @@ fn g4_layer_dev(f : G4TargetDev, lw : G4LayerDev, cur_in : UInt64,
 }
 
 ///| Build a Gemma4 GPU context from a GGUF path.
+priv struct G4BuildTrack {
+  mut stream : UInt64
+  mut staging : UInt64
+  mut plane : WeightPlane?
+  scratch_devs : Array[UInt64]
+  static_devs : Array[UInt64]
+}
+
+fn g4_build_track_free(t : G4BuildTrack) -> Unit {
+  for d in t.scratch_devs { ignore(dev_free(d)) }
+  for d in t.static_devs { ignore(dev_free(d)) }
+  match t.plane { Some(p) => plane_free(p); None => () }
+  if t.staging != 0UL { ignore(pinned_release(t.staging)) }
+  if t.stream != 0UL { ignore(stream_destroy(t.stream)) }
+}
+
 pub fn g4_target_gpu_build(gguf_path : String, kv_cap : Int)
+  -> Result[G4TargetDev, TransportError] {
+  let tr : G4BuildTrack = {
+    stream: 0UL, staging: 0UL, plane: None, scratch_devs: [], static_devs: [],
+  }
+  match g4_target_gpu_build_inner(gguf_path, kv_cap, tr) {
+    Ok(v) => Ok(v)
+    Err(e) => { g4_build_track_free(tr); Err(e) }
+  }
+}
+
+fn g4_target_gpu_build_inner(gguf_path : String, kv_cap : Int,
+                             tr : G4BuildTrack)
   -> Result[G4TargetDev, TransportError] {
   match transport_init() {
     Err(e) => Err(e)
@@ -1106,13 +1134,15 @@ pub fn g4_target_gpu_build(gguf_path : String, kv_cap : Int)
       let stream = match stream_create(FixedArray::make(1, 0UL)) {
         Ok(s) => s; Err(e) => return Err(e)
       }
+      tr.stream = stream
       let kn = match g4_load_kernels() { Ok(k) => k; Err(e) => return Err(e) }
       let staging_bytes = 33554432 // 32 MiB
       let staging = match pinned_alloc(staging_bytes.to_int64(), 0U,
                                         FixedArray::make(1, 0UL)) {
         Ok(x) => x; Err(e) => return Err(e)
       }
-      let scratch_devs : Array[UInt64] = []
+      tr.staging = staging
+      let scratch_devs = tr.scratch_devs
       let sc = match g4_scratch_alloc(dim, ff, fe, n_exp, nh_max, kv_cap,
                                         q_dim_max, kv_dim_max, scratch_devs) {
         Ok(x) => x; Err(e) => return Err(e)
@@ -1234,7 +1264,7 @@ pub fn g4_target_gpu_build(gguf_path : String, kv_cap : Int)
         Ok(v) => v; Err(e) => return Err(e)
       }
       // Tier 0 static weights
-      let static_devs : Array[UInt64] = []
+      let static_devs = tr.static_devs
       let (token_embd, token_embd_t) = match g4_upload_chunked(
           m, token_t, stream, staging, staging_bytes, static_devs) {
         Ok(v) => v; Err(e) => return Err(e)
@@ -1459,9 +1489,11 @@ pub fn g4_target_gpu_build(gguf_path : String, kv_cap : Int)
         }
       }
       ignore(pinned_release(staging))
+      tr.staging = 0UL
       let slot_b0 = (max_slice + 65535) / 65536 * 65536
       let slot_b = if slot_b0 < 131072 { 131072 } else { slot_b0 }
       let plane = plane_new64(1900000000L, 300000000L)
+      tr.plane = Some(plane)
       ignore(plane_attach_reader_n(plane, gguf_path, 64, slot_b, 4))
       let gf = FixedArray::make(1, 0UL)
       let gt = FixedArray::make(1, 0UL)

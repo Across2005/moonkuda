@@ -272,6 +272,13 @@
 
 ### P5 — 跨模型推广与发布基线
 
+- **Muse-Glimmer 1.5 30B Coder393 EfficientThink 稠密文本 GPU 首版已落地（2026-12-24）**：
+  - 新增 `src/engine/muse_ptx.mbt`（interleaved/NORM RoPE、KV write、attention sigmoid gate）、`src/engine/muse_dev.mbt`（52 层稠密 runner：39 SWA window=2048 + RoPE、13 full NoPE，GQA 32/2×128，centered RMSNorm pre 1e-5 / post 1e-8，SwiGLU，Q4_K/Q5_K/Q6_K/Q8_0/F32 融合 GEMV，Q6_K LM head + 三段设备 argmax）、`src/muse_gpu.mbt` 与 `src/main.mbt` 的 `muse`/`musegpu` 子命令（`moonkuda muse <gguf> <ids> [max_new] [resident_layers]`，`MUSE_KV_CAP`/`MUSE_RESIDENT` 可覆盖）。
+  - 权重按层连续 span 读取（Q4_LynnStyle layer_span=329,366,528 B）；8 GB RTX 5060 Laptop 默认 16/52 层常驻 + 36 层经 SliceReader 双槽预取流式（alloc≈6.36 GB；`resident=0` 全 52 层流式同样可跑，alloc≈1.44 GB）。每 forward 流式读取约 10.9 GB，native debug 约 10 s/forward（单 token 串行 prefill/decode）。
+  - 验证：`The capital of France is`（BOS+[954,7963,323,11698,373]）max_new=4 → `[13796,26,589,7963]` = ` Paris. The capital`；max_new=12 连续生成连贯（12 token `gen_ms=167,781`）；`2 + 2 =` → `[220,32,198,30,584,220]` = ` 4\n2 + `；`resident=0` 与默认驻留规划输出逐 token 一致。独立 Python GGUF 参考前向（llama.cpp fork gguf-py 反量化 + transformers MuseGlimmer 数学）首 token `ARGMAX 13796`（top-5：13796/33241/38/262/24420，raw logits 136.20/88.86/87.57/87.55/86.78；415.6 s CPU）与 GPU 输出一致。
+  - 边界：未接入 mmproj 视觉塔与 DFlash-2 草稿；尚无批量 prefill/FlashAttention/paged KV；>2048 token 的 SWA 窗口边界仅代码审查未实跑；`logit_scale` 与 tanh softcap 对贪心 argmax 单调故设备侧省略；尚未接入 selfcheck C1–C5。
+  - 验收：`moon check --target native --deny-warn`、`moon build --target native` 通过；`moon test --target native --no-parallelize` 176/176；`tools/check_l42_rules.py` PASS（118 源文件 / 40,193 行，0 违规）。
+  - 证据：`docs/evidence/l45-p5-muse-glimmer-gpu-2026-12-24.log`。
 - 把 batch prefill/GEMM/FlashAttention/paged KV 接口抽象到 `engine` 层，接入 qwen4exp / MiniCPM5 / Nanbeige（按各自架构逐步启用，先由引擎现有回归/自检确认再默认）；
 - 更新 README 性能表与 `docs/runtime-model-sizes.md`；release 构建基线；双端（origin/gitlink）同步。
 - 证据：`docs/evidence/l45-p5-cross-model-2026-12-21.log`。

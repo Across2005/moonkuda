@@ -531,6 +531,18 @@ fn main {
     }
     return
   }
+  if cmd == "muse" || cmd == "musegpu" {
+    let path = if args.length() > 2 { args[2] } else { "" }
+    let ids = if args.length() > 3 { m5_parse_ids(args[3]) } else { [] }
+    let maxnew = if args.length() > 4 { parse_int_arg(args[4]) } else { 4 }
+    let resident = if args.length() > 5 { parse_int_arg(args[5]) } else { -1 }
+    if path.length() == 0 || ids.length() == 0 {
+      println("MUSE: usage: moonkuda muse <model.gguf> <id1,id2,...> [max_new_tokens] [resident_layers]")
+    } else {
+      ignore(run_muse_gpu(path, ids, maxnew, resident))
+    }
+    return
+  }
   if cmd == "m5dspark" {
     let tg = if args.length() > 2 { args[2] } else { "" }
     let dg = if args.length() > 3 { args[3] } else { "" }

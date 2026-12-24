@@ -1,0 +1,120 @@
+=== L45 P5 — Muse-Glimmer 1.5 30B Coder393 EfficientThink Q4_LynnStyle GPU path (first slice) ===
+date: 2026-12-24
+baseline: 9541d98 (docs: refresh README with L45 status and add English README)
+host: i7-14650HX / 15.7 GB RAM / RTX 5060 Laptop 8 GB / E: NVMe
+build: native debug (moon build --target native)
+model: Muse-Glimmer-1.5-30B-Coder393-EfficientThink-Q4_LynnStyle.gguf
+  17,896,096,224 B (17.90 GB), 731 tensors, general.architecture=muse-glimmer
+  quant mix: Q4_K 176 / Q5_K 73 / Q6_K 65 / Q8_0 104 / F32 313
+  (all covered by existing fused GEMV kernels)
+
+--- implementation ---
+- new src/engine/muse_ptx.mbt:
+  * PTX_MUSE_ROPE_INTERLEAVED (muse_rope_interleaved): ggml NORM / interleaved
+    adjacent-pair RoPE, grid=n_heads, block=half. Row pos of the cos/sin table
+    holds half entries theta_p = pos * 500000^(-2p/128); applied to Q and K on
+    the 39 SWA layers only (the 13 full layers are NoPE).
+  * PTX_MUSE_KV_WRITE (muse_kv_write): K/V write into [kv_head][cap][hd] F32,
+    grid=n_kv, block=hd.
+  * PTX_MUSE_GATE_MUL (muse_gate_mul): out = attn * sigmoid(gate).
+- new src/engine/muse_dev.mbt:
+  * MuseDev: 52-layer dense text decoder (dim=6656, ffn=19968, GQA 32/2x128,
+    vocab=202048, 39 SWA window=2048 + 13 full NoPE).
+  * Weight path: each layer is one contiguous GGUF span over 14 tensors
+    (attn_norm, attn_gate, attn_q/k/v, attn_q_norm, attn_k_norm, attn_output,
+    post_attention_norm, ffn_norm, ffn_gate/up/down, post_ffw_norm); per-tensor
+    ggml type is read from the tensor header, so Q4_K/Q5_K/Q6_K/Q8_0/F32 run
+    through the existing fused GEMV kernels (Q5_K loaded directly from
+    PTX_GEMV_Q5K because ptx_for_fused does not select it).
+  * Resident/streaming plan: LM head Q6_K, output_norm and a ones vector stay
+    resident; layer spans are packed into VRAM while they fit, remaining
+    layers stream through slice_reader_open(path, 2, max_span, 2) into one
+    reusable stream_buf; MUSE_RESIDENT=<n> or the 5th CLI argument overrides
+    the planner.
+  * Math order: embedding row dequant -> weightless RMSNorm (ones, eps=1e-5)
+    -> per layer [attn_norm (eps=1e-5) -> Q/K/V + gate from xnorm -> per-head
+    QK RMSNorm (GGUF attn_q_norm carries 3.87, attn_k_norm 1) -> SWA RoPE ->
+    KV write -> attn_g4_v (scale=1/sqrt(128), SWA start=seq-window) ->
+    sigmoid gate -> attn_output -> post_attention_norm (eps=1e-8) + residual
+    -> ffn_norm -> SwiGLU(gate/up) -> ffn_down -> post_ffw_norm (eps=1e-8)
+    + residual] -> final RMSNorm(output_norm, eps=1e-5) -> Q6_K LM head ->
+    three-stage device argmax. output logit_scale (0.196116...) and tanh
+    softcap (20.0) are monotonic and do not change the greedy argmax.
+  * Fix found before the first successful run: the initial embedding RMSNorm
+    result must be the residual input of layer 0; the first draft computed it
+    into xnorm but still fed the raw embedding into layer 0.
+- new src/muse_gpu.mbt: run_muse_gpu wrapper (MUSE_KV_CAP / MUSE_RESIDENT env;
+  prints MUSE BUILD / MUSE INFO / MUSE TOKENS / MUSE TIMING / MUSE STATS).
+- src/main.mbt: `muse` / `musegpu` subcommand
+  `moonkuda muse <model.gguf> <id1,id2,...> [max_new_tokens] [resident_layers]`.
+
+--- resource plan (8 GB RTX 5060 Laptop, native debug) ---
+MUSE BUILD: layers=52 resident=16 streamed=36 layer_span_mb=329.366528
+  dim=6656 heads=32/2x128 ffn=19968 vocab=202048 seq_cap=64
+  free_gb=6.269435904 alloc_gb=6.359036932
+MUSE INFO: layer_span=329366528 alloc_bytes=6359036932
+- Q4_LynnStyle layer span 329,366,528 B (~314 MiB); 16 resident layers +
+  LM head Q6_K (about 1.1 GB) + activations/KV use 6.36 GB; 36 layers stream
+  from E: NVMe per token through two pinned reader slots (2 x 329 MiB pinned).
+- KV cache is F32 [layer][kv_head][seq_cap][hd] for K and V; seq_cap=64
+  default (~6.8 MB total; negligible vs LM head/layers).
+- Per forward on the resident=16 plan, 36 streamed layers read ~10.94 GB
+  (324 reads over 9 forwards = 98,447,523,840 B), ~10 s/forward.
+
+--- verification ---
+1) prompt "The capital of France is" = BOS + [954,7963,323,11698,373],
+   max_new=4:
+   MUSE TOKENS: [13796, 26, 589, 7963]
+   decode: " Paris. The capital"
+   MUSE TIMING: build_ms=7594 gen_ms=89625 tokens=4
+   MUSE STATS: streamed_reads=324 bytes_read=98447523840 resident_hits=144
+2) same prompt max_new=12:
+   MUSE TOKENS: [13796, 26, 589, 7963, 323, 11698, 373, 13796, 26, 589,
+                 7963, 323]
+   decode: " Paris. The capital of France is Paris. The capital"
+   MUSE TIMING: build_ms=5438 gen_ms=167781 tokens=12
+   MUSE STATS: streamed_reads=612 bytes_read=185956433920 resident_hits=272
+3) arithmetic prompt "2 + 2 =" = BOS + [30,584,220,30,319], max_new=6:
+   MUSE TOKENS: [220, 32, 198, 30, 584, 220]
+   decode: " 4\n2 + "
+   MUSE TIMING: build_ms=6109 gen_ms=116594 tokens=6
+   MUSE STATS: streamed_reads=396 bytes_read=120324751360 resident_hits=176
+4) full-streaming consistency (resident=0, all 52 layers streamed):
+   prompt as (1), max_new=4:
+   MUSE TOKENS: [13796, 26, 589, 7963]  (identical to resident=16 plan)
+   MUSE TIMING: build_ms=1313 gen_ms=135140 tokens=4
+   MUSE STATS: resident=0/52 streamed=52 streamed_reads=468
+               bytes_read=142696599552 resident_hits=0
+   MUSE BUILD: alloc_gb=1.442472964
+5) independent Python GGUF reference (scratch/muse_ref.py, not shipped):
+   - reads the same Q4_LynnStyle GGUF with the llama.cpp fork's gguf-py
+     (gguf.dequantize) and implements the transformers MuseGlimmer forward
+     math (weightless embedding RMSNorm, centered RMSNorm weights with pre
+     eps 1e-5 / post eps 1e-8, QK norm weight 3.87, interleaved NORM RoPE on
+     SWA layers only, causal GQA 16:1 scale 1/sqrt(128), sigmoid attention
+     gate, SwiGLU, untied Q6_K LM head, chunked argmax) for the 6-token
+     prompt (1) as a batched prefill.
+   - result: TOP id=13796 raw=136.198700 scaled_softcap=17.411928;
+     second 33241 (88.860779), third 38 (87.574020), fourth 262 (87.553528),
+     fifth 24420 (86.776848); ARGMAX 13796 in 415.6 s (CPU).
+   - matches the MoonKUDA GPU argmax and the 4-token generated sequence
+     token-for-token.
+
+--- limitations / next ---
+- Single-token prefill/decode (one forward per prompt token); no batch
+  prefill, FlashAttention or paged KV yet. With 8 GB VRAM the 16/52 resident
+  plan streams 36 layers (~10.9 GB) per forward, ~10 s/token in native debug.
+- Text decoder only: frozen vision tower (mmproj-*BF16.gguf) and DFlash-2
+  draft GGUF are not integrated; the CLI accepts token ids (the tokenizer is
+  in the GGUF metadata, tokenizer.json is not embedded).
+- SWA window (>2048 positions) boundary is code-reviewed only; a long-context
+  run was not executed because streaming 2049 tokens would take hours on this
+  host.
+- logit_scale and tanh softcap are skipped in the device argmax (monotonic).
+- selfcheck C1-C5 integration for muse-glimmer is not added yet.
+
+--- gates ---
+moon check --target native --deny-warn: exit=0
+moon build --target native: exit=0
+moon test --target native --no-parallelize: exit=0, Total tests: 176, passed: 176, failed: 0
+tools/check_l42_rules.py: PASS (118 source files / 40,193 lines, violations=0)

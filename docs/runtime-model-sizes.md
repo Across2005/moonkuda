@@ -34,6 +34,7 @@
 | Qwen4-35B-A3B | `models/moe/qwen4-35b-a3b-iq1s-00001-of-00002.gguf` + `...-00002-of-00002.gguf` | 9,752,076,384 B + 11,520,258,240 B = 21,272,334,624 B（约 21.27 GB / 19.81 GiB；文档旧口径约 20.5 GB） | GGUF，unsloth UD-IQ1_S 动态混合：IQ1_S / IQ1_M / IQ2_XXS / IQ2_XS / Q4_K / Q5_K / Q8_0 / IQ4_NL / BF16 等 |
 | Gemma-4-26B-A4B-it-QAT | `E:/model/bionic/lmstudio-community/gemma-4-26B-A4B-it-QAT-GGUF/gemma-4-26B-A4B-it-QAT-Q4_0.gguf` | 14,439,363,264 B（14.44 GB / 13.45 GiB） | GGUF，QAT Q4_0：Q4_0 13.77 GB、Q6_K 0.61 GB、F32 0.05 GB |
 | MedGemma-2-26B-A4B-it Q4_K_M | `E:/A3.8/model_downloads/medgemma-2-26B-A4B-it-Q4_K_M.gguf` | 16,392,451,136 B（16.39 GB / 15.27 GiB） | GGUF，混合精度：Q8_0 206 张量、Q4_K 30（expert gate_up）、Q5_0 30（expert down）、F32 392 |
+| Muse-Glimmer 1.5 30B Coder393 EfficientThink | `E:/A3.8/model_downloads/Muse-Glimmer-1.5-30B-Coder393-EfficientThink/GGUF/Muse-Glimmer-1.5-30B-Coder393-EfficientThink-Q4_LynnStyle.gguf` | 17,896,096,224 B（17.90 GB / 16.67 GiB） | GGUF，Q4_LynnStyle 混合：Q4_K 176 / Q5_K 73 / Q6_K 65 / Q8_0 104 / F32 313 张量（共 731 = 52 层 × 14 + token_embd/output_norm/output） |
 | Nanbeige4.3-3B | `models/candidates/Nanbeige4.3-3B/nanbeige43-3b-full.bin` | 16,679,202,816 B（16.68 GB / 15.53 GiB） | MKW1 v2 **F32 快照**（不量化） |
 | Qwen3.8-0.8B 快照 | `docs/evidence/moonkuda/weights/qwen08b-full.bin` | 3,009,588,950 B（3.01 GB） | MKW1 F32 快照 |
 | Qwen3.5-2B 快照 | `docs/evidence/moonkuda/weights/qwen2b-full.bin` | 7,527,319,259 B（7.53 GB） | MKW1 F32 快照 |
@@ -47,6 +48,7 @@
 | `qwen4exp` Qwen4-35B-A3B | Tier0 1.464 GB（token 无关 raw ≈1.71 GB）；SSM delta 状态 30 层 × 2 MiB = 60 MiB | 活跃专家 ≈0.25 GB/token raw | token 无关切片常驻后，每 token 只流式取专家；算力等价 F32 计算量不是真实显存流量 |
 | `gemma4` 26B-A4B | Tier0 静态 1,577,172,088 B（≈1.47 GiB：token_embd Q6_K 605,552,640 B + 其余常驻 971,619,448 B）；KV F32 450,560 B/position（kv_cap=64 约 27.5 MiB）；`g4gpu` 专家 Tier1 上限 5.2 GB（本机实际 4.71 GB） | 每 token 活跃专家 30×8×(2,230,272+1,115,136) = 802,897,920 B（≈766 MiB）；Tier1 命中率决定 NVMe 流量 | 权重文件 14.44 GB；QAT Q4_0；25 SWA + 5 full 层；debug 约 270–310 ms/forward；`G4GPU MODEL: gemma4-qat-q4_0` |
 | `gemma4` MedGemma 2 26B-A4B Q4_K_M | Tier0 静态 2,578,676,856 B（≈2.40 GiB：token_embd Q8_0 784,334,848 B + 其余 1,794,342,008 B）；KV F32 450,560 B/position（kv_cap=64 约 27.5 MiB）；Tier1 实测 3,727,687,680 B；reader 64 槽×2,293,760 B | 每 token 活跃专家 30×8×(2,230,272+1,362,944) = 862,371,840 B（≈822 MiB）；32-token 运行 hits1=14254 / misses=3506 / evictions=1431 | 权重文件 16.39 GB；Q8_0/Q4_K/Q5_0 混合；32-token 7.63 s（37 forward，约 206 ms/forward，4.2 tok/s）；前缀与 llama.cpp oracle 一致；`G4GPU MODEL: medgemma-2-26b-a4b-q4_k_m` |
+| Muse-Glimmer 1.5 30B（`muse-glimmer`） | 8 GB 自动规划 16/52 层常驻 VRAM + Q6_K LM head 常驻 + scratch，alloc 6,359,036,932 B（layer span 329,366,528 B；reader 2 槽 × 329 MiB pinned）；KV F32 [52][2][seq_cap][128]×2 ≈ 6.8 MB @ seq_cap=64 | 36 层流式读取约 10.94 GB/forward（324 reads / 9 forwards = 98,447,523,840 B）；`resident=0` 全 52 层流式读取 142,696,599,552 B / 9 forwards，输出一致 | native debug ≈10 s/forward（单 token 串行 prefill/decode）；`The capital of France is` → ` Paris. The capital`；独立 GGUF 参考首 token argmax 一致 |
 
 ---
 

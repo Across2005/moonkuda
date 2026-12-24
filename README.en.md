@@ -15,11 +15,11 @@ This English file is the English overview of the repository. The [Chinese README
 - **L45 Tier1 / prefill / attention / KV-paging optimization P0–P4 landed** (see `docs/blueprints/L45-tier1-prefill-optimization.md` and `docs/evidence/l45-*.log`):
   - Gemma4 / MedGemma now support layer-major **batch prefill** (chunk ≤ 512), token-major **batch GEMV / 32-token register-tiled GEMM**, **FlashAttention prefill** (online softmax, causal + SWA + GQA, no global scores/probs), and **device-side paged KV** (16-token pages, u64 page tables, 128-page SWA ring reuse, contiguous per-layer page buffers).
   - MedGemma 64-token prompt `gen_ms` dropped from 8.06 s (P2) to 3.06 s; 512-token from 16.17 s to 7.44 s (native debug). Paged and flat KV outputs match token-for-token; `kv_cap=4096` capacity is 960 MiB vs 1.72 GiB flat, and 1563/2050-token long prompts match flat in both output and throughput.
-  - Fallback switches: `G4_KV_PAGED=0` (flat KV), `G4_KV_CAP=<n>` (override logical cap), `G4_FLASH_ATTN=0`, etc.
+  - Fallback switches: `G4_KV_PAGED=0` (flat KV), `G4_KV_CAP=<n>` (override logical cap); Muse also supports `MUSE_BATCH=0` (serial prefill fallback), `MUSE_RESIDENT`, `MUSE_KV_CAP`.
 - **Muse-Glimmer 1.5 30B Coder393 EfficientThink (Q4_LynnStyle 17.90 GB GGUF) GPU path landed (first slice)** (see `docs/evidence/l45-p5-muse-glimmer-gpu-2026-12-24.log`):
   - New `muse`/`musegpu` path (`src/engine/muse_ptx.mbt`, `src/engine/muse_dev.mbt`, `src/muse_gpu.mbt`): 52-layer dense text decoder (39 SWA window=2048 with interleaved RoPE + 13 full NoPE), GQA 32/2×128, sigmoid attention-output gate, centered RMSNorm (pre eps 1e-5 / post eps 1e-8), SwiGLU FFN; Q4_K/Q5_K/Q6_K/Q8_0/F32 weights all use the existing fused GEMV kernels, with resident Q6_K LM head and three-stage device argmax (`logit_scale` 0.196116 and tanh softcap 20 are monotonic and do not change the greedy argmax).
   - On the 8 GB RTX 5060 Laptop the planner keeps 16/52 layers resident in VRAM and streams 36 layers through two SliceReader prefetch slots (layer span 329,366,528 B, alloc ≈6.36 GB); `MUSE_RESIDENT`/`MUSE_KV_CAP` override the defaults.
-  - Verification: `The capital of France is` → `[13796,26,589,7963]` = ` Paris. The capital` (first-token argmax `13796` matches an independent Python GGUF reference forward); `2 + 2 =` → ` 4\n2 + `; 12-token generation is coherent; `resident=0` (all 52 layers streamed) produces the same tokens. Limits: single-token serial prefill/decode (no batch prefill/FlashAttention/paged KV yet), no mmproj vision tower or DFlash-2 draft, CLI accepts token ids only, ~10 s/forward on this 8 GB host.
+  - Verification: `The capital of France is` → `[13796,26,589,7963]` = ` Paris. The capital` (first-token argmax `13796` matches an independent Python GGUF reference forward); `2 + 2 =` → ` 4\n2 + `; 12-token generation is coherent; `resident=0` (all 52 layers streamed) produces the same tokens. Limits: decode remains single-token; prompt prefill is chunked (chunk=32, `MUSE_BATCH=0` falls back to serial) and reuses `attn_g4_flash`; no paged KV or concurrent batching, no mmproj vision tower or DFlash-2 draft, CLI accepts token ids only, ~10 s/single-token forward on this 8 GB host.
   - **Batch prompt prefill landed (chunk=32)**: reuses the existing token-major batch GEMV kernels (Q4_K/Q6_K/Q8_0/F32, still grouped in ≤8-token calls; Q5_K falls back to the per-token single kernel) and `attn_g4_flash` (causal/SWA/GQA online softmax), sharing one weight pass per layer; adds `MUSE_BATCH` (enabled by default, `0` forces serial prefill) and `prefill_chunks` in `MUSE STATS`. As a dense model it keeps tuning lightweight (no MoE expert cache or paged KV): 13-token prompt max_new=1 matches serial (`[20589]`) with `gen_ms` 136,328→10,641 (12.8×; chunk=8 was 20,391); 9-token prompt max_new=4 `[7963,323,11698,373]` (`gen_ms` 52,547→39,469); 6-token `The capital of France is` max_new=4 still `[13796,26,589,7963]` (1 chunk, 144 reads); 34-token two-chunk (32+2) prompt outputs ` Tokyo.` (`prefill_chunks=2`). Evidence: `docs/evidence/l45-p5-muse-glimmer-batch-2026-12-24.log`.
 - **Full engine audit and hardening landed** (evidence `docs/evidence/l45-p5-engine-audit-2026-12-24.log`):
   - Coverage: 118 non-test source files plus 37 PTX files (automated register declaration/use audit, binary header parser review, HTTP/UTF-8 service, tokenizers, KV/snapshot, WeightPlane, and each model's GPU build/forward paths).
@@ -46,7 +46,7 @@ Weights are not distributed in this repository; indexes and paths are under `doc
 | **MedGemma 2 26B-A4B** | Same Gemma 4 architecture, independent weights/quant mix; 30 MoE layers, 25 SWA + 5 full | Q8_0/Q4_K/Q5_0/F32 (16.39 GB Q4_K_M) | `G4GPU MODEL: medgemma-2-26b-a4b-q4_k_m`; same GPU path, static 2.58 GB, Tier1 ~3.73 GB, active experts 862 MB/token; prefix matches llama.cpp oracle; 32-token coherent; L45 paged KV default (`G4_KV_PAGED=1`) with flat fallback; same PLE/shared-KV limits |
 | **Muse-Glimmer 1.5 30B Coder393 EfficientThink** (`muse-glimmer`) | 52-layer dense text decoder: 39 SWA (window=2048, interleaved RoPE θ=500000) + 13 full (NoPE), GQA 32/2×128, dim=6656, ffn=19968, sigmoid attention-output gate, centered RMSNorm (pre eps 1e-5 / post eps 1e-8), vocab=202048; frozen 50-layer vision tower not integrated | Q4_LynnStyle GGUF 17,896,096,224 B (Q4_K/Q5_K/Q6_K/Q8_0/F32, 731 tensors) | GPU `muse`/`musegpu` (contiguous per-layer GGUF span + SliceReader prefetch; on 8 GB: 16/52 resident, alloc ≈6.36 GB): `The capital of France is` → `[13796,26,589,7963]` = ` Paris. The capital`, matching an independent Python GGUF reference argmax `13796`; `2 + 2 =` → ` 4\n2 + `; 12-token coherent; batch prompt prefill (chunk=32, `MUSE_BATCH=0` falls back to serial) + FlashAttention reuse: 13-token prompt `gen_ms` 136.3 s→10.6 s (12.8×), 9-token 52.5→39.5 s, 34-token two-chunk prompt outputs ` Tokyo.`; `resident=0` full-streaming output identical. Limits: decode remains single-token (no paged KV or concurrent batching), no mmproj vision or DFlash-2 draft |
 | **Nanbeige4.3-3B** | Looped Transformer 22×2 layers | F32 MKW1 snapshot / Q8_0 GGUF 4.43 GB | Host `nbfull`/`full`, GPU `nbgpu` (22/22 or 17/22 resident + NVMe prefetch); main output `[13,13]`, tiny Q8_0 fixture `[17,31]`; ~48.75 ms/token (20.5 tok/s) fused full-resident |
-| **Qwen3.8-0.8B / Qwen3.5-2B dense/SSM** | 24 layers (18 SSM + 6 full-attention) + MTP | F32 MKW1 snapshots (3.01 GB / 7.53 GB) | Host full layers, unified Host Runner and `full`/`bench`; 0.8B all 284 tensors (800,881,920 B) resident with zero read-back diff; `selfcheck` coverage |
+| **Qwen3.8-0.8B / Qwen3.5-2B dense/SSM** | 24 layers (18 SSM + 6 full-attention) + MTP | F32 MKW1 snapshots (3.01 GB / 7.53 GB) | Host full layers, unified Host Runner and `full`/`bench`; 0.8B all 284 tensors (800,881,920 B) resident with zero read-back diff; device-layer loop covered by engine tests (`P1-9b PERF` ~60 tok/s native debug); `selfcheck` coverage |
 
 ## Status snapshot
 
@@ -105,17 +105,19 @@ MoonBit control layer
 
 ```text
 src/
-  api.mbt table.mbt error.mbt                 handles, tables, error types
-  kernels.mbt block.mbt                       operators and decoder blocks
-  runtime.mbt sequence.mbt runner.mbt         sampling, sequence state machine, scheduling
-  weights.mbt lazy_weights.mbt                snapshot loading, GGUF direct access, lazy reads
-  ssm.mbt stack.mbt                           Gated Delta Net and full-layer stack
-  moe.mbt gemma4.mbt hy_v3.mbt                MoE routing and architecture forward paths
-  discover.mbt catalog.mbt catalog_load.mbt   model discovery and catalog
-  server.mbt service.mbt tokenizer.mbt        HTTP service and tokenizer
-  full_forward.mbt selfcheck.mbt main.mbt     full forward, contract checks, CLI harness
-  engine/     GPU engine library package: GGUF parsing, ModelSpec/arch specs, WeightPlane,
-              PTX kernels (batch GEMV/GEMM, FlashAttention, paged KV), model GPU runners
+  api.mbt table.mbt error.mbt                 handles, tables, error codes, C ABI wrappers
+  kernels.mbt block.mbt                       base operator catalog and decoder blocks
+  runtime.mbt sequence.mbt runner.mbt         sampling, sequence state machine, continuous batching
+  weights.mbt lazy_weights.mbt weight_store.mbt  MKW1/GIDX weight loading and storage
+  ssm.mbt stack.mbt full_forward.mbt          Gated Delta Net, full-layer stack, text forward
+  moe.mbt gemma4.mbt hy_v3.mbt minicpm5.mbt dspark.mbt qwen4_forward.mbt  host architecture forwards
+  model_spec.mbt spec_json.mbt exec_policy.mbt model_configs.mbt  ModelSpec and execution policy
+  discover.mbt catalog.mbt catalog_load.mbt workbench.mbt  discovery, catalog and workbench
+  server.mbt service.mbt tokenizer.mbt tokenizer_sp.mbt   HTTP service and both tokenizers
+  selfcheck.mbt selfcheck_nodes.mbt main.mbt  self-consistency contracts, node checks, CLI
+  engine/     engine library: GGUF/ModelSpec/arch specs, WeightPlane residency and expert
+              streaming, device state, PTX kernels (base/fused/batch/FlashAttention/paged KV),
+              GPU runners (hy_v3/gemma4/minicpm5+dspark/qwen4exp/muse/nanbeige)
   console/    typed HTML builder and /ui workbench page
 ffi/        atomic C ABI stub and MoonBit declarations
 tools/      GGUF export, quantization, tokenizer, GIDX, download and batch scripts
@@ -190,10 +192,10 @@ Current gates on the repository:
 
 | Check | Result |
 | --- | --- |
-| `moon check --target native --deny-warn` | 0 errors, 0 warnings |
+| `moon check --target native --deny-warn` | exit 0 (0 errors; one pre-existing moon package notice) |
 | `moon build --target native` | PASS |
 | `moon test --target native --no-parallelize` | **176/176** |
-| `tools/check_l42_rules.py` | **PASS (118 source files / 40,709 lines, 0 violations)** |
+| `tools/check_l42_rules.py` | **PASS (118 source files / 41,319 lines, 0 violations)** |
 | Self-consistency contract | C1–C5 PASS for qwen4exp / hy_v3 / gemma4moe; undefined items SKIPPED |
 
 ### L45 prefill optimization curve (MedGemma Q4_K_M, native debug)
@@ -234,8 +236,11 @@ SKIPPED means the contract item is not defined for that architecture; it is not 
 | `specwrite <snapshot.bin\|model.gidx> [out.spec.json]` | Write schema v1 `.spec.json` sidecar |
 | `ginfo <gidx>` | Parse GIDX v1/v2 metadata and MoE extensions |
 | `gfull <gidx> <token>` | gemma4 30-layer host forward |
-| `g4gpu <target.gidx\|model.gguf> <id1,id2,...> [max_new_tokens]` (alias `gemma4gpu`) | gemma4/MedGemma GPU greedy generation (Tier0 resident + WeightPlane expert streaming); env `G4_KV_PAGED`, `G4_KV_CAP`, `G4_FLASH_ATTN`; prints `G4GPU KV:` paged/flat stats |
+| `g4gpu <target.gidx\|model.gguf> <id1,id2,...> [max_new_tokens]` (alias `gemma4gpu`) | gemma4/MedGemma GPU greedy generation (Tier0 resident + WeightPlane expert streaming); env `G4_KV_PAGED`, `G4_KV_CAP`; prints `G4GPU KV:` paged/flat stats |
+| `hyv3 <gidx>` | hy_v3 routing / expert FFN probe |
 | `hyfull <gidx> <token>` | hy_v3 48-layer full forward |
+| `q4full <gidx> <token>` | qwen4exp 40-trunk-layer GPU-accelerated forward (short window `pos<4`) |
+| `layerdump <gidx> <token>` | hy_v3 per-layer hidden/RMS diagnostic dump |
 | `selfcheck <gidx>` | Run self-consistency C1–C5 |
 | `discover --roots <a;b> --gidx-dir <dir> --out <file>` | Scan GGUF roots, associate GIDX, write catalog |
 | `serve --catalog <path> --host <addr> --port <n> --idle-unload <sec>` | Zero-preload HTTP service |
@@ -252,13 +257,13 @@ SKIPPED means the contract item is not defined for that architecture; it is not 
 
 ## Model coverage and boundaries
 
-- Generated tokens come from real weights; text fluency/perplexity is not part of the contract, and tokenizer `decode` concatenates token bytes without cross-token UTF-8 boundary handling.
-- Small models and hy_v3 host paths still use host FP32 orchestration; qwen4exp has GPU-accelerated forward (fused GEMV + async slice prefetch + device SSM delta state), while HC/MoE/SSM orchestration remains on host; qwen4exp / hy-mt3 currently lack batch prefill, FlashAttention and quantized GEMM. Gemma4 / MedGemma have batch prefill, batch GEMV / 32-token register-tiled GEMM, FlashAttention prefill and device paged KV, but no tensor-core/WMMA.
+- Generated tokens come from real weights; both tokenizer families concatenate raw token bytes before decoding UTF-8 as one sequence (cross-token UTF-8 boundaries are handled), while text fluency/perplexity is not part of the contract.
+- MKW1 snapshot `bench`/`full` CLI paths still use host FP32 orchestration; hy_v3 provides both host and GPU paths (`hy_forward_build`/`hy_generate_dev`, selected by ModelRunner under `GpuPtx`); qwen4exp has GPU-accelerated forward (fused GEMV + async slice prefetch + device SSM delta state), while HC/MoE/SSM orchestration remains on host; qwen4exp / hy-mt3 currently lack batch prefill, FlashAttention and quantized GEMM. Gemma4 / MedGemma have batch prefill, batch GEMV / 32-token register-tiled GEMM, FlashAttention prefill and device paged KV, but no tensor-core/WMMA.
 - KV block tables and copy-on-write are management layers; Gemma4 / MedGemma implement device-side paged KV (u64 page table, SWA ring reuse, paged flash/decode, flat fallback via `G4_KV_PAGED=0`), while other models' device PagedAttention, preemption/swap-out and CUDA Graph are not implemented.
 - Gemma4 / MedGemma support batch prefill in chunks ≤ 512; other models' full forward is still single-token serial with per-token prompt recomputation, O(n²).
-- The HTTP service binds one ready model at a time; GIDX MoE large models (qwen4exp/hy-mt3) are currently exercised through CLI `q4full`/`hyfull`/`selfcheck` and engine tests, and service responses for GIDX entries may use the legacy single-layer probe scope (`engine_scope=single-full-attention-layer`).
+- The HTTP service binds one ready model at a time and selects a backend through `ModelRunner`: MKW1 HostDecoder reports `engine_scope=full-stack`, GIDX HostDecoder reports `gidx-host-decoder`, and SigmoidMoe (hy_v3 host / MiniCPM5 host path) reports `gidx-multi-token`; `Qwen4Gpu` (qwen4exp) and unsupported architectures have `service_ready=false` and remain CLI/test-verified; `/v1/chat/completions` still carries the historical fixed field `engine_scope=single-full-attention-layer`, which does not reflect the active backend.
 - Qwen4exp is limited to short window `pos<4` (QSA long-context indexer not implemented); Gemma4 family requires `embedding_length_per_layer_input=0` and `attention.shared_kv_layers=0`.
-- Nanbeige4.3-3B has `nbfull` (MKW1 F32 / Q8_0 GIDX host) and `nbgpu` (Q8_0 GPU looped forward with layer residency + NVMe prefetch); HTTP service/catalog wiring and Q4_K export remain future work.
+- Nanbeige4.3-3B has `nbfull` (MKW1 F32 / Q8_0 GIDX host) and `nbgpu` (Q8_0 GPU looped forward with layer residency + NVMe prefetch); the `nbgpu` path is CLI-verified and not wired into the HTTP service/workbench catalog yet, and Q4_K export remains future work.
 
 ## Runtime model sizes
 
@@ -288,6 +293,8 @@ Full breakdowns, per-layer sizes and formulas are in `docs/runtime-model-sizes.m
 | Paged KV evidence | `docs/evidence/l45-p4-paged-kv-2026-12-24.log` |
 | Muse-Glimmer 1.5 30B GPU evidence | `docs/evidence/l45-p5-muse-glimmer-gpu-2026-12-24.log` |
 | Muse-Glimmer 1.5 30B batch prefill evidence | `docs/evidence/l45-p5-muse-glimmer-batch-2026-12-24.log` |
+| Full engine audit/hardening evidence | `docs/evidence/l45-p5-engine-audit-2026-12-24.log` |
+| Engine audit residual fixes evidence | `docs/evidence/l45-p5-engine-audit-followup-2026-12-24.log` |
 | Model size ledger | `docs/runtime-model-sizes.md` |
 | Paper preparation material | `docs/paper/MoonKUDA-paper-preparation.md` |
 | Multilingual docs page | `docs/index.html`, `tools/build_i18n_docs.py` |

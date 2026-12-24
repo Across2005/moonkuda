@@ -12,30 +12,25 @@
 
 ## 项目简介
 
-本地推理引擎的核心逻辑通常落在 C/C++，MoonBit 只被当作外层胶水。MoonKUDA 把这件事反过来：调度、采样、序列状态机、KV 账本、权重解析与算子编排全部在 MoonBit 内实现，C 侧只保留 52 个无策略的原子 ABI 入口。引擎通过 `nvcuda.dll` 直接做 PTX JIT，不依赖 CUDA Toolkit；量化模型直接把 GGUF 原始量化字节送进显存，反量化在设备端融合 GEMV 核内完成。
+本地推理引擎的核心逻辑通常落在 C/C++，MoonBit 只被当作外层胶水。MoonKUDA 把这件事反过来：调度、采样、序列状态机、KV 账本、权重解析与算子编排全部在 MoonBit 内实现，C 侧只保留 100 个无策略的原子 ABI 入口。引擎通过 `nvcuda.dll` 直接做 PTX JIT，不依赖 CUDA Toolkit；量化模型直接把 GGUF 原始量化字节送进显存，反量化在设备端融合 GEMV 核内完成。
 
-本项目的立场是：每一步数值都可验证。GPU kernel 与 MoonBit 孪生实现逐算子对拍，端到端与外部 llama.cpp 参考实现逐 token 对拍，权重进出显存逐字节比对。0.8B、2B、hy-mt3 30B 三个模型的服务路径输出可读续写，hy-mt3 30B 与 llama.cpp 逐 token 一致。
+本项目的立场是：每一步数值都可验证。GPU kernel 与 MoonBit 孪生实现逐算子对拍，端到端与外部 llama.cpp 参考实现逐 token 对拍，权重进出显存逐字节比对。0.8B、2B、hy-mt3 30B 等模型的 CLI/服务路径与数值验证记录保留在 `docs/evidence/`，并通过 `selfcheck` C1–C5 自洽性契约。
 
 ## GPU 成果
 
-设备侧的完整算子层已经建成并全部通过对拍验收，这是本项目当前最核心的成果。
+设备侧算子与 GPU 路径已从早期 13 个 PTX kernel 扩展到多模型完整执行：
 
-**13 个 PTX kernel 全部逐位精确。** 9 个通用算子（向量加乘缩放、silu、gelu、rope、rmsnorm、softmax、gemv）与 4 个量化融合 GEMV 核（Q8_0、Q4_K、Q6_K、BF16）。融合核在设备端直接反量化并完成点积，与 MoonBit 孪生实现、ggml 权威实现三方逐位一致——实测相对误差为 0，且验证用的块来自真实 GGUF 而非合成数据。
+**基础与量化融合算子逐位对拍。** 9 个通用 PTX 算子（向量加乘缩放、silu、gelu、rope、rmsnorm、softmax、gemv）+ Q4_0/Q8_0/Q5_0/Q4_K/Q5_K/Q6_K/BF16/IQ1_S/IQ2_XXS/IQ2_XS/IQ1_M 融合 GEMV（含设备查表）+ qwen4exp SSM delta / HC 小算子 + Muse interleaved RoPE / attention gate；均与 MoonBit 孪生实现、ggml 权威实现或独立参考对拍。
 
-**0.8B 模型整体驻留显存，逐字节无损。** 284 个张量共 800,881,920 B（763.8 MiB）的原始量化字节直传设备，不解量化、不落 F32，逐字节回读比对 0 差异。6 个注意力层的 KV cache 与 18 个 recurrent 层的 SSM 状态也全部驻留设备，每层每 token 不再有任何状态重传。
+**0.8B 模型整体驻留显存，逐字节无损。** 284 个张量共 800,881,920 B（763.8 MiB）的原始量化字节直传设备，不解量化、不落 F32，逐字节回读比对 0 差异；6 个注意力层的 KV cache 与 18 个 recurrent 层的 SSM 状态同在设备。
 
-**设备能力有了实测基准。** 设备内拷贝带宽 147.4 GB/s（128 MiB）/ 137.9 GB/s（512 MiB），pinned 主机到设备 26.4 GB/s，由 CUDA event 在设备时间线上计时。
+**设备能力实测基准。** 设备内拷贝带宽 147.4 GB/s（128 MiB）/ 137.9 GB/s（512 MiB），pinned 主机到设备 26.4 GB/s（CUDA event 计时）；native debug 下 qwen35 0.8B 设备层循环测试 `P1-9b PERF` 实测约 60 tok/s。
 
-**据此，接入层循环后的速度上界可以按实测带宽直接推算：**
-
-- **0.8B 全驻显存：约 172 tok/s**（每 token 权重 0.801 GB ÷ 138 GB/s ≈ 5.8 ms）——当前主机路径是 0.319 tok/s，提升 500 倍以上；
-- **hy-mt3 30B 分层驻留：约 22.9 tok/s**（token 无关权重 1.64 GiB 常驻显存，其余经 PCIe 流过，每 token 跨 PCIe 字节从 2.50 GB 降至 1.15 GB）——零常驻方案只有 10.6 tok/s，分层驻留是它的 2.2 倍。
-
-这两个数字是推算上界，不是实测结果；端到端验收门槛定在 **≥50 tok/s**（0.8B），为 kernel launch 开销等未计入因素留裕度。把它们变成实测值的剩余工作在「进行中」一节。
+**已落地的 GPU 路径。** qwen35/qwen08b 设备层循环与生成、hy_v3 30B 主机/GPU（`hy_forward_build` + `hy_generate_dev`）、qwen4exp GPU 加速前向（融合 GEMV + 异步切片预取 + SSM delta 设备状态，当前短窗口 `pos<4`）、Gemma4/MedGemma 批处理 prefill + FlashAttention + paged KV、MiniCPM5/DSpark GPU 投机解码、Nanbeige Q8_0 GPU looped（层常驻 + NVMe 预取）、Muse-Glimmer 1.5 30B 52 层 GPU 路径（chunk=32 批处理 prefill）。实测与演进见 `README.md`、`docs/runtime-model-sizes.md` 与 `docs/evidence/l37-*.log`–`l45-*.log`。
 
 ## 引擎实现
 
-### 引擎核心（MoonBit，56 个源文件，13,821 行）
+### 引擎核心（MoonBit，118 个非测试源文件，41,319 行；`tools/check_l42_rules.py` 口径）
 
 | 组件 | 实现内容 |
 |---|---|
@@ -43,7 +38,7 @@
 | GGUF 读取器 | 直接解析 GGUF 头与张量索引（本模型的 metadata 块含 tokenizer 词表，达 10.4 MiB），逐字节边界检查，越界返回解析失败而非崩溃 |
 | 分层驻留器 | 原始量化字节直传显存；上传经 pinned 缓冲与流序异步拷贝，逐张量同步防复用竞争 |
 | 设备端状态 | KV cache 与 SSM 状态按层分配、按请求隔离；请求失败不污染下一次请求 |
-| 传输层 | pinned 主机内存、流序异步双向拷贝、设备间拷贝、event 同步；无驱动时显式报错退出，不回退 CPU |
+| 传输层 | pinned 主机内存、流序异步双向拷贝、设备间拷贝、event 同步；GPU 路径需驱动，CPU sim 后端可执行同一套 MoonBit 逻辑（`MOONKUDA_FORCE_SIM=1` 强制） |
 | 既有引擎 | decoder block 前向、greedy/temperature/top-p 采样、序列状态机、连续批处理、权重快照与直连索引、OpenAI 兼容 HTTP/SSE 服务、全盘模型工作台 |
 
 ### 数值正确性的工程保障
@@ -52,21 +47,20 @@
 
 ## 主机路径基线（对照）
 
-生产前向尚未接入设备算子，当前 0.8B 的全部计算由主机标量循环完成。同会话交替测量：GPU 档与强制 CPU 档均为 **0.31220 tok/s**，四位小数相同——这是「主机路径与 GPU 无关」的直接证据，也是设备化的全部收益所在。0.8B 主机路径 0.319 tok/s（release，3 轮中位）、hy-mt3 30B 单 token 全前向 25.1 s（层 17.3 s + LM head 7.3 s），top-10 与 debug 构建逐位一致。
+主机 FP32 CLI 参考路径仍保留用于逐阶段对拍与无设备场景：0.8B 主机路径 0.319 tok/s（release，3 轮中位）、hy-mt3 30B 单 token 全前向 25.1 s（层 17.3 s + LM head 7.3 s），top-10 与 debug 构建逐位一致。历史 12-12 审计中 GPU 档与强制 CPU 档同速（0.31220 tok/s）只反映当时 CLI host 路径，不代表当前设备层路径；当前设备路径与各模型 GPU 入口见上节与 `README.md`。
 
-## 当前状态与进行中工作
+## 当前状态与后续工作
 
-- 已完成：架构描述驱动的引擎骨架、边界安全 GGUF 读取、分层驻留器、设备端状态、13 个 PTX kernel 及其三方对拍、带宽基准。
-- 进行中：设备端注意力（逐头交错的 q+gate、sigmoid 门控在输出投影前、分段 RoPE）、设备端 SSM step 核（18 层）、设备端 LM head、统一层循环与生成入口、prefill 批量化。
-- 后续：hy-mt3 30B 分层驻留流式供给链（主机 LRU + 槽位环 + 跨层预取 + 有序调度）、KV cache 落盘、服务面切换。
-- 模型状态：0.8B / 2B / hy-mt3 30B 服务路径可读且确定性可复现（hy-mt3 与 llama.cpp 逐 token 对拍，唯一分歧为 logit 差 0.033 的近平局）；Qwen4-35B-A3B 六类量化核补齐（类型门 234→0）、架构契约通过、前向实现中。
+- 已完成：架构描述驱动的引擎骨架、边界安全 GGUF/MKT1/GIDX 解析、分层驻留器与 WeightPlane、设备端状态、基础/量化融合/批处理/FlashAttention/paged KV PTX kernel 及对拍、带宽基准；qwen35/qwen08b 设备层循环与生成、hy_v3 30B 主机/GPU 前向、qwen4exp GPU 加速前向（短窗口 `pos<4`）、Gemma4/MedGemma 批处理 prefill + FlashAttention + paged KV、MiniCPM5/DSpark GPU 投机解码、Nanbeige Q8_0 GPU looped、Muse-Glimmer 1.5 30B GPU 路径（含 chunk=32 批处理 prefill）。
+- 后续：qwen4exp QSA 长上下文 indexer（`pos>=4`）与服务接线、qwen4exp/hy-mt3 批量 prefill/FlashAttention、其余模型设备侧 PagedAttention、CUDA Graph、更多模型权重导出/量化与 HTTP/workbench 接入。
+- 当前边界：专用 GPU CLI 路径（`m5gpu`/`m5dsparkgpu`/`g4gpu`/`muse`/`nbgpu`/`q4full` 等）以 CLI/引擎测试验收；HTTP `serve` 通过 ModelRunner 提供 service-ready 的 HostDecoder/SigmoidMoe 宿主路径，`Qwen4Gpu`（qwen4exp）`service_ready=false`。
 
-质量门禁：96 项测试全部通过，零警告检查与四阶段验收（构建、自洽性契约 C1–C5、引擎基准、oracle 对拍）全部通过。
+质量门禁：`moon check --target native --deny-warn`、`moon build --target native`、`moon test --target native --no-parallelize` **176/176**、`tools/check_l42_rules.py` **PASS（118 源文件 / 41,319 行，0 违规）**；全引擎审查证据 `docs/evidence/l45-p5-engine-audit-2026-12-24.log` 与 `docs/evidence/l45-p5-engine-audit-followup-2026-12-24.log`。
 
 ## 使用方式与补充材料
 
-构建与测试只需 MoonBit 工具链；GPU 路径另需 Windows 与 NVIDIA 驱动，无驱动时引擎显式报错退出，不回退 CPU。
+构建与测试只需 MoonBit 工具链；GPU 路径另需 Windows 与 NVIDIA 驱动（`nvcuda.dll`），无驱动时可用 CPU sim 后端（`MOONKUDA_FORCE_SIM=1`）运行同一套 MoonBit 控制逻辑。
 
-- 架构与验收细节见仓库蓝图表（L14 为当前推进路径），全部实测证据以带日期日志形式随仓库提供
+- 架构与验收细节见仓库蓝图表与 `docs/evidence/`；L42/L43 为树状引擎与统一运行时蓝图，L45 为最新 Tier1/prefill/FlashAttention/paged KV 优化路径，历史 L14 蓝图保留背景
 - 许可：MIT；ggml/llama.cpp 衍生实现细节以上游 MIT 声明落地
-- 双仓库同步：GitHub 与 GitLink，提交 f236c01（2026-12-12）
+- 双仓库同步：GitHub 与 GitLink（`main` 分支）

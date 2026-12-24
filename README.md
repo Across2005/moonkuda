@@ -22,11 +22,11 @@ MoonKUDA 是 MoonBit 原生的本地大语言模型推理引擎核心。配置�
 - **L45 Tier1 / prefill / 注意力 / KV 分页优化已落地 P0–P4**（详细数据见 `docs/blueprints/L45-tier1-prefill-optimization.md` 与 `docs/evidence/l45-*.log`）：
   - Gemma4 / MedGemma 路径支持 layer-major **批处理 prefill**（chunk ≤512）、token-major **batch GEMV / 32-token 宽寄存器 GEMM**、**FlashAttention prefill**（在线 softmax + causal/SWA/GQA，无全局 scores/probs）与 **设备内 paged KV**（16-token 页、u64 页表、SWA 128 页环形回收、每层连续页缓冲）。
   - MedGemma 64-token prompt `gen_ms` 从 P2 8.06 s 降到 3.06 s，512-token 从 16.17 s 降到 7.44 s（native debug）；paged KV 与 flat 输出逐 token 一致，`kv_cap=4096` 容量 960 MiB（flat 1.72 GiB），1563/2050-token 长 prompt 验证输出与吞吐持平。
-  - 回退开关：`G4_KV_PAGED=0`（flat KV）、`G4_KV_CAP=<n>`（覆盖逻辑 cap）、`G4_FLASH_ATTN=0` 等。
+  - 回退开关：`G4_KV_PAGED=0`（flat KV）、`G4_KV_CAP=<n>`（覆盖逻辑 cap）；Muse 另支持 `MUSE_BATCH=0`（回退串行 prefill）、`MUSE_RESIDENT`/`MUSE_KV_CAP`。
 - **Muse-Glimmer 1.5 30B Coder393 EfficientThink（Q4_LynnStyle 17.90 GB GGUF）GPU 首版已落地**（详见 `docs/evidence/l45-p5-muse-glimmer-gpu-2026-12-24.log`）：
   - 新增 `muse`/`musegpu` 路径（`src/engine/muse_ptx.mbt`、`src/engine/muse_dev.mbt`、`src/muse_gpu.mbt`）：52 层稠密文本解码器（39 SWA window=2048 + interleaved RoPE、13 full NoPE）、GQA 32/2×128、attention 输出 sigmoid gate、centered RMSNorm（pre 1e-5 / post 1e-8）、SwiGLU FFN；Q4_K/Q5_K/Q6_K/Q8_0/F32 均走现有融合 GEMV，Q6_K LM head 常驻 + 设备端三段 argmax（logit_scale 0.196116 与 tanh softcap 20 对贪心选择单调，不改变 argmax）。
   - 8 GB RTX 5060 Laptop 默认规划 16/52 层常驻 VRAM、36 层经 SliceReader 双槽预取流式（layer_span=329,366,528 B，alloc≈6.36 GB）；`MUSE_RESIDENT`/`MUSE_KV_CAP` 可覆盖。
-  - 验证：`The capital of France is` → `[13796,26,589,7963]` = ` Paris. The capital`（独立 Python GGUF 参考前向首 token argmax `13796` 一致）；`2 + 2 =` → ` 4\n2 + `；12-token 连续生成连贯；`resident=0` 全 52 层流式与默认输出逐 token 一致。边界：单 token 串行 prefill/decode（尚无批量 prefill/FlashAttention/paged KV），未接入 mmproj 视觉塔与 DFlash-2 草稿，CLI 输入为 token id 数组，8 GB 本机约 10 s/forward。
+  - 验证：`The capital of France is` → `[13796,26,589,7963]` = ` Paris. The capital`（独立 Python GGUF 参考前向首 token argmax `13796` 一致）；`2 + 2 =` → ` 4\n2 + `；12-token 连续生成连贯；`resident=0` 全 52 层流式与默认输出逐 token 一致。边界：decode 仍为单 token；prompt prefill 支持 chunk=32 批处理（`MUSE_BATCH=0` 回退串行）并复用 `attn_g4_flash`，尚无 paged KV/并发批处理；未接入 mmproj 视觉塔与 DFlash-2 草稿，CLI 输入为 token id 数组，8 GB 本机单 token forward 约 10 s。
   - **批处理 prompt prefill 已落地（chunk=32）**：复用既有 token-major batch GEMV（Q4_K/Q6_K/Q8_0/F32，内部仍按 ≤8 token 分组；Q5_K 回退单 token 循环）与 `attn_g4_flash`（causal/SWA/GQA 在线 softmax），按层共享一次权重读取；新增 `MUSE_BATCH`（默认开，`0` 回退串行）与 `MUSE STATS` 的 `prefill_chunks`。密集模型不做 MoE 专家缓存/paged KV 等重优化：13-token prompt max_new=1 与串行一致（`[20589]`），`gen_ms` 136,328→10,641（12.8×；chunk=8 为 20,391）；9-token prompt max_new=4 `[7963,323,11698,373]`（`gen_ms` 52,547→39,469）；6-token `The capital of France is` max_new=4 仍为 `[13796,26,589,7963]`（1 chunk，144 reads）；34-token 双 chunk（32+2）→ ` Tokyo.`（`prefill_chunks=2`）。证据 `docs/evidence/l45-p5-muse-glimmer-batch-2026-12-24.log`。
 - **全引擎代码审查与加固已完成**（证据 `docs/evidence/l45-p5-engine-audit-2026-12-24.log`）：
   - 覆盖 118 个非测试源文件与 37 个 PTX 文件（寄存器声明/使用自动审计 + 二进制头解析器、HTTP 服务/UTF-8、Tokenizer、KV/快照、WeightPlane、各模型 GPU 构建与执行路径定向审查）。
@@ -49,7 +49,7 @@ MoonKUDA 是 MoonBit 原生的本地大语言模型推理引擎核心。配置�
 | **MedGemma 2 26B-A4B**（同 Gemma 4 架构，独立权重/量化路径） | 30 层 MoE（128 专家 / top-8，expert_ffn=704，共享 FFN 2112）；25 SWA + 5 full 层；`general.name = medgemma-2-26B-A4B-it` | Q8_0/Q4_K/Q5_0/F32（16.39 GB Q4_K_M） | GGUF（直接 `.gguf`） | `G4GPU MODEL: medgemma-2-26b-a4b-q4_k_m`；同一 GPU 路径跑通（修复 Q5_0 类型 id=6、PTX `gemv_q5_0` 22B 块 qh 未对齐读取 rc=716 及高半 5th-bit 索引；静态 2.58 GB、Tier1 实测 3.73 GB、每 token 活跃专家 862 MB）；前缀贪心 token 与 llama.cpp oracle 一致（` Paris` `.` `<turn|>`），32-token 连续生成连贯（37 forward 7.63 s，约 206 ms/forward，4.2 tok/s）。限制：需 `embedding_length_per_layer_input=0`、`attention.shared_kv_layers=0`（E4B 的 PLE / 共享 KV 尚未支持） |
 | **Muse-Glimmer 1.5 30B Coder393 EfficientThink**（`muse-glimmer`） | 52 层稠密文本解码器：39 SWA（window=2048，interleaved RoPE θ=500000）+ 13 full（NoPE），GQA 32/2×128，dim=6656，ffn=19968，attention 输出 sigmoid gate，centered RMSNorm（pre 1e-5 / post 1e-8），vocab=202048；冻结 50 层视觉塔（未接入） | Q4_LynnStyle GGUF 17,896,096,224 B（Q4_K/Q5_K/Q6_K/Q8_0/F32，731 张量） | GPU `muse`/`musegpu`（层连续 span + SliceReader 预取流式；8 GB 本机默认 16/52 层常驻、alloc≈6.36 GB）：`The capital of France is` → `[13796,26,589,7963]` = ` Paris. The capital`（独立 Python GGUF 参考首 token argmax `13796` 一致）；`2 + 2 =` → ` 4\n2 + `；12-token 连续生成连贯；batch prompt prefill（chunk=32，`MUSE_BATCH=0` 回退串行）+ FlashAttention 复用：13-token prompt `gen_ms` 136.3 s→10.6 s（12.8×），9-token 52.5→39.5 s，34-token 双 chunk 输出 ` Tokyo.`；`resident=0` 全流式与默认输出一致。限制：decode 仍为单 token（无 paged KV/并发批处理），未接入 mmproj 视觉与 DFlash-2 草稿 |
 | **Nanbeige4.3-3B** | Looped Transformer 22×2 层 | F32 MKW1 快照 / Q8_0 GGUF 4.43 GB | 主机 `nbfull`/`full`，GPU `nbgpu`（22/22 或 17/22 层常驻 + NVMe 预取）；主权重输出 `[13,13]`，tiny Q8_0 fixture 对拍 `[17,31]` |
-| **Qwen3.8-0.8B / Qwen3.5-2B 等 dense/SSM** | 24 层（18 SSM + 6 full-attention）+ MTP；Qwen3.5-2B 真实权重 | F32 MKW1 快照（`qwen08b` 3.01 GB / `qwen2b` 7.53 GB 等） | 主机完整层、统一 Host Runner 与 `full`/`bench`；设备端算子逐位对拍与 0.8B 全部 284 张量（800,881,920 B）驻留回读 0 差异（设备层循环重写进行中）；Qwen3.5-2B 真实权重前向 PASS；`selfcheck` 覆盖 |
+| **Qwen3.8-0.8B / Qwen3.5-2B 等 dense/SSM** | 24 层（18 SSM + 6 full-attention）+ MTP；Qwen3.5-2B 真实权重 | F32 MKW1 快照（`qwen08b` 3.01 GB / `qwen2b` 7.53 GB 等） | 主机完整层、统一 Host Runner 与 `full`/`bench`；设备端算子逐位对拍与 0.8B 全部 284 张量（800,881,920 B）驻留回读 0 差异（设备层循环已接入：`moon test` P1-x 设备前向/生成，native debug 实测约 60 tok/s）；Qwen3.5-2B 真实权重前向 PASS；`selfcheck` 覆盖 |
 
 更细的模型尺寸与每 token 活跃字节见 `docs/runtime-model-sizes.md`；完整测试计数与证据见下方「验收」与 `docs/evidence/`。
 
@@ -80,7 +80,7 @@ MoonKUDA 是 MoonBit 原生的本地大语言模型推理引擎核心。配置�
 1. **不是 GPU 算力受限**：5060 Laptop 的 D2D 带宽（≈148 GB/s）远高于当前实际权重供给链路；qwen4exp 融合 GEMV 的 GPU 部分 `ms_fused≈0.45 s`，SSM 阶段已压到 127–153 ms。
 2. **容量受限导致流式供给**：约 20 GB 权重无法驻留本机，只能走 `E:` NVMe 与 PCIe 切片搬运（≈2.4–3.0 GB/s NVMe、15–26 GB/s pinned H2D）。hy-mt3 纯 GPU decode 实测 2.91 tok/s（344 ms/token）主要受 `E:` 读链与 1.064 GB/token 专家流量限制；qwen4exp 冷 token 2 曾出现 `ms_wait=702 ms`。
 3. **主机编排与同步受限**：qwen4exp 当前仍是 MoonBit 主机编排 + 1515 次独立 GEMV/stream sync；最新 token1 profile 中 `ms_sync≈352 ms`、`moe≈490 ms`、`hc≈194 ms`、`lm≈77 ms`，且日常为 native debug 构建，进一步放大了主机标量循环成本。
-4. **功能与调度边界**：当前为单流、单 token decode；qwen4exp 仅支持短窗口 `pos<4`（QSA 长上下文 indexer 未实现），qwen4exp / hy-mt3 仍无批量 prefill / FlashAttention / PagedAttention；Gemma4 / MedGemma 已在 L45 P0–P4 落地批处理 prefill、batch GEMV/32-token GEMM、FlashAttention prefill 与设备内 paged KV（`G4_KV_PAGED`），但尚无 tensor-core/WMMA、CUDA Graph 与并发批处理。因此 qwen4exp 0.30–0.47 s/token（约 2.1–3.4 tok/s，L40 P1–P3 后）与 hy-mt3 2.9 tok/s 是“8 GB 主机 + 流式/分层供给 + 单流主机编排”的口径，不代表模型或 GPU 上限。
+4. **功能与调度边界**：decode 仍为单流、单 token；Gemma4 / MedGemma 已在 L45 P0–P4 落地批处理 prefill、batch GEMV/32-token GEMM、FlashAttention prefill 与设备内 paged KV（`G4_KV_PAGED`），Muse 有 chunk=32 批处理 prompt prefill，MiniCPM5/DSpark 有 layer-major 批量验证（B≤8）；qwen4exp 仅支持短窗口 `pos<4`（QSA 长上下文 indexer 未实现），qwen4exp / hy-mt3 仍无批量 prefill / FlashAttention / PagedAttention；但尚无 tensor-core/WMMA、CUDA Graph 与并发批处理。因此 qwen4exp 0.30–0.47 s/token（约 2.1–3.4 tok/s，L40 P1–P3 后）与 hy-mt3 2.9 tok/s 是“8 GB 主机 + 流式/分层供给 + 单流主机编排”的口径，不代表模型或 GPU 上限。
 
 ### 主机档位区分与两个 MoE 模型的带宽上界
 
@@ -125,16 +125,14 @@ MoonKUDA 是 MoonBit 原生的本地大语言模型推理引擎核心。配置�
 
 口径说明：上表的预测假设当前融合 kernel 结构不变，仅换更大显存/更高带宽 GPU 与 release 构建；DSpark 的收益来自批量验证共享静态权重与专家切片（平均 B≈3），在显存充足、带宽更高时相对纯 target 的领先会保留但不会线性放大；若把逐 (token,expert) 的 MoE 计算改成多 token/多专家批处理，预计在当前预测基础上再提升 1.5–2×。所有强卡数字均需在目标机用 `m5gpu` / `m5dsparkgpu` 的 `TIMING/STATS/PHASES/PLANE` 输出实测回填。
 
-## 纯 GPU 引擎重写（进行中）
+## GPU 引擎路径现状（2026-12-24）
 
-生产前向目前仍由主机标量循环执行（0.8B 0.319 tok/s，release），GPU 档与强制 CPU 档同速是这一事实的直接证据。设备侧的完整算子层已经建成并通过对拍，接入层循环后的上界可按实测带宽直接推算：
+早期（L14）以 0.8B 全驻留显存与 13 个基础/量化融合 PTX kernel 为起点；后续 L37–L45 已把设备端路径扩展到生产入口：
 
-- **13 个基础 PTX kernel 逐位精确**：9 个通用算子加 4 个量化融合 GEMV 核（Q8_0/Q4_K/Q6_K/BF16），与 MoonBit 孪生实现、ggml 权威实现三方一致（实测相对误差 0，验证块取自真实 GGUF）；后续 L37–L39 又扩展了 Q5_K/IQ 系列融合核、设备查表与 qwen4exp SSM delta GPU 核。
-- **0.8B 模型整体驻留显存，逐字节无损**：284 个张量共 800,881,920 B（763.8 MiB）原始量化字节直传设备，回读比对 0 差异；6 个注意力层的 KV cache 与 18 个 recurrent 层的 SSM 状态同在设备。
-- **设备能力实测基准**：设备内拷贝 147.4 GB/s（128 MiB）/ 137.9 GB/s（512 MiB），pinned H2D 26.4 GB/s（CUDA event 计时）。
-- **接入层循环后的推算上界**：0.8B 全驻显存约 172 tok/s（每 token 0.801 GB ÷ 138 GB/s ≈ 5.8 ms；主机路径为 0.319）；hy-mt3 30B 分层驻留约 22.9 tok/s（token 无关权重 1.64 GiB 常驻，跨 PCIe 字节 2.50 → 1.15 GB；零常驻为 10.6 tok/s）。端到端验收门槛 ≥50 tok/s。
-
-进行中：设备端注意力（逐头交错 q+gate、sigmoid 门控、分段 RoPE）、设备端 SSM step 核（18 层）、设备端 LM head、统一层循环。详见 `docs/blueprints/L14-pure-gpu-path.md`。
+- **基础算子与量化融合内核**：9 个通用 PTX 算子 + Q4_0/Q8_0/Q5_0/Q4_K/Q5_K/Q6_K/BF16/IQ1_S/IQ2_XXS/IQ2_XS/IQ1_M 融合 GEMV（含设备查表）+ qwen4exp SSM delta / HC 小算子 + Muse interleaved RoPE / attention gate，均与 MoonBit/ggml 对拍；0.8B 284 张量共 800,881,920 B 原始量化字节全驻留显存、回读 0 差异，6 个注意力层 KV 与 18 个 recurrent 层 SSM 状态同在设备（`docs/evidence/p1-*.log`）。
+- **0.8B / qwen35**：设备端注意力、SSM step、LM head 与统一层循环已接入引擎测试（`moon test` P1-x；`P1-7d GEN` 与 host anchor 逐 token 一致；native debug `P1-9b PERF` 约 60 tok/s）；`bench`/`full` CLI 仍保留主机 FP32 参考路径用于逐阶段对拍。
+- **大模型 GPU 路径**：hy_v3 30B（`hy_forward_build` + `hy_generate_dev`，ModelRunner 在 `GpuPtx` 下选用；另有 `hyfull` 主机路径）、qwen4exp（融合 GEMV + 异步切片预取 + Tier0 常驻 + SSM delta 设备状态）、MiniCPM5/DSpark（批量验证、融合 Q4_K/Q6_K/BF16 GEMV、融合注意力与 reader 预取）、Gemma4/MedGemma（批处理 prefill、FlashAttention、paged KV）、Nanbeige（Q8_0 looped GPU 路径 `nbgpu`）、Muse-Glimmer 30B（52 层 GPU 路径，chunk=32 批处理 prefill）。
+- 详细演进与实测见 `docs/blueprints/L14-pure-gpu-path.md`、L37–L45 蓝图与 `docs/evidence/l37-*.log`–`l45-*.log`。
 
 ## 设计原则
 
@@ -196,26 +194,28 @@ MoonBit 控制层
 
 ## 目录结构
 
-源码集中在 `src/`，根目录只保留 `moon.mod`、文档、脚本与许可文件。
+源码集中在 `src/`，根目录保留 `moon.mod`、`moonrun.sh`、README、许可与生成接口摘要 `pkg.generated.mbti` 等。
 
 ```text
 src/
-  api.mbt table.mbt error.mbt                 句柄、表、错误类型
-  kernels.mbt block.mbt                       算子与 decoder block
-  runtime.mbt sequence.mbt runner.mbt         采样、序列状态机、调度
-  weights.mbt lazy_weights.mbt                快照加载、GGUF 直连、惰性读取
-  ssm.mbt stack.mbt                           Gated Delta Net 与完整层堆叠
-  moe.mbt gemma4.mbt hy_v3.mbt                MoE 路由与架构前向
-  discover.mbt catalog.mbt catalog_load.mbt   模型发现与目录
-  server.mbt service.mbt tokenizer.mbt        HTTP 服务与 tokenizer
-  full_forward.mbt selfcheck.mbt main.mbt     完整前向、契约验收、CLI harness
-  engine/     纯 GPU 引擎重写库包：GGUF 读取、架构描述、分层驻留、
-              设备端状态、融合 GEMV PTX、带宽基准（L14）
-  console/    独立库包：类型化 HTML 构建与 /ui 控制台页面
-ffi/        原子 C ABI stub 与 MoonBit 声明
-tools/      GGUF 导出、量化张量、tokenizer、GIDX、下载与批处理脚本
-docs/       蓝图、调研、交付报告与证据日志
-tests/      MKW1 加载器单测夹具
+  api.mbt table.mbt error.mbt                 句柄表、错误码与 C ABI 封装
+  kernels.mbt block.mbt                       基础算子目录与 decoder block
+  runtime.mbt sequence.mbt runner.mbt         采样、序列状态机、连续批处理
+  weights.mbt lazy_weights.mbt weight_store.mbt  MKW1/GIDX 权重加载与存储
+  ssm.mbt stack.mbt full_forward.mbt          Gated Delta Net、完整层堆叠与文本前向
+  moe.mbt gemma4.mbt hy_v3.mbt minicpm5.mbt dspark.mbt qwen4_forward.mbt  各架构主机前向
+  model_spec.mbt spec_json.mbt exec_policy.mbt model_configs.mbt  ModelSpec 与执行策略
+  discover.mbt catalog.mbt catalog_load.mbt workbench.mbt  模型发现、目录与工作台
+  server.mbt service.mbt tokenizer.mbt tokenizer_sp.mbt    HTTP 服务与两套 tokenizer
+  selfcheck.mbt selfcheck_nodes.mbt main.mbt  自洽性契约、节点化自检与 CLI
+  engine/     引擎库包：GGUF/ModelSpec/架构描述、WeightPlane 分层驻留与专家流式、
+              设备状态、PTX kernel（基础/量化融合/批处理/FlashAttention/paged KV）、
+              各模型 GPU runner（hy_v3/gemma4/minicpm5+dspark/qwen4exp/muse/nanbeige）
+  console/    独立库包：类型化 HTML 构建与 /ui 工作台页面
+ffi/         原子 C ABI stub 与 MoonBit 声明
+tools/       GGUF 导出、量化张量、tokenizer、GIDX、下载与批处理脚本
+docs/        蓝图、调研、交付报告、论文素材与证据日志
+tests/       MKW1 加载器测试夹具
 ```
 
 `docs/` 内的蓝图与报告保留原工作区视角的路径写法：原 `tir-moon/moonkuda/` 对应本仓库根目录，原 `docs/evidence/moonkuda/` 对应本仓库 `docs/evidence/`。
@@ -289,7 +289,7 @@ qwen3-8-0-8b-distill-qwen3-8-0-8b-distill-q8-0-gguf
 qwen3-5-2b-qwen3-5-2b-q4-k-m-gguf
 ```
 
-快照与 tokenizer 放在 `<root>/.moonkuda/`，文件名与 catalog 中的 `key` 对应；`snapshot_ready=false` 的模型不参与服务。响应中的 `engine_scope=single-full-attention-layer` 标明 HTTP 服务仍走旧单层路径，完整层堆叠通过 `full` 子命令提供。
+快照与 tokenizer 放在 `<root>/.moonkuda/`，文件名与 catalog 中的 `key` 对应；`snapshot_ready=false` 的模型不参与服务。`serve` 通过 `ModelRunner` 选择后端：MKW1 快照 HostDecoder 返回 `engine_scope=full-stack`，GIDX HostDecoder 返回 `gidx-host-decoder`，SigmoidMoe（hy_v3 宿主 / MiniCPM5 宿主路径）返回 `gidx-multi-token`；未就绪或未支持后端（如 `Qwen4Gpu`）返回空 token 并标记 `forward-pending`/`runner-error`。`/v1/chat/completions` 的 `engine_scope` 字段目前固定为历史值 `single-full-attention-layer`，不代表实际前向后端；完整层/GPU CLI 路径（`full`、`q4full`、`hyfull`、`m5gpu`、`m5dsparkgpu`、`g4gpu`、`muse`、`nbgpu` 等）仍以 CLI 为准。
 
 ### 控制台与开关
 
@@ -347,7 +347,7 @@ HTTP 层已补齐 CORS 响应头与 OPTIONS 预检，并同时接受 `/v1/...` �
 
 ## 质量状态与度量
 
-服务的生成路径已接到**真实完整层**（`engine_scope=full-stack`）：真实权重、真实词表 LM head、增量 KV，不再是早期 16 词表代理头。响应携带 `metrics`：`ttft_ms`、`tpot_ms`、`tokens_per_s`、`bytes_per_token`。
+服务的生成路径已接到**真实完整层**（HostDecoder 的 `engine_scope=full-stack`；GIDX HostDecoder 为 `gidx-host-decoder`；SigmoidMoe 为 `gidx-multi-token`）：真实权重、真实词表 LM head、增量 KV，不再是早期 16 词表代理头。响应携带 `metrics`：`ttft_ms`、`tpot_ms`、`tokens_per_s`、`bytes_per_token`。
 
 ```bash
 # 单模型生成度量（引擎侧）
@@ -356,21 +356,21 @@ HTTP 层已补齐 CORS 响应头与 OPTIONS 预检，并同时接受 `/v1/...` �
 pwsh tools/bench_models.ps1
 ```
 
-本机实测（RTX 5060 Laptop 8GB，release 构建、3 轮中位数、权重预热后；GPU 与强制 CPU 同会话交替）：
+以下为历史 CLI 主机 FP32 路径（`bench`/`full`；与设备层循环入口不同）的本机基线（RTX 5060 Laptop 8GB，release 构建、3 轮中位数、权重预热后）：
 
 | 项 | 实测值 |
 | --- | --- |
 | 0.8B 吞吐（release / debug） | 0.319 / 0.145 tok/s |
 | hy-mt3 30B 单 token 全前向（release） | 25.1 s（层 17.3 s + LM head 7.3 s），top-10 与 debug 逐位一致 |
-| GPU 档 vs 强制 CPU 档（0.8B，交替 3 轮） | 0.31220 vs 0.31220 tok/s，四位小数相同 |
+| 历史 GPU 档 vs 强制 CPU 档（0.8B CLI host 路径，交替 3 轮） | 0.31220 vs 0.31220 tok/s，四位小数相同 |
 | 设备内拷贝带宽 | 147.4 GB/s（128 MiB）/ 137.9 GB/s（512 MiB） |
 | PCIe pinned H2D | 26.4 GB/s |
 
-GPU 档与强制 CPU 档同速说明生产前向尚未接入设备算子：0.8B 全部计算在主机标量循环完成。设备侧算子层已建成并逐位对拍（见「纯 GPU 引擎重写」），接入层循环后的推算上界为 0.8B 约 172 tok/s、hy-mt3 30B 分层驻留约 22.9 tok/s。历史读数（12-08 的 0.205 tok/s）经 worktree A/B 证明为机器状态差异而非代码回退。
+设备层循环已在引擎测试中接入（native debug `P1-9b PERF` 当前约 60 tok/s；`P1-7d GEN` 与 host anchor 逐 token 一致），0.8B 284 张量 800,881,920 B 全驻留回读 0 差异。历史 12-12 审计中 GPU 档与强制 CPU 档同速只反映当时 CLI host 路径，不代表当前设备路径；12-08 的 0.205 tok/s 读数经 worktree A/B 证明为机器状态差异而非代码回退。
 
 **C5 状态（2026-12-09）**：回复可读性已恢复。`The capital of France is` 现在贪心输出 ` Paris, and the`；`Japan` / `Germany` / `2 + 2 =` 分别得到 ` Tokyo` / ` Berlin.` / ` 4`，同一提示两次运行逐位一致。根因是两处前向语义错误：SSM 卷积窗口的 kernel tap 顺序反向（`src/ssm.mbt`），以及 `post_attention_norm` 的输入漏掉 attention 残差（`src/stack.mbt`、`src/ssm.mbt`）。修复与前后证据见 `docs/evidence/c5-root-cause-2026-12-09.log`。
 
-### 本轮修复的十处缺陷
+### 早期主机前向修复记录（八处）
 
 1. `moonku_emb_token` 与 `moonku_emb_dot` 的权重布局：GGUF 的 `[dim, vocab]` 是 dim 最快维，原实现按 vocab-major 读取，嵌入与 LM head 全部取错元素。
 2. `stack.mbt` / `ssm.mbt` 的 gemv：原为 `w[o + i*out_dim]`（转置），应为 GGML 的 `w[i + o*in_dim]`。
@@ -385,7 +385,7 @@ GPU 档与强制 CPU 档同速说明生产前向尚未接入设备算子：0.8B 
 
 ### 0. 当前测试方式与边界（无独立安装包 / 无本地路由）
 
-MoonKUDA 目前是 **MoonBit 源码 + 原生 CLI/测试工程**：尚未打包为独立安装包/发行版二进制分发，也不提供本地模型自动路由或通用 model-picker；最新 GPU 路径（MiniCPM5 `m5gpu`/`m5dsparkgpu`、DSpark、qwen4exp GPU 等）未接入 HTTP 服务。仓库里的 `serve --catalog` 是已接入旧单层/快照路径的 loopback HTTP 服务示例，不等于通用本地路由，也不覆盖上述最新 GPU CLI。
+MoonKUDA 目前是 **MoonBit 源码 + 原生 CLI/测试工程**：尚未打包为独立安装包/发行版二进制分发，也不提供本地模型自动路由或通用 model-picker；专用 GPU CLI 路径（MiniCPM5 `m5gpu`/`m5dsparkgpu`、qwen4exp `q4full`、gemma4 `g4gpu`、Muse `muse`、Nanbeige `nbgpu` 等）未接入 HTTP 服务。仓库里的 `serve --catalog` 是基于 `ModelRunner` 的 loopback HTTP 服务：支持 service-ready 的 HostDecoder 与 SigmoidMoe 路径（MKW1 快照、GIDX HostDecoder、hy_v3/MiniCPM5 宿主路径），不等于通用本地路由，也不覆盖上述 GPU CLI。
 
 因此当前测试仍由开发者或 agent 在工作区终端直接调用命令完成：agent 负责确认模型/索引路径存在、选择具体 CLI 与参数、运行 `moon check/build/test` 或模型 smoke，并解析输出中的 `TOKENS`、`TIMING`、`STATS`、`PHASES`、`PLANE` 与 PASS/SKIP 标记做逐 token 对拍。仓库**没有** `moonkuda test --model ...` 这类自动发现/路由测试入口，也没有可直接交给外部 harness 的统一运行接口；纯逻辑/算子测试不需要真实大模型权重，但完整模型 CLI smoke 需要本地自备 GGUF/MKW1 权重（权重不入库，GIDX 内记录的是本机绝对路径）。
 
@@ -415,7 +415,7 @@ moon test --target native --no-parallelize
 ```bash
 moon check --target native --deny-warn
 moon build --target native
-moon test --target native          # 174/174；包含 GPU 算子、qwen35 0.8B 设备路径、qwen4 配置/router、Nanbeige tiny F32/Q8_0 fixture 与 GPU 层常驻/预取、MiniCPM5 ModelSpec sidecar/ids 解析、DSpark draft GIDX 元数据、统一 tokenizer 分派、L42 ModelSpec/specdump、统一 Host Runner、ExecPolicy/ExecutionPlan、SpecCapability/workbench 缺失节点、L42 防回归、L43 sidecar、ModelRunner（含 hy_v3 设备后端）与节点化自检测试
+moon test --target native          # 176/176；包含 GPU 算子、qwen35 0.8B 设备路径、qwen4 配置/router、Nanbeige tiny F32/Q8_0 fixture 与 GPU 层常驻/预取、MiniCPM5 ModelSpec sidecar/ids 解析、DSpark draft GIDX 元数据、统一 tokenizer 分派、L42 ModelSpec/specdump、统一 Host Runner、ExecPolicy/ExecutionPlan、SpecCapability/workbench 缺失节点、L42 防回归、L43 sidecar、ModelRunner（含 hy_v3 设备后端）与节点化自检测试
 ```
 
 `moon test` 默认并行执行测试可执行文件（需要 GPU 的测试在 RTX 5060 8 GB 上已可通过；
@@ -508,7 +508,7 @@ qwen4exp 可用环境开关做 A/B 与回退：
 
 **支持**。当前非 MoE 前向覆盖 **Qwen3.8-0.8B** 与 **Qwen3.5-2B**（`qwen35` 架构：全注意力 +
 Gated Delta Net SSM 完整层，使用 MKW1 快照 `.bin` + 同目录 `.idx`），且引擎测试覆盖 0.8B
-全驻显存纯 GPU 路径（`moon test --target native` 内 P1-x 测试，0.8B device decode 约 93 tok/s 量级）。
+全驻显存纯 GPU 路径（`moon test --target native` 内 P1-x 测试，native debug `P1-9b PERF` 约 60 tok/s）。
 另已接入 **Nanbeige4.3-3B**（`nanbeige` Looped Transformer：22 物理层 ×2 圈、hidden 3072、
 48/8 heads、head_dim 128、full-head RoPE theta=1.2e8、SwiGLU、独立 lm_head；MKW1 v2 F32
 快照 16.68 GB，主机 F32 流式前向），使用 `nbfull` 或 `full`（按 ModelSpec.arch_id 自动识别，
@@ -540,7 +540,7 @@ python tools/export_hf_tokenizer.py models/candidates/Nanbeige4.3-3B \
 ```
 
 注意：MKW1 快照的 CLI `bench`/`full` 当前仍走主机 FP32 编排（0.8B release 约 0.319 tok/s、
-debug 约 0.145 tok/s），与引擎测试中的纯 GPU 设备层循环（93 tok/s）不是同一条入口；
+debug 约 0.145 tok/s），与引擎测试中的纯 GPU 设备层循环（native debug 约 60 tok/s）不是同一条入口；
 不要用 CLI host 吞吐误解设备算子能力。
 
 ### 4. 模型适用范围与“允许用别的模型吗”
@@ -552,7 +552,7 @@ debug 约 0.145 tok/s），与引擎测试中的纯 GPU 设备层循环（93 tok
   - `hy_v3`（Hy-MT3-30B-A3B，MoE，`hyfull` / `selfcheck`）
   - `qwen35`（Qwen3.8-0.8B / Qwen3.5-2B，非 MoE，`bench` / `full`；引擎测试）
   - `gemma4`（Gemma4 26B A4B MoE，`gfull` 主机 + `g4gpu`/`gemma4gpu` GPU 原生，部分契约 SKIPPED；E4B 的 PLE / 共享 KV 尚未支持）
-  - `nanbeige`（Nanbeige4.3-3B，Looped Transformer 22 物理层 ×2 圈，非 MoE；`nbfull` / `full`；主机 FP32 流式前向，tiny fixture 单测 + 真实权重冒烟）
+  - `nanbeige`（Nanbeige4.3-3B，Looped Transformer 22 物理层 ×2 圈，非 MoE；`nbfull` / `full` 主机 F32/Q8_0 与 `nbgpu` Q8_0 GPU looped 前向；tiny fixture 单测 + 真实权重冒烟）
   - `minicpm5_moe`（MiniCPM5-15B-A2.5B，28 层，160/16 MoE + gated attention；`m5full` / `m5gen` / `m5prompt` / `selfcheck` 主机 Q4_K_M GIDX 流式前向；`m5gpu` GPU 原生前向：Tier0 常驻 + WeightPlane 专家流式）；配对 `dflash` DSpark draft 由 `m5dspark`（主机）与 `m5dsparkgpu`（GPU 原生）贪心投机解码（目标层 hidden 提取 + 5 层 Qwen3 draft + 7-token 块 + Markov/Confidence head）
 - **不支持任意 GGUF 通用推理**：没有实现 Llama / Mistral / 通用 Qwen2 dense / DeepSeek 等架构的
   tensor 映射与完整前向；`ginfo` 只能读元数据，workbench 会把这类模型标为 `forward-pending`，
@@ -566,13 +566,10 @@ debug 约 0.145 tok/s），与引擎测试中的纯 GPU 设备层循环（93 tok
 
 ### 5. 服务与工作台边界
 
-- HTTP 服务 `/v1/completions` 对 MKW1 快照小模型返回 `engine_scope=full-stack`（真实完整层）；
-  对 GIDX MoE 大模型（qwen4exp/hy-mt3）的完整 GPU 前向目前主要通过 CLI `q4full`/`hyfull`/`selfcheck` 与
-  引擎测试验证，HTTP 服务仍未接入 qwen4exp 的长上下文/完整 GPU 路径，走旧单层/探针路径时响应会标明
-  `engine_scope=single-full-attention-layer`，不要将其等同于 CLI 的 GPU 加速前向。
+- HTTP 服务通过 `ModelRunner` 生成：MKW1 快照 HostDecoder 的 `/v1/completions` 响应 `engine_scope=full-stack`，GIDX HostDecoder 为 `gidx-host-decoder`，SigmoidMoe（hy_v3 宿主 / MiniCPM5 宿主路径）为 `gidx-multi-token`；未就绪或未支持后端返回空 token 并标记 `forward-pending`/`runner-error`。`Qwen4Gpu`（qwen4exp）的 `service_ready=false`，仍以 CLI `q4full`/`selfcheck` 与引擎测试验收；`/v1/chat/completions` 的 `engine_scope` 字段目前固定为历史值 `single-full-attention-layer`，不代表实际后端。
 - qwen4exp 目前仅支持短窗口 `pos<4`；QSA 长上下文 indexer、服务接线与并发批处理仍是后续 T5 项。
-- Nanbeige4.3-3B 目前只走 CLI `nbfull`/`full` 主机 F32 流式前向（无 GPU kernel、无量化快照、无服务/catalog 接入）；单 token 需流式读取约 27 GB F32 权重，属于正确性冒烟口径。
-- MiniCPM5-15B-A2.5B 提供主机 GIDX 流式（`m5full`/`m5gen`/`m5prompt`/`m5dspark`，本机 debug 目标约 13–14 s/token）与 GPU 原生路径（`m5gpu`/`m5dsparkgpu`：target Tier0 常驻 + WeightPlane 专家流式，draft 与上下文 KV/Markov 链在设备执行）。`m5dsparkgpu` 在 layer-major 批量验证（B 个验证位置共享静态权重与并集专家切片，B≤8）+ 批量 prompt prefill 之上，加入融合多头因果 GQA+门控 kernel、融合 SiLU/scale-add、批量 Q4_K/Q6_K/BF16 GEMV（权重跨 token 复用）、融合专家 gate/up（`gemv_q4k_dual`）与 down+scale+accumulate（`gemv_q6k_scaled_add`）、draft 块批量投影与融合非因果注意力、置信度前缀早停，默认 `p_min=0.7, batch=1`；`max_new<=8` 短生成走批量 prompt prefill + 纯 target 贪心快路径（跳过 draft）。显存侧将 draft 的 `markov_w1`（66.8 MB）移出常驻（每槽位只从 host 反量化并上传 512 B 行），expert Tier1 预算改为保留 768 MiB 后上限 5.2 GB，后台 reader 扩为 256 槽 × 4 worker（单一 pinned 分配），同层专家并集可整层预取且 32-token 生成中 evictions=0；构建期 staging 缩为 224/72 MiB 并先释放再挂 reader。同会话 A/B（native debug）：32-token DSpark 3.36–3.38 s vs 纯 target 4.27–4.39 s（快约 21–24%，输出逐 token 一致）；12-token prompt+4 token 1.44 s vs 2.05 s（快约 30%）；8-token 1.48 s vs 1.81 s（快约 18%）。仍无 HTTP 服务接入；DSpark 仅贪心验证，无概率拒绝采样/置信度调度器，且 `sample_from_anchor=false` 格式未处理。
+- Nanbeige4.3-3B 有两条 CLI 路径：`nbfull`/`full` 主机 F32/Q8_0 流式前向（单 token 约 27 GB F32 权重读取，正确性冒烟口径）与 `nbgpu` Q8_0 GPU looped 前向（层常驻 + 流式层 NVMe 预取）；HTTP 服务/workbench catalog 尚未以 `nbgpu` GPU 路径接入。
+- MiniCPM5-15B-A2.5B 提供主机 GIDX 流式（`m5full`/`m5gen`/`m5prompt`/`m5dspark`，本机 debug 目标约 13–14 s/token）与 GPU 原生路径（`m5gpu`/`m5dsparkgpu`：target Tier0 常驻 + WeightPlane 专家流式，draft 与上下文 KV/Markov 链在设备执行）。`m5dsparkgpu` 在 layer-major 批量验证（B 个验证位置共享静态权重与并集专家切片，B≤8）+ 批量 prompt prefill 之上，加入融合多头因果 GQA+门控 kernel、融合 SiLU/scale-add、批量 Q4_K/Q6_K/BF16 GEMV（权重跨 token 复用）、融合专家 gate/up（`gemv_q4k_dual`）与 down+scale+accumulate（`gemv_q6k_scaled_add`）、draft 块批量投影与融合非因果注意力、置信度前缀早停，默认 `p_min=0.7, batch=1`；`max_new<=8` 短生成走批量 prompt prefill + 纯 target 贪心快路径（跳过 draft）。显存侧将 draft 的 `markov_w1`（66.8 MB）移出常驻（每槽位只从 host 反量化并上传 512 B 行），expert Tier1 预算改为保留 768 MiB 后上限 5.2 GB，后台 reader 扩为 256 槽 × 4 worker（单一 pinned 分配），同层专家并集可整层预取且 32-token 生成中 evictions=0；构建期 staging 缩为 224/72 MiB 并先释放再挂 reader。同会话 A/B（native debug）：32-token DSpark 3.36–3.38 s vs 纯 target 4.27–4.39 s（快约 21–24%，输出逐 token 一致）；12-token prompt+4 token 1.44 s vs 2.05 s（快约 30%）；8-token 1.48 s vs 1.81 s（快约 18%）。GPU 原生路径（`m5gpu`/`m5dsparkgpu`）未接入 HTTP 服务（HTTP 的 GIDX/SigmoidMoe 路径只覆盖宿主前向）；DSpark 仅贪心验证，无概率拒绝采样/置信度调度器，且 `sample_from_anchor=false` 格式未处理。
 
 ## CLI 验收入口
 
@@ -590,6 +587,8 @@ debug 约 0.145 tok/s），与引擎测试中的纯 GPU 设备层循环（93 tok
 | `gfull <gidx> <token>` | gemma4 30 层主机完整前向 |
 | `g4gpu <target.gidx|model.gguf> <id1,id2,...> [max_new_tokens]`（别名 `gemma4gpu`） | gemma4 GPU 原生前向/贪心生成（Tier0 常驻 + WeightPlane 专家流式；prompt token ids 需含 BOS=2）；`G4GPU MODEL:` 行区分旧 Gemma 4 QAT Q4_0 与 MedGemma 2 26B-A4B Q4_K_M |
 | `hyfull <gidx> <token>` | hy_v3 48 层完整前向 |
+| `q4full <gidx> <token>` | qwen4exp 40 trunk 层 GPU 加速完整前向（融合 GEMV/预取/SSM delta/Tier0；当前 `pos<4`） |
+| `layerdump <gidx> <token>` | hy_v3 分层 hidden/RMS 诊断输出 |
 | `selfcheck <gidx>` | 一次运行 C1-C5 自洽性契约 |
 | `discover --roots <a;b> --gidx-dir <dir> --out <file>` | 扫描多个根目录的 GGUF，关联 GIDX 索引，写出 catalog |
 | `serve --catalog <path> --host <addr> --port <n> --idle-unload <sec>` | 零预加载 HTTP 服务；按请求唤醒模型，空闲释放 |
@@ -625,7 +624,7 @@ SKIPPED 表示该架构的对应契约尚未定义；引擎不对其下结论，
 
 | 检查项 | 结果 | 证据 |
 | --- | --- | --- |
-| `moon check` / `moon test` | 0 error；176/176 通过（`check_l42_rules.py` 118 文件 / 40,709 行 0 违规） | 本地构建输出；L45 证据 `docs/evidence/l45-p4-paged-kv-2026-12-24.log`、`docs/evidence/l45-p5-muse-glimmer-gpu-2026-12-24.log`、`docs/evidence/l45-p5-muse-glimmer-batch-2026-12-24.log` |
+| `moon check` / `moon test` | 0 error；176/176 通过（`check_l42_rules.py` 118 文件 / 41,319 行 0 违规） | 本地构建输出；L45 证据 `docs/evidence/l45-p4-paged-kv-2026-12-24.log`、`docs/evidence/l45-p5-muse-glimmer-gpu-2026-12-24.log`、`docs/evidence/l45-p5-muse-glimmer-batch-2026-12-24.log`、`docs/evidence/l45-p5-engine-audit-2026-12-24.log`、`docs/evidence/l45-p5-engine-audit-followup-2026-12-24.log` |
 | L42 Phase 4 收敛 | tokenizer 统一分派、service bind/completion 收敛、catalog/workbench 保存 tree_path/capability/missing_nodes、selfcheck 由 spec 生成 `SC SPEC`；qwen4exp/hy_v3/gemma4 selfcheck PASS | `docs/evidence/l42-phase4-service-tokenizer-selfcheck-2026-12-18.log` |
 | L42 Phase 5 清理与防回归 | `tools/check_l42_rules.py` 扫 92 个源文件/10 个收敛结构文件 0 违规；fixture 必须带 `.spec.json`；旧 legacy 分支降级并留说明；`runnercheck`/`selfcheck` 回归 PASS | `docs/evidence/l42-phase5-cleanup-guard-2026-12-18.log` |
 | L43 Phase 0 sidecar 迁移 | `LazySnapshot.source_path` + `specwrite`；qwen4-exp/hy-mt3/gemma4moe GIDX 全部 `META: source=*.spec.json`；162/162，selfcheck/q4full 基线不变 | `docs/evidence/l43-phase0-spec-sidecar-2026-12-19.log` |
@@ -682,17 +681,17 @@ bash tools/run_batch_tests.sh \
 | hy_v3 / Hy-MT3-30B-A3B | 48 层、dim=2048、heads=32/4、128 专家 / top-8、ffn_exp=768、sigmoid gating、`expert_weights_norm=1`、scale=2.826、RoPE base=11158840；`selfcheck` 全项 PASS |
 | nanbeige / Nanbeige4.3-3B | 22 物理层 ×2 圈 Looped Transformer、hidden=3072、heads=48/8、head_dim=128、full-head RoPE theta=1.2e8、SwiGLU、独立 lm_head（tie=false）、每圈后共享 RMSNorm；201 张量 4.17B BF16；MKW1 F32 快照 16.68 GB + tokenizer.mkt1；新增 `tools/export_nanbeige_gguf.py` 导出 Q8_0 GGUF/GIDX（4,430,832,320 B）与 `.spec.json`，主机 `nbfull` 与 GPU `nbgpu` 都支持 Q8_0 GIDX；GPU looped runner 复用 RMSNorm/fused Q8 GEMV/RoPE/plain GQA/SwiGLU/LM-head argmax，按 `mem_get_info` 动态规划常驻层（本机 auto 22/22；强制 `resident=17` 时 5 层经 `SliceReader` NVMe 预取），真实 Q8_0 tokens=[13,13] 与 F32 锚点一致；tiny Q8_0 fixture 输出 [17,31] 与 F32 tiny 对拍一致；HTTP 服务/catalog 接入待后续 |
 | qwen4exp / Qwen4-35B-A3B | 41 层（40 trunk + blk.40 MTP 排除）、256 专家 / top-8、RoPE dim=64；两分片下载完成；元数据、IQ1_S 切片、反量化、HC/PLE/SSM/短窗口注意力/MoE 与 selfcheck C1–C5 全 PASS。端到端已 GPU 化（`q4full` 约 0.30–0.47 s/token，相对 host 34 s/token 约 70–110×；Q4_K/Q8_0/Q5_K/IQ/BF16 融合 + MoE/共享专家批处理 + Tier0 1.46 GB 权重常驻 VRAM + PLE BF16 GPU GEMV + SSM delta 设备常驻 + HC/SSM 小算子 GPU）；QSA 长上下文 indexer（pos>=4）、剩余 host 侧 SSM/HC/MoE 编排与服务接线待后续 |
-| minicpm5_moe / MiniCPM5-15B-A2.5B | 28 层，layer 0 dense + 27 层 MoE（160 专家 / top-16、expert_ffn=512、1 共享专家）、sigmoid router + exp_probs_b.bias、weights_norm、scale=3.66、GQA 32/2×128、attention_gate、FullNeoX RoPE theta=5e6、tie=false、vocab=130560；Q4_K_M GIDX 主机流式前向 `m5full`/`m5gen`/`m5prompt` 与 `selfcheck` C1–C5 全 PASS；配对 dflash DSpark draft（5 层 Qwen3 骨架 + fc[10240,2048] + enc norm + markov_w1/w2[256,130560] + conf_proj[2304,1]，block_size=7、mask=5、target_layers=[1,7,13,19,25]）已原生接入 `m5dspark`：目标层 hidden 收集、draft 上下文 KV 注入、非因果块前向、Markov 链式 bias、置信度头与贪心验证；当前仅主机贪心路径（无概率拒绝采样/调度器/GPU） |
+| minicpm5_moe / MiniCPM5-15B-A2.5B | 28 层，layer 0 dense + 27 层 MoE（160 专家 / top-16、expert_ffn=512、1 共享专家）、sigmoid router + exp_probs_b.bias、weights_norm、scale=3.66、GQA 32/2×128、attention_gate、FullNeoX RoPE theta=5e6、tie=false、vocab=130560；Q4_K_M GIDX 主机流式前向 `m5full`/`m5gen`/`m5prompt` 与 `selfcheck` C1–C5 全 PASS；配对 dflash DSpark draft（5 层 Qwen3 骨架 + fc[10240,2048] + enc norm + markov_w1/w2[256,130560] + conf_proj[2304,1]，block_size=7、mask=5、target_layers=[1,7,13,19,25]）已原生接入 `m5dspark`：目标层 hidden 收集、draft 上下文 KV 注入、非因果块前向、Markov 链式 bias、置信度头与贪心验证；另有 GPU 原生路径 `m5gpu`/`m5dsparkgpu`（Tier0 常驻 + WeightPlane 专家流式 + DSpark 设备验证）；仍仅贪心验证，无概率拒绝采样/置信度调度器/HTTP 接入 |
 
 能力边界如下：
 
-- 生成 token 来自真实权重，但文本连贯性与困惑度未纳入契约；tokenizer `decode` 逐 token 拼接字节，未处理跨 token 的 UTF-8 边界。
-- 小模型与 hy_v3 生产前向仍以主机侧 FP32 编排为主；qwen4exp 已完成 GPU 加速前向（融合 GEMV + 异步切片预取 + SSM delta 设备常驻），但 HC/MoE/SSM 其余段仍有主机编排；qwen4exp / hy-mt3 尚无批量 prefill、FlashAttention 与量化 GEMM；Gemma4 / MedGemma 已有批处理 prefill、batch GEMV/32-token 宽寄存器 GEMM 与 FlashAttention prefill，但仍无 tensor-core/WMMA。
+- 生成 token 来自真实权重；tokenizer 两套 `decode` 均先拼接各 token 的原始字节再统一进行 UTF-8 解码（跨 token UTF-8 边界已处理），但文本连贯性与困惑度未纳入契约。
+- MKW1 快照的 CLI `bench`/`full` 仍走主机 FP32 参考路径；hy_v3 提供主机与 GPU（`hy_forward_build`/`hy_generate_dev`，ModelRunner 在 `GpuPtx` 下选用）两条路径；qwen4exp 已完成 GPU 加速前向（融合 GEMV + 异步切片预取 + SSM delta 设备常驻），但 HC/MoE/SSM 其余段仍有主机编排；qwen4exp / hy-mt3 尚无批量 prefill、FlashAttention 与量化 GEMM；Gemma4 / MedGemma 已有批处理 prefill、batch GEMV/32-token 宽寄存器 GEMM 与 FlashAttention prefill，但仍无 tensor-core/WMMA。
 - KV 块表与写时复制是管理层；Gemma4 / MedGemma 已实现设备内 paged KV（u64 页表、SWA 环形回收、paged flash/decode，`G4_KV_PAGED=0` 可回退 flat），其余模型的 device 侧 PagedAttention、抢占换出与 CUDA Graph 尚未实现。
 - Gemma4 / MedGemma 支持按 chunk ≤512 的批处理 prefill；其余模型全量前向仍为单 token 串行、prompt 逐 token 重算，复杂度 O(n²)。
-- HTTP 服务一次只绑定一个 ready 模型；MKW1 快照小模型服务走 full-stack，GIDX MoE 大模型（qwen4exp/hy-mt3）的完整 GPU 前向目前仍以 CLI `q4full`/`hyfull`/`selfcheck` 与引擎测试为主，服务对 GIDX 条目可能返回旧单层探针口径（`engine_scope=single-full-attention-layer`）。
+- HTTP 服务一次只绑定一个 ready 模型，并通过 `ModelRunner` 选择后端：MKW1 快照 HostDecoder 返回 `full-stack`，GIDX HostDecoder 返回 `gidx-host-decoder`，SigmoidMoe（hy_v3 宿主 / MiniCPM5 宿主）返回 `gidx-multi-token`；`Qwen4Gpu`（qwen4exp）与未支持架构 `service_ready=false`，仍以 CLI `q4full`/`hyfull`/`selfcheck` 与引擎测试验收；`/v1/chat/completions` 的 `engine_scope` 字段目前固定为历史值 `single-full-attention-layer`。
 - 小快照旧 harness 保留，用于 GPU / sim 逐阶段数值验证，但不作为新架构前向验收门槛。
-- Nanbeige4.3-3B 现有两条 CLI 路径：`nbfull`（MKW1 F32 或 Q8_0 GIDX 主机流式）和 `nbgpu`（Q8_0 GIDX GPU looped 前向，层常驻 + 流式层 NVMe 预取）；尚未接入 HTTP 服务与 workbench catalog，GPU runner 仅支持 Q8_0 矩阵 + F32 norm、F32 KV（未做 F16 KV / 批量 prefill），Q4_K 导出待补。尺寸账本与实现细节见 `docs/runtime-model-sizes.md`。
+- Nanbeige4.3-3B 现有两条 CLI 路径：`nbfull`（MKW1 F32 或 Q8_0 GIDX 主机流式）和 `nbgpu`（Q8_0 GIDX GPU looped 前向，层常驻 + 流式层 NVMe 预取）；`nbgpu` GPU 路径与 `nbfull` 主机路径主要作为 CLI 验收入口，HTTP 服务/workbench catalog 尚未以 Nanbeige GPU 路径接入；GPU runner 仅支持 Q8_0 矩阵 + F32 norm、F32 KV（未做 F16 KV / 批量 prefill），Q4_K 导出待补。尺寸账本与实现细节见 `docs/runtime-model-sizes.md`。
 
 ## 推理时模型实际尺寸（权重账本）
 
@@ -705,7 +704,7 @@ bash tools/run_batch_tests.sh \
 | `gemma4` 26B-A4B | `gemma-4-26B-A4B-it-QAT-Q4_0.gguf`：14,439,363,264 B（14.44 GB，QAT Q4_0） | GPU 原生 `g4gpu`：Tier0 静态 1,577,172,088 B（≈1.47 GiB：token_embd Q6_K 605,552,640 B + 其余常驻 971,619,448 B）；KV F32 450,560 B/position（kv_cap=64 约 27.5 MiB）；每 token 活跃专家 30×8×(2,230,272+1,115,136)=802,897,920 B（≈766 MiB）；Tier1 预算按空闲 VRAM（本机 4.71 GB），reader 64 槽×2.29 MB；4-token 输出与 llama.cpp oracle 一致，debug 约 270–310 ms/forward |
 | `gemma4` MedGemma 2 26B-A4B | `medgemma-2-26B-A4B-it-Q4_K_M.gguf`：16,392,451,136 B（16.39 GB，Q8_0/Q4_K/Q5_0/F32 混合） | GPU 原生 `g4gpu`：Tier0 静态 2,578,676,856 B（≈2.40 GiB：token_embd Q8_0 784,334,848 B + 其余 1,794,342,008 B）；KV F32 450,560 B/position（kv_cap=64 约 27.5 MiB）；每 token 活跃专家 30×8×(2,230,272+1,362,944)=862,371,840 B（≈822 MiB）；Tier1 实测 3,727,687,680 B，reader 64 槽×2,293,760 B；32-token 生成 37 forward 7.63 s（约 206 ms/forward，4.2 tok/s），前缀与 llama.cpp oracle 一致 |
 | `nanbeige` Nanbeige4.3-3B | MKW1 F32 快照 `nanbeige43-3b-full.bin`：16,679,202,816 B（16.68 GB）= emb 2.042 GB + lm_head 2.042 GB + 22 层 × 572.55 MB；Q8_0 导出 `nanbeige43-3b-q8_0.gguf`：**4,430,832,320 B**（4.43 GB，GIDX 13,102 B） | F32 主机：每 token 两圈读约 25.19 GB 层权重 + 2.04 GB lm_head ≈27.23 GB；Q8_0 GPU（seq_cap=8）：层 span 152.10 MB，lm_head 0.542 GB；本机 auto **22/22 层常驻**（alloc 3,893,874,692 B，free_after_fixed 6.84 GB）；强制 17/22 常驻 + 5 层 NVMe 预取时 `bytes_read=3,042,017,280 B`/2 token；Q4_K/BF16 尚未导出（估算整模型 Q4_K 2.35 GB / BF16 8.34 GB） |
-| `minicpm5_moe` MiniCPM5-15B-A2.5B | `MiniCPM5-15B-A2.5B-Q4_K_M.gguf`：9,115,883,936 B（8.49 GiB）= token_embd 150.41 MB + output 219.34 MB + 28 层 attn 415.00 MB + layer0 dense 32.65 MB + 27 层 MoE 静态 86.70 MB + 专家全量 8.21 GB（Q4_K/Q6_K/F32）；DSpark draft `MiniCPM5-15B-A2.5B-DSpark.gguf` 862,445,472 B | 主机 GIDX 流式：每 token 活跃 1,634,887,680 B（≈1.63 GB）；当前 debug 约 13–14 s/token（28 层 12.8 s + LM head 1.7 s），无 GPU Tier0 |
+| `minicpm5_moe` MiniCPM5-15B-A2.5B | `MiniCPM5-15B-A2.5B-Q4_K_M.gguf`：9,115,883,936 B（8.49 GiB）= token_embd 150.41 MB + output 219.34 MB + 28 层 attn 415.00 MB + layer0 dense 32.65 MB + 27 层 MoE 静态 86.70 MB + 专家全量 8.21 GB（Q4_K/Q6_K/F32）；DSpark draft `MiniCPM5-15B-A2.5B-DSpark.gguf` 862,445,472 B | 主机 GIDX 流式：每 token 活跃 1,634,887,680 B（≈1.63 GB）；debug 约 13–14 s/token（28 层 12.8 s + LM head 1.7 s）。GPU 路径（`m5gpu`/`m5dsparkgpu`）：target Tier0 常驻 + WeightPlane 专家流式，draft 5 层/上下文 KV/Markov 链设备执行；32-token DSpark 3.36–3.38 s vs 纯 target 4.27–4.39 s（native debug，同会话 A/B） |
 | MKW1 F32 快照（本机验证） | `qwen08b-full.bin`：3,009,588,950 B（3.01 GB）；`qwen2b-full.bin`：7,527,319,259 B（7.53 GB）；Sage 2B：7,527,319,262 B（7.53 GB） | 不量化，推理按 F32 载荷读取 |
 
 ## 实测参数与速度（Nanbeige Q8_0，2026-12-19）
@@ -781,6 +780,8 @@ bash tools/run_batch_tests.sh \
 | L45 P4 设备内 KV 分页（u64 页表、SWA 128 页环形回收、连续页缓冲、paged flash/decode；paged vs flat 输出一致，kv_cap 4096 容量 960 MiB vs flat 1.72 GiB） | `docs/evidence/l45-p4-paged-kv-2026-12-24.log` |
 | L45 P5 Muse-Glimmer 1.5 30B Q4_LynnStyle GPU 首版（52 层稠密、39 SWA interleaved RoPE + 13 full NoPE、16/52 层驻留 + 36 层流式、首 token 与独立 GGUF 参考一致） | `docs/evidence/l45-p5-muse-glimmer-gpu-2026-12-24.log` |
 | L45 P5 Muse-Glimmer 批处理 prompt prefill（chunk=32、token-major batch GEMV + FlashAttention 复用、13-token 12.8×、34-token 双 chunk、输出与串行一致） | `docs/evidence/l45-p5-muse-glimmer-batch-2026-12-24.log` |
+| L45 全引擎审查与加固证据 | `docs/evidence/l45-p5-engine-audit-2026-12-24.log` |
+| L45 全引擎审查残余修复证据（构建器清理/HTTP 循环/GGUF 自适应头部） | `docs/evidence/l45-p5-engine-audit-followup-2026-12-24.log` |
 | 英文版仓库说明 | `README.en.md` |
 | 多语言文档页（README → HTML + translate.js） | `docs/index.html`、`tools/build_i18n_docs.py` |
 | DSpark 开源实现调研与 MoonKUDA 对齐 | `docs/evidence/minicpm5-dspark-research-2026-12-19.md` |

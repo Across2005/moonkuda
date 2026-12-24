@@ -1,14 +1,15 @@
 # 推理时模型实际尺寸与 Nanbeige 层常驻 / NVMe 预取账本
 
-日期：2026-12-19
+日期：2026-12-19（2026-12-24 更新 Muse / MiniCPM5 GPU 与 L45 数据）
 范围：仓库当前验证/跟踪的权重索引、本地真实权重文件，以及 Nanbeige4.3-3B 的
 「大部分层常驻 VRAM + 少量层从 NVMe 预取」尺寸规划。
 
 > 说明：这份文档是**实际尺寸账本与设计基线**。仓库跟踪的
 > `docs/evidence/moonkuda/weights/*.gidx` 只有几十 KB，是索引，不是权重本身；
 > 真实 GGUF / MKW1 快照被 `.gitignore` 忽略，需按 `docs/evidence/nanbeige-research-2026-12-18.md`
-> 或索引内记录的本地路径准备。Nanbeige 的量化 GGUF/GIDX 与 GPU 层常驻/预取
-> **尚未实现**，第 5/6 节给出尺寸前提与实现边界。
+> 或索引内记录的本地路径准备。Nanbeige 的量化 GGUF/GIDX 与 GPU 层常驻/预取已在
+> L44 实现，见第 6/7 节与 `docs/evidence/l44-nanbeige-*.log`；第 2–5 节保留尺寸推导与
+> 设计口径。
 
 ---
 
@@ -251,7 +252,7 @@ loop 1: layer 0 → layer 1 → ... → layer 21  → 每圈后 RMSNorm
   `quantize` 仅实现 Q8_0/BF16 等，Q4_K 需补 ggml 量化算法）。
 - GPU runner 只接受 Q8_0 矩阵 + F32 norm；KV cache 仍是 F32（4K 上下文约 1.48 GB），
   尚未做 F16 KV；GPU 端 prefill 目前按 token 顺序执行（未做批量 prefill 优化）。
-- Nanbeige 仍未接入 HTTP 服务与 workbench catalog；单 token 变快但仍是单流 smoke 口径。
+- Nanbeige 的 `nbgpu` GPU runner 仍未接入 HTTP 服务与 workbench catalog；单 token 变快但仍是单流 smoke 口径。
 
 **结论**：第一轮已落通“Q8_0 量化导出 → GIDX/spec → 主机与 GPU looped 前向 →
 层常驻 / NVMe 预取”，本机真实 3B 权重在 8 GB 卡上 auto 22/22 常驻、强制 17/22

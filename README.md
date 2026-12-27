@@ -41,7 +41,7 @@ MoonKUDA 是 MoonBit 原生的本地大语言模型推理引擎核心。配置�
   - 覆盖 118 个非测试源文件与 37 个 PTX 文件（寄存器声明/使用自动审计 + 二进制头解析器、HTTP 服务/UTF-8、Tokenizer、KV/快照、WeightPlane、各模型 GPU 构建与执行路径定向审查）。
   - 已修确认缺陷：dequant_q4k 缺 `%w`、dequant_q6k 缺 `%sb`/重复声明（潜在于已关闭的 F32 中间路径，公开 API 启用时会 JIT 失败）；HTTP 请求 UTF-8 解码、代理对 UTF-8 编码与长度、JSON 控制字符转义；MKW1/MKT1/GIDX/.idx 与 GGUF 发现的越界/溢出/挂起防护（损坏 sidecar 返回错误而非 panic）；`upload_all` 与 8 个 scratch 分配器、`alloc_device_states` 的部分失败显存泄漏；`hy_layer` Tier0 同步失败释放与专家形状校验；`plane_fetch_expert` 预算/几何校验；GGUF `general.alignment` 与层索引排序；MiniCPM5/Hy GPU 前向 token/位置边界校验。
   - 残余项已全部修复（证据 `docs/evidence/l45-p5-engine-audit-followup-2026-12-24.log`）：gemma4/minicpm5/dspark/nanbeige 大型构建器改为 wrapper + tracker，失败时释放全部设备缓冲、scratch、reader、pinned staging 与 stream；`nb_dev_generate` 起始自动 `nb_dev_reset`；WeightPlane ring 驱逐兼容混入的 legacy 条目并释放其缓冲；HTTP 按 Content-Length 循环接收（4 MiB 上限，超限 413、损坏 400）；`read_gguf_meta` 的 `head_bytes` 改为初始窗口，不足时自动倍增至文件大小（上限 512 MiB）。
-- **当前验收口径**：`moon check --target native --deny-warn`、`moon build --target native`、`moon test --target native --no-parallelize`（GPU 全量 178 项）、`tools/check_l42_rules.py` **PASS（119 源文件 / 41,846 行，0 违规）**；CI 运行 CPU-only 子集（45 项）+ CPU sim 端到端示例（`examples/cpu_sim_smoke.ps1`）。。
+- **当前验收口径**：`moon check --target native --deny-warn`、`moon build --target native`、`moon test --target native --no-parallelize`（GPU 全量 178 项）、`tools/check_l42_rules.py` **PASS（119 源文件 / 41,846 行，0 违规）**；CI 运行 CPU-only 子集（43 项）+ CPU sim 端到端示例（`examples/cpu_sim_smoke.ps1`）。。
 - 下方保留此前各阶段（L42/L43/L44 与历史验证日志）的原始说明与实测记录。
 
 ## 已测试模型与架构（实测覆盖）
@@ -241,7 +241,7 @@ moon check --target native --deny-warn
 moon build --target native
 
 # CPU-only 单测子集（无需 GPU，CI 同款）
-moon test --target native --no-parallelize src/spec_validation_tests.mbt src/minicpm5_test.mbt src/dequant_real_blocks_test.mbt src/api.mbt src/error.mbt src/table.mbt src/runtime.mbt src/sequence.mbt src/tokenizer.mbt src/tokenizer_sp.mbt src/spec_json.mbt
+moon test --target native --no-parallelize src/spec_validation_tests.mbt src/minicpm5_test.mbt src/dequant_real_blocks_test.mbt src/api.mbt src/error.mbt src/table.mbt src/runtime.mbt src/sequence.mbt src/tokenizer_sp.mbt src/spec_json.mbt
 
 # 完整测试（178 项；GPU 测试需 Windows + NVIDIA 驱动）
 moon test --target native --no-parallelize
@@ -413,7 +413,7 @@ MoonKUDA 目前是 **MoonBit 源码 + 原生 CLI/测试工程**：尚未打包�
 moon check --target native --deny-warn
 moon build --target native
 python tools/check_l42_rules.py
-moon test --target native --no-parallelize src/spec_validation_tests.mbt src/minicpm5_test.mbt src/dequant_real_blocks_test.mbt src/api.mbt src/error.mbt src/table.mbt src/runtime.mbt src/sequence.mbt src/tokenizer.mbt src/tokenizer_sp.mbt src/spec_json.mbt
+moon test --target native --no-parallelize src/spec_validation_tests.mbt src/minicpm5_test.mbt src/dequant_real_blocks_test.mbt src/api.mbt src/error.mbt src/table.mbt src/runtime.mbt src/sequence.mbt src/tokenizer_sp.mbt src/spec_json.mbt
 moon test --target native --no-parallelize  # 需要 GPU 的全量回归（Windows + NVIDIA）
 
 # 最小 GPU/模型自检示例（需本机已准备对应权重与 GIDX）
@@ -436,7 +436,7 @@ moon test --target native --no-parallelize  # 需要 GPU 的全量回归（Windo
 moon check --target native --deny-warn
 moon build --target native
 pwsh examples/cpu_sim_smoke.ps1    # 无 GPU/权重最小示例（OVERALL: PASS / BLOCK OVERALL: PASS）
-moon test --target native --no-parallelize src/spec_validation_tests.mbt src/minicpm5_test.mbt src/dequant_real_blocks_test.mbt src/api.mbt src/error.mbt src/table.mbt src/runtime.mbt src/sequence.mbt src/tokenizer.mbt src/tokenizer_sp.mbt src/spec_json.mbt  # CPU-only 45 项
+moon test --target native --no-parallelize src/spec_validation_tests.mbt src/minicpm5_test.mbt src/dequant_real_blocks_test.mbt src/api.mbt src/error.mbt src/table.mbt src/runtime.mbt src/sequence.mbt src/tokenizer_sp.mbt src/spec_json.mbt  # CPU-only 45 项
 moon test --target native --no-parallelize  # 178 项；包含 GPU 算子、qwen35 0.8B 设备路径、qwen4 配置/router、Nanbeige tiny F32/Q8_0 fixture 与 GPU 层常驻/预取、MiniCPM5 ModelSpec sidecar/ids 解析、DSpark draft GIDX 元数据、统一 tokenizer 分派、L42 ModelSpec/specdump、统一 Host Runner、ExecPolicy/ExecutionPlan、SpecCapability/workbench 缺失节点、L42 防回归、L43 sidecar、ModelRunner（含 hy_v3 设备后端）与节点化自检测试
 ```
 
@@ -656,7 +656,7 @@ SKIPPED 表示该架构的对应契约尚未定义；引擎不对其下结论，
 
 | 检查项 | 结果 | 证据 |
 | --- | --- | --- |
-| `moon check` / `moon test` | 0 error；178 项测试（本次相关 22 项 + CI CPU 子集 45 项已 PASS）；`check_l42_rules.py` 119 文件 / 41,846 行 0 违规 | 本地构建输出；L45 证据 `docs/evidence/l45-p4-paged-kv-2026-12-24.log`、`docs/evidence/l45-p5-muse-glimmer-gpu-2026-12-24.log`、`docs/evidence/l45-p5-muse-glimmer-batch-2026-12-24.log`、`docs/evidence/l45-p5-engine-audit-2026-12-24.log`、`docs/evidence/l45-p5-engine-audit-followup-2026-12-24.log` |
+| `moon check` / `moon test` | 0 error；178 项测试（本次相关 22 项 + CI CPU 子集 43 项已 PASS）；`check_l42_rules.py` 119 文件 / 41,846 行 0 违规 | 本地构建输出；L45 证据 `docs/evidence/l45-p4-paged-kv-2026-12-24.log`、`docs/evidence/l45-p5-muse-glimmer-gpu-2026-12-24.log`、`docs/evidence/l45-p5-muse-glimmer-batch-2026-12-24.log`、`docs/evidence/l45-p5-engine-audit-2026-12-24.log`、`docs/evidence/l45-p5-engine-audit-followup-2026-12-24.log` |
 | L42 Phase 4 收敛 | tokenizer 统一分派、service bind/completion 收敛、catalog/workbench 保存 tree_path/capability/missing_nodes、selfcheck 由 spec 生成 `SC SPEC`；qwen4exp/hy_v3/gemma4 selfcheck PASS | `docs/evidence/l42-phase4-service-tokenizer-selfcheck-2026-12-18.log` |
 | L42 Phase 5 清理与防回归 | `tools/check_l42_rules.py` 扫 92 个源文件/10 个收敛结构文件 0 违规；fixture 必须带 `.spec.json`；旧 legacy 分支降级并留说明；`runnercheck`/`selfcheck` 回归 PASS | `docs/evidence/l42-phase5-cleanup-guard-2026-12-18.log` |
 | L43 Phase 0 sidecar 迁移 | `LazySnapshot.source_path` + `specwrite`；qwen4-exp/hy-mt3/gemma4moe GIDX 全部 `META: source=*.spec.json`；162/162，selfcheck/q4full 基线不变 | `docs/evidence/l43-phase0-spec-sidecar-2026-12-19.log` |
@@ -825,10 +825,10 @@ bash tools/run_batch_tests.sh \
 
 ## 持续集成、最小示例与发布
 
-- **CI**：`.github/workflows/ci.yml` 在 `windows-latest` 上运行：安装 MoonBit、`moon check --target native --deny-warn`、`moon build --target native`、`python tools/check_l42_rules.py`、CPU-only 单测子集（spec/minicpm5/dequant/api/error/table/runtime/sequence/tokenizer/sp/spec_json，共 45 项）以及 CPU sim 端到端示例（检查 `OVERALL: PASS` / `BLOCK OVERALL: PASS`）。
+- **CI**：`.github/workflows/ci.yml` 在 `windows-latest` 上运行：安装 MoonBit、`moon check --target native --deny-warn`、`moon build --target native`、`python tools/check_l42_rules.py`、CPU-only 单测子集（spec/minicpm5/dequant/api/error/table/runtime/sequence/sp/spec_json，共 43 项）以及 CPU sim 端到端示例（检查 `OVERALL: PASS` / `BLOCK OVERALL: PASS`）。
 - **最小可运行示例**：`examples/cpu_sim_smoke.ps1` 与 `examples/cpu_sim_smoke.sh`，无需 GPU 和权重，构建后以 `MOONKUDA_FORCE_SIM=1` 运行 CPU 标量孪生端到端 harness。
 - **Mooncakes**：模块名 `Across2005/moonkuda`（`moon.mod` 已设置 `readme`/`repository`/`license = "MIT"`）；发布校验命令 `moon publish --dry-run`。
-- **测试覆盖**：CPU-only 测试 45 项（tokenizer/spec/dequant/api/table/runtime/sequence 等）；完整套件 178 项，其中 GPU 测试需要 Windows + NVIDIA 驱动；本机 RTX 5060 Laptop 8GB 上通过。
+- **测试覆盖**：CPU-only 测试 43 项（spec/dequant/api/table/runtime/sequence/cli 等）；完整套件 178 项，其中 GPU 测试需要 Windows + NVIDIA 驱动；本机 RTX 5060 Laptop 8GB 上通过。
 
 ## 第三方许可与致谢
 

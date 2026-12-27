@@ -46,7 +46,7 @@ jobs:
         run: python tools/check_l42_rules.py
 
       - name: CPU-only unit tests
-        run: moon test --target native --no-parallelize src/spec_validation_tests.mbt src/minicpm5_test.mbt src/dequant_real_blocks_test.mbt src/api.mbt src/error.mbt src/table.mbt src/runtime.mbt src/sequence.mbt src/tokenizer.mbt src/tokenizer_sp.mbt src/spec_json.mbt
+        run: moon test --target native --no-parallelize src/spec_validation_tests.mbt src/minicpm5_test.mbt src/dequant_real_blocks_test.mbt src/api.mbt src/error.mbt src/table.mbt src/runtime.mbt src/sequence.mbt src/tokenizer_sp.mbt src/spec_json.mbt
 
       - name: CPU sim end-to-end example
         shell: pwsh

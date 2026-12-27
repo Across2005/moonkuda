@@ -199,7 +199,7 @@ body {
 <li>覆盖 118 个非测试源文件与 37 个 PTX 文件（寄存器声明/使用自动审计 + 二进制头解析器、HTTP 服务/UTF-8、Tokenizer、KV/快照、WeightPlane、各模型 GPU 构建与执行路径定向审查）。</li>
 <li>已修确认缺陷：dequant_q4k 缺 <code>%w</code>、dequant_q6k 缺 <code>%sb</code>/重复声明（潜在于已关闭的 F32 中间路径，公开 API 启用时会 JIT 失败）；HTTP 请求 UTF-8 解码、代理对 UTF-8 编码与长度、JSON 控制字符转义；MKW1/MKT1/GIDX/.idx 与 GGUF 发现的越界/溢出/挂起防护（损坏 sidecar 返回错误而非 panic）；<code>upload_all</code> 与 8 个 scratch 分配器、<code>alloc_device_states</code> 的部分失败显存泄漏；<code>hy_layer</code> Tier0 同步失败释放与专家形状校验；<code>plane_fetch_expert</code> 预算/几何校验；GGUF <code>general.alignment</code> 与层索引排序；MiniCPM5/Hy GPU 前向 token/位置边界校验。</li>
 <li>残余项已全部修复（证据 <code>docs/evidence/l45-p5-engine-audit-followup-2026-12-24.log</code>）：gemma4/minicpm5/dspark/nanbeige 大型构建器改为 wrapper + tracker，失败时释放全部设备缓冲、scratch、reader、pinned staging 与 stream；<code>nb_dev_generate</code> 起始自动 <code>nb_dev_reset</code>；WeightPlane ring 驱逐兼容混入的 legacy 条目并释放其缓冲；HTTP 按 Content-Length 循环接收（4 MiB 上限，超限 413、损坏 400）；<code>read_gguf_meta</code> 的 <code>head_bytes</code> 改为初始窗口，不足时自动倍增至文件大小（上限 512 MiB）。</li>
-<li><strong>当前验收口径</strong>：<code>moon check --target native --deny-warn</code>、<code>moon build --target native</code>、<code>moon test --target native --no-parallelize</code>（GPU 全量 178 项）、<code>tools/check_l42_rules.py</code> <strong>PASS（119 源文件 / 41,846 行，0 违规）</strong>；CI 运行 CPU-only 子集（45 项）+ CPU sim 端到端示例（<code>examples/cpu_sim_smoke.ps1</code>）。。</li>
+<li><strong>当前验收口径</strong>：<code>moon check --target native --deny-warn</code>、<code>moon build --target native</code>、<code>moon test --target native --no-parallelize</code>（GPU 全量 178 项）、<code>tools/check_l42_rules.py</code> <strong>PASS（119 源文件 / 41,846 行，0 违规）</strong>；CI 运行 CPU-only 子集（43 项）+ CPU sim 端到端示例（<code>examples/cpu_sim_smoke.ps1</code>）。。</li>
 <li>下方保留此前各阶段（L42/L43/L44 与历史验证日志）的原始说明与实测记录。</li>
 </ul>
 <h2 id="_1">已测试模型与架构（实测覆盖）</h2>
@@ -601,7 +601,7 @@ moon check --target native --deny-warn
 moon build --target native
 
 # CPU-only 单测子集（无需 GPU，CI 同款）
-moon test --target native --no-parallelize src/spec_validation_tests.mbt src/minicpm5_test.mbt src/dequant_real_blocks_test.mbt src/api.mbt src/error.mbt src/table.mbt src/runtime.mbt src/sequence.mbt src/tokenizer.mbt src/tokenizer_sp.mbt src/spec_json.mbt
+moon test --target native --no-parallelize src/spec_validation_tests.mbt src/minicpm5_test.mbt src/dequant_real_blocks_test.mbt src/api.mbt src/error.mbt src/table.mbt src/runtime.mbt src/sequence.mbt src/tokenizer_sp.mbt src/spec_json.mbt
 
 # 完整测试（178 项；GPU 测试需 Windows + NVIDIA 驱动）
 moon test --target native --no-parallelize
@@ -770,7 +770,7 @@ pwsh tools/bench_models.ps1
 moon check --target native --deny-warn
 moon build --target native
 python tools/check_l42_rules.py
-moon test --target native --no-parallelize src/spec_validation_tests.mbt src/minicpm5_test.mbt src/dequant_real_blocks_test.mbt src/api.mbt src/error.mbt src/table.mbt src/runtime.mbt src/sequence.mbt src/tokenizer.mbt src/tokenizer_sp.mbt src/spec_json.mbt
+moon test --target native --no-parallelize src/spec_validation_tests.mbt src/minicpm5_test.mbt src/dequant_real_blocks_test.mbt src/api.mbt src/error.mbt src/table.mbt src/runtime.mbt src/sequence.mbt src/tokenizer_sp.mbt src/spec_json.mbt
 moon test --target native --no-parallelize  # 需要 GPU 的全量回归（Windows + NVIDIA）
 
 # 最小 GPU/模型自检示例（需本机已准备对应权重与 GIDX）
@@ -790,7 +790,7 @@ moon test --target native --no-parallelize  # 需要 GPU 的全量回归（Windo
 <pre><code class="language-bash">moon check --target native --deny-warn
 moon build --target native
 pwsh examples/cpu_sim_smoke.ps1    # 无 GPU/权重最小示例（OVERALL: PASS / BLOCK OVERALL: PASS）
-moon test --target native --no-parallelize src/spec_validation_tests.mbt src/minicpm5_test.mbt src/dequant_real_blocks_test.mbt src/api.mbt src/error.mbt src/table.mbt src/runtime.mbt src/sequence.mbt src/tokenizer.mbt src/tokenizer_sp.mbt src/spec_json.mbt  # CPU-only 45 项
+moon test --target native --no-parallelize src/spec_validation_tests.mbt src/minicpm5_test.mbt src/dequant_real_blocks_test.mbt src/api.mbt src/error.mbt src/table.mbt src/runtime.mbt src/sequence.mbt src/tokenizer_sp.mbt src/spec_json.mbt  # CPU-only 45 项
 moon test --target native --no-parallelize  # 178 项；包含 GPU 算子、qwen35 0.8B 设备路径、qwen4 配置/router、Nanbeige tiny F32/Q8_0 fixture 与 GPU 层常驻/预取、MiniCPM5 ModelSpec sidecar/ids 解析、DSpark draft GIDX 元数据、统一 tokenizer 分派、L42 ModelSpec/specdump、统一 Host Runner、ExecPolicy/ExecutionPlan、SpecCapability/workbench 缺失节点、L42 防回归、L43 sidecar、ModelRunner（含 hy_v3 设备后端）与节点化自检测试
 </code></pre>
 <p><code>moon test</code> 默认并行执行测试可执行文件（需要 GPU 的测试在 RTX 5060 8 GB 上已可通过；
@@ -1120,7 +1120,7 @@ debug 约 0.145 tok/s），与引擎测试中的纯 GPU 设备层循环（native
 <tbody>
 <tr>
 <td><code>moon check</code> / <code>moon test</code></td>
-<td>0 error；178 项测试（本次相关 22 项 + CI CPU 子集 45 项已 PASS）；<code>check_l42_rules.py</code> 119 文件 / 41,846 行 0 违规</td>
+<td>0 error；178 项测试（本次相关 22 项 + CI CPU 子集 43 项已 PASS）；<code>check_l42_rules.py</code> 119 文件 / 41,846 行 0 违规</td>
 <td>本地构建输出；L45 证据 <code>docs/evidence/l45-p4-paged-kv-2026-12-24.log</code>、<code>docs/evidence/l45-p5-muse-glimmer-gpu-2026-12-24.log</code>、<code>docs/evidence/l45-p5-muse-glimmer-batch-2026-12-24.log</code>、<code>docs/evidence/l45-p5-engine-audit-2026-12-24.log</code>、<code>docs/evidence/l45-p5-engine-audit-followup-2026-12-24.log</code></td>
 </tr>
 <tr>
@@ -1747,10 +1747,10 @@ debug 约 0.145 tok/s），与引擎测试中的纯 GPU 设备层循环（native
 </table>
 <h2 id="_20">持续集成、最小示例与发布</h2>
 <ul>
-<li><strong>CI</strong>：<code>.github/workflows/ci.yml</code> 在 <code>windows-latest</code> 上运行：安装 MoonBit、<code>moon check --target native --deny-warn</code>、<code>moon build --target native</code>、<code>python tools/check_l42_rules.py</code>、CPU-only 单测子集（spec/minicpm5/dequant/api/error/table/runtime/sequence/tokenizer/sp/spec_json，共 45 项）以及 CPU sim 端到端示例（检查 <code>OVERALL: PASS</code> / <code>BLOCK OVERALL: PASS</code>）。</li>
+<li><strong>CI</strong>：<code>.github/workflows/ci.yml</code> 在 <code>windows-latest</code> 上运行：安装 MoonBit、<code>moon check --target native --deny-warn</code>、<code>moon build --target native</code>、<code>python tools/check_l42_rules.py</code>、CPU-only 单测子集（spec/minicpm5/dequant/api/error/table/runtime/sequence/sp/spec_json，共 43 项）以及 CPU sim 端到端示例（检查 <code>OVERALL: PASS</code> / <code>BLOCK OVERALL: PASS</code>）。</li>
 <li><strong>最小可运行示例</strong>：<code>examples/cpu_sim_smoke.ps1</code> 与 <code>examples/cpu_sim_smoke.sh</code>，无需 GPU 和权重，构建后以 <code>MOONKUDA_FORCE_SIM=1</code> 运行 CPU 标量孪生端到端 harness。</li>
 <li><strong>Mooncakes</strong>：模块名 <code>Across2005/moonkuda</code>（<code>moon.mod</code> 已设置 <code>readme</code>/<code>repository</code>/<code>license = "MIT"</code>）；发布校验命令 <code>moon publish --dry-run</code>。</li>
-<li><strong>测试覆盖</strong>：CPU-only 测试 45 项（tokenizer/spec/dequant/api/table/runtime/sequence 等）；完整套件 178 项，其中 GPU 测试需要 Windows + NVIDIA 驱动；本机 RTX 5060 Laptop 8GB 上通过。</li>
+<li><strong>测试覆盖</strong>：CPU-only 测试 43 项（spec/dequant/api/table/runtime/sequence/cli 等）；完整套件 178 项，其中 GPU 测试需要 Windows + NVIDIA 驱动；本机 RTX 5060 Laptop 8GB 上通过。</li>
 </ul>
 <h2 id="_21">第三方许可与致谢</h2>
 <p>MoonKUDA 自有代码采用 MIT 许可（见仓库根目录 <code>LICENSE</code>）。以下第三方项目与本仓库的关系一并声明，其上游版权与许可文本保存在 <code>LICENSE.ggml</code>：</p>

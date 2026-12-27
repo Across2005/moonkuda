@@ -33,7 +33,7 @@ This English file is the English overview of the repository. The [Chinese README
   - Coverage: 118 non-test source files plus 37 PTX files (automated register declaration/use audit, binary header parser review, HTTP/UTF-8 service, tokenizers, KV/snapshot, WeightPlane, and each model's GPU build/forward paths).
   - Confirmed defects fixed: missing `%w` in dequant_q4k and missing `%sb`/duplicate declarations in dequant_q6k (latent while the F32-intermediate path was disabled); HTTP request UTF-8 decoding, surrogate-pair UTF-8 encoding/length, JSON control-character escaping; bounds/overflow/hang guards in MKW1/MKT1/GIDX/.idx and GGUF discovery (corrupt sidecars now error instead of panicking); partial-failure VRAM leaks in `upload_all`, eight scratch allocators and `alloc_device_states`; `hy_layer` Tier0 sync-failure free and expert shape validation; `plane_fetch_expert` budget/geometry guards; GGUF `general.alignment` and sorted layer lists; MiniCPM5/Hy GPU token/position bounds.
   - Residual items all fixed (evidence `docs/evidence/l45-p5-engine-audit-followup-2026-12-24.log`): the gemma4/minicpm5/dspark/nanbeige builders now use wrapper + tracker cleanup that releases all device buffers, scratch structs, readers, pinned staging and streams on failure; `nb_dev_generate` resets the context first; WeightPlane ring eviction frees and skips mixed legacy entries; HTTP reads until Content-Length is satisfied (4 MiB cap, 413/400); `read_gguf_meta` treats `head_bytes` as an initial window and grows it up to the file size (512 MiB cap).
-- **Current quality gates**: `moon check --target native --deny-warn`, `moon build --target native`, `moon test --target native --no-parallelize` (178 tests; GPU tests need Windows + NVIDIA driver), `tools/check_l42_rules.py` **PASS (119 source files / 41,846 lines, 0 violations)**; CI runs the 45-test CPU-only subset plus the CPU sim end-to-end example.
+- **Current quality gates**: `moon check --target native --deny-warn`, `moon build --target native`, `moon test --target native --no-parallelize` (178 tests; GPU tests need Windows + NVIDIA driver), `tools/check_l42_rules.py` **PASS (119 source files / 41,846 lines, 0 violations)**; CI runs the 43-test CPU-only subset plus the CPU sim end-to-end example.
 - Earlier L45 baseline: 118 source files / 41,319 lines, 0 violations.
 - New quality work does not add external oracle tests; correctness is enforced by the engine's own regression, self-consistency checks and baseline token sequences.
 
@@ -146,7 +146,7 @@ moon check --target native --deny-warn
 moon build --target native
 
 # CPU-only test subset (no GPU; same as CI)
-moon test --target native --no-parallelize src/spec_validation_tests.mbt src/minicpm5_test.mbt src/dequant_real_blocks_test.mbt src/api.mbt src/error.mbt src/table.mbt src/runtime.mbt src/sequence.mbt src/tokenizer.mbt src/tokenizer_sp.mbt src/spec_json.mbt
+moon test --target native --no-parallelize src/spec_validation_tests.mbt src/minicpm5_test.mbt src/dequant_real_blocks_test.mbt src/api.mbt src/error.mbt src/table.mbt src/runtime.mbt src/sequence.mbt src/tokenizer_sp.mbt src/spec_json.mbt
 
 # Full test suite (178 tests; GPU tests require Windows + NVIDIA driver)
 moon test --target native --no-parallelize
@@ -212,7 +212,7 @@ Current gates on the repository:
 | --- | --- |
 | `moon check --target native --deny-warn` | exit 0 (0 errors; one pre-existing moon package notice) |
 | `moon build --target native` | PASS |
-| `moon test --target native --no-parallelize` | 178 tests (GPU tests need Windows + NVIDIA driver; CI runs the 45-test CPU-only subset) |
+| `moon test --target native --no-parallelize` | 178 tests (GPU tests need Windows + NVIDIA driver; CI runs the 43-test CPU-only subset) |
 | `tools/check_l42_rules.py` | **PASS (118 source files / 41,319 lines, 0 violations)** |
 | Self-consistency contract | C1–C5 PASS for qwen4exp / hy_v3 / gemma4moe; undefined items SKIPPED |
 
@@ -320,10 +320,10 @@ Full breakdowns, per-layer sizes and formulas are in `docs/runtime-model-sizes.m
 
 ## CI, runnable example and publishing
 
-- **CI**: `.github/workflows/ci.yml` on `windows-latest` installs MoonBit and runs `moon check --target native --deny-warn`, `moon build --target native`, `python tools/check_l42_rules.py`, the 45-test CPU-only subset (spec/minicpm5/dequant/api/error/table/runtime/sequence/tokenizer/sp/spec_json), and the CPU sim end-to-end example (asserting `OVERALL: PASS` / `BLOCK OVERALL: PASS`).
+- **CI**: `.github/workflows/ci.yml` on `windows-latest` installs MoonBit and runs `moon check --target native --deny-warn`, `moon build --target native`, `python tools/check_l42_rules.py`, the 43-test CPU-only subset (spec/minicpm5/dequant/api/error/table/runtime/sequence/sp/spec_json), and the CPU sim end-to-end example (asserting `OVERALL: PASS` / `BLOCK OVERALL: PASS`).
 - **Minimal runnable example**: `examples/cpu_sim_smoke.ps1` and `examples/cpu_sim_smoke.sh` build and run the CPU scalar-twin harness with `MOONKUDA_FORCE_SIM=1`; no GPU or model weights required.
 - **Mooncakes**: module `Across2005/moonkuda` (`moon.mod` carries `readme`, `repository`, `license = "MIT"`); validate with `moon publish --dry-run`.
-- **Test coverage**: 45 CPU-only tests plus the 178-test full suite (GPU tests require Windows + NVIDIA; verified on an RTX 5060 Laptop 8 GB).
+- **Test coverage**: 43 CPU-only tests plus the 178-test full suite (GPU tests require Windows + NVIDIA; verified on an RTX 5060 Laptop 8 GB).
 
 ## Third-party licenses and acknowledgements
 

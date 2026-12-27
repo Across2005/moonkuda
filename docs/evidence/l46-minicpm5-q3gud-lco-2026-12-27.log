@@ -190,7 +190,7 @@ LCO 格式要点（GGUF 头部与 `les.moe.layout` 元数据）：
   内部包 import 同步修改；`moon publish --dry-run` 通过（Server status: 202 Accepted）。
 - CI：新增 `.github/workflows/ci.yml`（windows-latest）：安装 MoonBit、
   `moon check --target native --deny-warn`、`moon build --target native`、
-  `python tools/check_l42_rules.py`、CPU-only 单测子集（45 项）、
+  `python tools/check_l42_rules.py`、CPU-only 单测子集（43 项）、
   CPU sim 端到端示例（`MOONKUDA_FORCE_SIM=1`，断言 `OVERALL: PASS` 与
   `BLOCK OVERALL: PASS`）。
 - 最小示例：新增 `examples/cpu_sim_smoke.ps1` / `examples/cpu_sim_smoke.sh`；
@@ -203,10 +203,12 @@ LCO 格式要点（GGUF 头部与 `les.moe.layout` 元数据）：
   - `moon check --target native --deny-warn`: PASS（0 error / 0 compiler warning）
   - `moon build --target native`: PASS
   - `tools/check_l42_rules.py`: PASS（119 source files / 41,846 lines, 0 violations）
-  - CPU-only 测试子集：45/45 PASS（spec/minicpm5/dequant/api/error/table/runtime/
-    sequence/tokenizer/tokenizer_sp/spec_json）
+  - CPU-only 测试子集：43/43 PASS（spec/minicpm5/dequant/api/error/table/runtime/
+    sequence/tokenizer_sp/spec_json；tokenizer.mbt 因依赖本地快照不在 CI 中）
   - 改动相关 GPU 测试子集：22/22 PASS（q3k/plane/moe/dequant_gemv/kernels_ptx/minicpm5）
   - CPU sim 端到端示例：PASS（`OVERALL: PASS` / `BLOCK OVERALL: PASS`）
   - `moon publish --dry-run`: PASS（Server status: 202 Accepted）
 - 完整 GPU 套件共 178 项（本次未在单个后端 job 内完整跑完，影响面已由上面的
-  22 项 GPU 改动相关测试 + 45 项 CPU 子集覆盖）。
+  22 项 GPU 改动相关测试 + 43 项 CPU 子集覆盖）。
+- CI 首次运行修复：移除依赖本地 `E:/model` 快照的 `src/tokenizer.mbt`；
+  CI 复跑 43/43 CPU 测试通过后记录（见后续 evidence/README）。

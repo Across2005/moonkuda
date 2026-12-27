@@ -15,7 +15,7 @@
 
 \author*[1]{\fnm{Yue} \sur{Zheng}}\email{across2005@163.com}
 
-\affil*[1]{\orgname{South China Normal University}, \orgaddress{\city{Guangzhou}, \country{China}}}
+\affil*[1]{\orgname{Civil Aviation University of China}, \orgaddress{\city{Tianjin}, \country{China}}}
 
 \abstract{Large language models increasingly run on consumer GPUs with memory far below model size. We present MoonKUDA, an engine whose model-aware control plane is written in MoonBit and whose device access is confined to a 3,811-line C ABI stub with 99 atomic entry points. The engine loads embedded PTX through nvcuda.dll, without CUDA Toolkit or nvcc at run time, and streams quantized experts directly from GGUF files through a four-tier hierarchy. On an RTX 5060 Laptop with nominal 8 GB VRAM, models from 9.12 to 21.27 GB run in a native-debug build. Nanbeige Q8 reaches 48.75 ms per token, implying 148 GB/s effective bandwidth, close to the reported D2D range. MedGemma 2 prefill falls from 8,063 ms to 3,063 ms for 64 tokens and from 16,172 ms to 7,437 ms for 512 tokens in measured same-build stages. Greedy outputs match reference oracles token for token, with one near-tie exception.}
 

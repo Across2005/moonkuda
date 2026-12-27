@@ -3,7 +3,6 @@
 > 基线提交：`247eb4ee02e7b58a4ae17551e5a77f4304398ea3`（2026-12-22，main 已同步 GitHub / GitLink）
 > 实测环境：Windows；i7-14650HX（16C/24T）；RAM 15.7 GB；NVIDIA RTX 5060 Laptop 8 GB（8,518,369,280 B，约 8,123 MiB，空闲约 4.4–4.6 GB）；数据盘为内部 NVMe `E:`；MoonBit 原生工具链，除特别标注外均为 native debug 构建。
 > 用途：为 MoonKUDA 项目论文提供可直接改写为正文/表格/配图的实测数据、架构图、设计论证与经验总结。所有数字均可在仓库 `docs/evidence/`、README、蓝图或当前源码/工具统计中复核。
-> 预印本（Research Square，2026-12-22）：MoonKUDA: A MoonBit-Hosted LLM Inference Engine with Driver-Only PTX JIT and Tiered Expert Storage on an 8 GB Consumer GPU — DOI <https://doi.org/10.21203/rs.3.rs-12206897/v1>
 
 ---
 

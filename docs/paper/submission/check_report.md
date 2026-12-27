@@ -76,7 +76,7 @@ PDFs: `main.pdf` is 24 pages, A4; `main_anonymous.pdf` is 24 pages, A4; `cover_l
 
 Declarations are filled in the named version: Data Availability gives the GitHub and GitLink repository URLs; Competing Interests states no competing interests; Funding states no external funding; Acknowledgements thanks the MoonBit toolchain developers and the GGML/GGUF maintainers. The anonymous version withholds the repository URL and the acknowledgements. The defensive no-comparison statements and the fifth threat paragraph were removed; see language_check.md. Remaining confirmations:
 
-- Whether the author wants the current author metadata (Yue Zheng, South China Normal University, across2005@163.com, ORCID 0009-0001-6730-0935) as final.
+- Author metadata confirmed: Yue Zheng, Civil Aviation University of China, across2005@163.com, ORCID 0009-0001-6730-0935.
 - The journal's originality/exclusive-submission declaration, to be confirmed in the submission system.
 
 ## 6. What remains unverified by execution

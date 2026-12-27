@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-native:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MoonBit (Windows)
+        shell: pwsh
+        run: |
+          Set-ExecutionPolicy Bypass -Scope Process -Force
+          irm https://cli.moonbitlang.com/install/powershell.ps1 | iex
+          "$HOME/.moon/bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Toolchain versions
+        run: |
+          moon version
+          moonc -v
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - name: Check (deny-warn)
+        run: moon check --target native --deny-warn
+
+      - name: Build (native)
+        run: moon build --target native
+
+      - name: L42 rules gate
+        run: python tools/check_l42_rules.py
+
+      - name: CPU-only unit tests
+        run: moon test --target native --no-parallelize src/spec_validation_tests.mbt src/minicpm5_test.mbt src/dequant_real_blocks_test.mbt src/api.mbt src/error.mbt src/table.mbt src/runtime.mbt src/sequence.mbt src/tokenizer.mbt src/tokenizer_sp.mbt src/spec_json.mbt
+
+      - name: CPU sim end-to-end example
+        shell: pwsh
+        run: |
+          $env:MOONKUDA_FORCE_SIM = "1"
+          $out = & .\_build\native\debug\build\src\src.exe 2>&1 | Out-String
+          Write-Output $out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($out -notmatch "OVERALL: PASS") { Write-Error "CPU sim harness did not print OVERALL: PASS"; exit 1 }
+          if ($out -notmatch "BLOCK OVERALL: PASS") { Write-Error "CPU sim harness did not print BLOCK OVERALL: PASS"; exit 1 }

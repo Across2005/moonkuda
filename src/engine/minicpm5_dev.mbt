@@ -40,6 +40,11 @@ priv struct M5MoeW {
   up_exps : MoeExpertTensor
   down_exps : MoeExpertTensor
   layer : Int
+  ///| LCO trained expert-predictor weights (0 if the file has none).
+  pred_w : UInt64
+  pred_prev_w : UInt64
+  ///| Previous-token ffn_norm output buffer for this layer (0 if no predictor).
+  prev_xn : UInt64
 }
 
 struct M5LayerDev {
@@ -66,6 +71,8 @@ struct M5Kernels {
   fq6k_batch : KernelHandle
   fq4k_dual : KernelHandle
   fq6k_scaled_add : KernelHandle
+  fq3k_dual : KernelHandle
+  fq3k_scaled_add : KernelHandle
   a1 : KernelHandle
   a2 : KernelHandle
   a3 : KernelHandle
@@ -187,6 +194,12 @@ fn m5_load_kernels() -> Result[M5Kernels, TransportError] {
       let fq6k_scaled_add = match load_kernel(PTX_GEMV_Q6K_SCALED_ADD, "gemv_q6k_scaled_add") {
         Ok(h) => h; Err(_) => return Err(Unsupported("load failed: gemv_q6k_scaled_add"))
       }
+      let fq3k_dual = match load_kernel(PTX_GEMV_Q3K_DUAL, "gemv_q3k_dual") {
+        Ok(h) => h; Err(_) => return Err(Unsupported("load failed: gemv_q3k_dual"))
+      }
+      let fq3k_scaled_add = match load_kernel(PTX_GEMV_Q3K_SCALED_ADD, "gemv_q3k_scaled_add") {
+        Ok(h) => h; Err(_) => return Err(Unsupported("load failed: gemv_q3k_scaled_add"))
+      }
       let a1 = match load_kernel(PTX_ARGMAX_SCAN1, "argmax_scan1") {
         Ok(h) => h; Err(_) => return Err(Unsupported("load failed: argmax_scan1"))
       }
@@ -200,6 +213,7 @@ fn m5_load_kernels() -> Result[M5Kernels, TransportError] {
            attn_mh: attn_mh, attn_blk: attn_blk, fbf16_batch: fbf16_batch,
            fq4k_batch: fq4k_batch, fq6k_batch: fq6k_batch,
            fq4k_dual: fq4k_dual, fq6k_scaled_add: fq6k_scaled_add,
+           fq3k_dual: fq3k_dual, fq3k_scaled_add: fq3k_scaled_add,
            a1: a1, a2: a2, a3: a3 })
     }
   }
@@ -222,6 +236,8 @@ fn m5_kernel_for(km : MoEKernels, t : Int) -> Result[KernelHandle, TransportErro
     Ok(km.fq4k)
   } else if t == 14 {
     Ok(km.fq6k)
+  } else if t == 11 {
+    Ok(km.fq3k)
   } else if t == 30 {
     Ok(km.fbf16)
   } else {
@@ -405,18 +421,66 @@ fn m5_dense_ffn_dev(kn : M5Kernels, lw : M5LayerDev, dsc : HyDenseScratch,
   Ok(())
 }
 
+///| Launch the trained LCO expert predictor for the next layer:
+///| scores = sigmoid(W_pred . xn_now + W_prev . xn_prev) + bias (selection
+///| only; actual routing still uses the layer's own ffn_gate_inp).
+fn m5_moe_predict_launch(kn : M5Kernels, s : MoeScratch, nw : M5MoeW,
+                         dim : Int, n_exp : Int, block : Int, stream : UInt64)
+  -> Result[Unit, TransportError] {
+  let km = kn.km
+  let g1 = launch(km.gemv_f32, [nw.pred_w, s.xn, s.pred_l1, dim.to_uint64()],
+                    n_exp.reinterpret_as_uint(), 32U, stream)
+  guard g1 is Ok(_) else { return Err(Unsupported("m5 pred gemv failed")) }
+  if nw.pred_prev_w != 0UL {
+    let g2 = launch(km.gemv_f32, [nw.pred_prev_w, nw.prev_xn, s.pred_l2,
+                                    dim.to_uint64()],
+                      n_exp.reinterpret_as_uint(), 32U, stream)
+    guard g2 is Ok(_) else { return Err(Unsupported("m5 pred prev gemv failed")) }
+    let ad = launch(km.add, [s.pred_l1, s.pred_l2, s.pred_l1, n_exp.to_uint64()],
+                      grid_for(n_exp, block), block.reinterpret_as_uint(), stream)
+    guard ad is Ok(_) else { return Err(Unsupported("m5 pred sum failed")) }
+  }
+  let sg = launch(km.sigmoid, [s.pred_l1, s.pred_probs, n_exp.to_uint64()],
+                    grid_for(n_exp, block), block.reinterpret_as_uint(), stream)
+  guard sg is Ok(_) else { return Err(Unsupported("m5 pred sigmoid failed")) }
+  let ba = launch(km.add, [s.pred_probs, nw.bias, s.pred_sel, n_exp.to_uint64()],
+                    grid_for(n_exp, block), block.reinterpret_as_uint(), stream)
+  guard ba is Ok(_) else { return Err(Unsupported("m5 pred bias failed")) }
+  Ok(())
+}
+
 ///| MoE FFN block (layers 1..27): sigmoid router + bias, top-16, norm/scale,
 ///| shared expert (Q4_K/Q6_K), routed experts streamed via WeightPlane.
 fn m5_moe_ffn_dev(kn : M5Kernels, plane : WeightPlane, path : String,
                   w : M5MoeW, s : MoeScratch, x_dev : UInt64, out_dev : UInt64,
                   dim : Int, fe : Int, n_exp : Int, topk : Int,
-                  scale : Float, eps : Float, stream : UInt64)
+                  scale : Float, eps : Float, stream : UInt64,
+                  next_moe : M5MoeW?)
   -> Result[Unit, TransportError] {
   let km = kn.km
   let block = 256
   let r1 = launch(km.rms, [x_dev, w.ffn_norm, s.xn, dim.to_uint64(), f32p(eps)],
                     1U, 32U, stream)
   guard r1 is Ok(_) else { return Err(Unsupported("m5 moe norm failed")) }
+  // Save this layer's ffn_norm output for the next token's predictor.
+  if w.prev_xn != 0UL {
+    if d2d_async(w.prev_xn, s.xn, (dim * 4).to_int64(), stream) != 0 {
+      return Err(Unsupported("m5 save prev xn failed"))
+    }
+  }
+  let pred_active = match next_moe {
+    Some(nw) => nw.pred_w != 0UL && nw.prev_xn != 0UL
+    None => false
+  }
+  if pred_active {
+    match next_moe {
+      Some(nw) => match m5_moe_predict_launch(kn, s, nw, dim, n_exp, block, stream) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+      None => ()
+    }
+  }
   let r2 = launch(km.gemv_f32, [w.router, s.xn, s.logits, dim.to_uint64()],
                     n_exp.reinterpret_as_uint(), 32U, stream)
   guard r2 is Ok(_) else { return Err(Unsupported("m5 router gemv failed")) }
@@ -450,15 +514,44 @@ fn m5_moe_ffn_dev(kn : M5Kernels, plane : WeightPlane, path : String,
     experts[j + 1] = ce
     weights[j + 1] = cw
   }
-  plane_reader_reclaim(plane)
+  plane_reader_reclaim_keep(plane)
   for j in 0..<experts.length() {
     let e = experts[j]
-    plane_prefetch(plane, w.gate_exps.file_off + (e * w.gate_exps.slice_bytes).to_int64(),
-                   w.gate_exps.slice_bytes)
-    plane_prefetch(plane, w.up_exps.file_off + (e * w.up_exps.slice_bytes).to_int64(),
-                   w.up_exps.slice_bytes)
-    plane_prefetch(plane, w.down_exps.file_off + (e * w.down_exps.slice_bytes).to_int64(),
-                   w.down_exps.slice_bytes)
+    let lp = "L" + w.layer.to_string() + ".e" + e.to_string()
+    plane_prefetch_expert(plane, lp + ".gate", moe_expert_off(w.gate_exps, e),
+                          w.gate_exps.slice_bytes)
+    plane_prefetch_expert(plane, lp + ".up", moe_expert_off(w.up_exps, e),
+                          w.up_exps.slice_bytes)
+    plane_prefetch_expert(plane, lp + ".down", moe_expert_off(w.down_exps, e),
+                          w.down_exps.slice_bytes)
+  }
+  // Trained predictor: prefetch next layer's experts while this layer runs.
+  if pred_active {
+    match next_moe {
+      Some(nw) => {
+        let pred_sel_vals = read_f32_dev(s.pred_sel, n_exp)
+        let pred_ids = moe_topk(pred_sel_vals, topk)
+        let keep_off : Array[Int64] = []
+        let keep_len : Array[Int] = []
+        for e in pred_ids {
+          let lp = "L" + nw.layer.to_string() + ".e" + e.to_string()
+          let goff = moe_expert_off(nw.gate_exps, e)
+          let uoff = moe_expert_off(nw.up_exps, e)
+          let doff = moe_expert_off(nw.down_exps, e)
+          plane_prefetch_expert(plane, lp + ".gate", goff, nw.gate_exps.slice_bytes)
+          plane_prefetch_expert(plane, lp + ".up", uoff, nw.up_exps.slice_bytes)
+          plane_prefetch_expert(plane, lp + ".down", doff, nw.down_exps.slice_bytes)
+          keep_off.push(goff)
+          keep_len.push(nw.gate_exps.slice_bytes)
+          keep_off.push(uoff)
+          keep_len.push(nw.up_exps.slice_bytes)
+          keep_off.push(doff)
+          keep_len.push(nw.down_exps.slice_bytes)
+        }
+        plane_set_prefetch_keep(plane, keep_off, keep_len)
+      }
+      None => ()
+    }
   }
   // shared expert
   let ksg = match m5_kernel_for(km, w.sh_gate_t) { Ok(k)=>k; Err(e)=>return Err(e) }
@@ -480,15 +573,15 @@ fn m5_moe_ffn_dev(kn : M5Kernels, plane : WeightPlane, path : String,
     let wj = weights[j]
     let lp = "L" + w.layer.to_string() + ".e" + e.to_string()
     let fg = plane_fetch_expert(plane, path, lp + ".gate",
-        w.gate_exps.file_off + (e * w.gate_exps.slice_bytes).to_int64(),
+        moe_expert_off(w.gate_exps, e),
         w.gate_exps.slice_bytes, stream)
     guard fg is Ok(a_gate) else { return Err(Unsupported("m5 expert gate fetch failed")) }
     let fu = plane_fetch_expert(plane, path, lp + ".up",
-        w.up_exps.file_off + (e * w.up_exps.slice_bytes).to_int64(),
+        moe_expert_off(w.up_exps, e),
         w.up_exps.slice_bytes, stream)
     guard fu is Ok(a_up) else { return Err(Unsupported("m5 expert up fetch failed")) }
     let fd = plane_fetch_expert(plane, path, lp + ".down",
-        w.down_exps.file_off + (e * w.down_exps.slice_bytes).to_int64(),
+        moe_expert_off(w.down_exps, e),
         w.down_exps.slice_bytes, stream)
     guard fd is Ok(a_down) else { return Err(Unsupported("m5 expert down fetch failed")) }
     let kge = match m5_kernel_for(km, w.gate_exps.ggml_type) { Ok(k)=>k; Err(e)=>return Err(e) }
@@ -499,6 +592,12 @@ fn m5_moe_ffn_dev(kn : M5Kernels, plane : WeightPlane, path : String,
                                          s.e_gate, s.e_up, fe, dim, stream)
       guard ggu is Ok(_) else {
         return Err(Unsupported("m5 expert gate/up dual failed"))
+      }
+    } else if w.gate_exps.ggml_type == 11 && w.up_exps.ggml_type == 11 {
+      let ggu = launch_fused_gemv_dual(kn.fq3k_dual, a_gate, a_up, s.xn,
+                                         s.e_gate, s.e_up, fe, dim, stream)
+      guard ggu is Ok(_) else {
+        return Err(Unsupported("m5 expert q3k gate/up dual failed"))
       }
     } else {
       let eg = launch_fused_gemv(kge, a_gate, s.xn, s.e_gate, fe, dim, stream)
@@ -523,6 +622,13 @@ fn m5_moe_ffn_dev(kn : M5Kernels, plane : WeightPlane, path : String,
       guard eda is Ok(_) else {
         return Err(Unsupported("m5 expert scaled-add down failed"))
       }
+    } else if w.down_exps.ggml_type == 11 {
+      let eda = launch_fused_gemv_scaled_add(kn.fq3k_scaled_add, a_down,
+                                               s.e_act, s.acc, dim, fe, wj,
+                                               stream)
+      guard eda is Ok(_) else {
+        return Err(Unsupported("m5 expert q3k scaled-add down failed"))
+      }
     } else {
       let ed = launch_fused_gemv(kde, a_down, s.e_act, s.e_out, dim, fe, stream)
       guard ed is Ok(_) else { return Err(Unsupported("m5 expert down failed")) }
@@ -539,7 +645,8 @@ fn m5_moe_ffn_dev(kn : M5Kernels, plane : WeightPlane, path : String,
 
 fn m5_layer_dev(f : M5TargetDev, lw : M5LayerDev, h_dev : UInt64,
                 kv_k : UInt64, kv_v : UInt64, out_dev : UInt64,
-                pos : Int, stream : UInt64) -> Result[Unit, TransportError] {
+                pos : Int, stream : UInt64, next_moe : M5MoeW?)
+  -> Result[Unit, TransportError] {
   let ra = m5_attn_dev(f.kn, lw.attn, f.asc, h_dev, kv_k, kv_v,
                        f.dim, f.nh, f.nkv, f.hd, pos, f.kv_cap, f.eps, stream)
   guard ra is Ok(_) else { return Err(Unsupported("m5 layer attn failed")) }
@@ -551,7 +658,8 @@ fn m5_layer_dev(f : M5TargetDev, lw : M5LayerDev, h_dev : UInt64,
     }
   } else {
     match m5_moe_ffn_dev(f.kn, f.plane, f.path, lw.moe, f.msc, f.asc.y, f.ffn_buf,
-                         f.dim, f.fe, f.n_exp, f.topk, f.scale, f.eps, stream) {
+                         f.dim, f.fe, f.n_exp, f.topk, f.scale, f.eps, stream,
+                         next_moe) {
       Ok(_) => ()
       Err(e) => return Err(e)
     }
@@ -717,6 +825,7 @@ fn m5_target_gpu_build_inner(gguf_path : String, kv_cap : Int,
             gate_exps: moe_expert_tensor_new(0L, 1, 12),
             up_exps: moe_expert_tensor_new(0L, 1, 12),
             down_exps: moe_expert_tensor_new(0L, 1, 14), layer: li,
+            pred_w: 0UL, pred_prev_w: 0UL, prev_xn: 0UL,
           }
           layers.push({ attn: attn, is_dense: true, dense_norm: dn.0,
                         dense_gate: dg.0, dense_up: du.0, dense_down: dd.0,
@@ -748,14 +857,56 @@ fn m5_target_gpu_build_inner(gguf_path : String, kv_cap : Int,
             Ok(moe_expert_tensor_new(tensor_file_offset(m, t), slice,
                                      tensor_ggml_type(t)))
           }
-          let ge = match make_expert("ffn_gate_exps.weight") { Ok(x)=>x; Err(e)=>return Err(e) }
-          let ue = match make_expert("ffn_up_exps.weight") { Ok(x)=>x; Err(e)=>return Err(e) }
-          let de = match make_expert("ffn_down_exps.weight") { Ok(x)=>x; Err(e)=>return Err(e) }
+          let (ge, ue, de) = match gguf_tensor(m, pre + "moe_exps_packed.weight") {
+            Some(pt) => {
+              let pdims = tensor_dims(pt)
+              if pdims.length() < 4 || pdims[3] != n_exp {
+                return Err(Unsupported("bad packed expert dims: " + pre))
+              }
+              if (dim * fe) % 256 != 0 {
+                return Err(Unsupported("bad packed expert geometry: " + pre))
+              }
+              let family = ((dim * fe) / 256) * 110
+              let stride = pdims[0]
+              if stride != family * 3 {
+                return Err(Unsupported("bad packed expert stride: " + pre))
+              }
+              let base = tensor_file_offset(m, pt)
+              if family > max_slice { max_slice = family }
+              (moe_expert_tensor_packed(base, family, stride, 11),
+               moe_expert_tensor_packed(base + family.to_int64(), family, stride, 11),
+               moe_expert_tensor_packed(base + (family * 2).to_int64(), family, stride, 11))
+            }
+            None => {
+              let ge = match make_expert("ffn_gate_exps.weight") { Ok(x)=>x; Err(e)=>return Err(e) }
+              let ue = match make_expert("ffn_up_exps.weight") { Ok(x)=>x; Err(e)=>return Err(e) }
+              let de = match make_expert("ffn_down_exps.weight") { Ok(x)=>x; Err(e)=>return Err(e) }
+              (ge, ue, de)
+            }
+          }
+          let pred_w = match gguf_tensor(m, pre + "ffn_gate_inp_pred.weight") {
+            Some(_) => match m5_upload(m, pre + "ffn_gate_inp_pred.weight",
+                                        stream, staging, staging_bytes, static_devs) {
+              Ok(x) => x.0; Err(e) => return Err(e)
+            }
+            None => 0UL
+          }
+          let pred_prev_w = match gguf_tensor(m, pre + "ffn_gate_inp_pred_prev.weight") {
+            Some(_) => match m5_upload(m, pre + "ffn_gate_inp_pred_prev.weight",
+                                        stream, staging, staging_bytes, static_devs) {
+              Ok(x) => x.0; Err(e) => return Err(e)
+            }
+            None => 0UL
+          }
+          let prev_xn = if pred_w != 0UL {
+            match m5_alloc_zero(dim, stream) { Ok(x) => x; Err(e) => return Err(e) }
+          } else { 0UL }
           let moe : M5MoeW = {
             ffn_norm: fnw.0, router: router.0, bias: bias.0,
             sh_gate: sg.0, sh_up: su.0, sh_down: sd.0,
             sh_gate_t: sg.1, sh_up_t: su.1, sh_down_t: sd.1,
             gate_exps: ge, up_exps: ue, down_exps: de, layer: li,
+            pred_w: pred_w, pred_prev_w: pred_prev_w, prev_xn: prev_xn,
           }
           layers.push({ attn: attn, is_dense: false, dense_norm: 0UL,
                         dense_gate: 0UL, dense_up: 0UL, dense_down: 0UL,
@@ -868,8 +1019,13 @@ pub fn m5_target_forward(f : M5TargetDev, tok : Int, pos : Int,
   let mut cur = f.hA
   let mut other = f.hB
   for li in 0..<f.n_layers {
+    let next_moe : M5MoeW? = if li + 1 < f.n_layers && !f.layers[li + 1].is_dense {
+      Some(f.layers[li + 1].moe)
+    } else {
+      None
+    }
     match m5_layer_dev(f, f.layers[li], cur, f.kvks[li], f.kvvs[li],
-                       other, pos, stream) {
+                       other, pos, stream, next_moe) {
       Ok(_) => ()
       Err(e) => return Err(e)
     }
@@ -1062,15 +1218,13 @@ fn m5_moe_ffn_batch_dev(f : M5TargetDev, lw : M5LayerDev,
   }
   plane_reader_reclaim(plane)
   for e in union {
-    plane_prefetch(plane, w.gate_exps.file_off +
-                   (e * w.gate_exps.slice_bytes).to_int64(),
-                   w.gate_exps.slice_bytes)
-    plane_prefetch(plane, w.up_exps.file_off +
-                   (e * w.up_exps.slice_bytes).to_int64(),
-                   w.up_exps.slice_bytes)
-    plane_prefetch(plane, w.down_exps.file_off +
-                   (e * w.down_exps.slice_bytes).to_int64(),
-                   w.down_exps.slice_bytes)
+    let lp = "L" + w.layer.to_string() + ".e" + e.to_string()
+    plane_prefetch_expert(plane, lp + ".gate", moe_expert_off(w.gate_exps, e),
+                          w.gate_exps.slice_bytes)
+    plane_prefetch_expert(plane, lp + ".up", moe_expert_off(w.up_exps, e),
+                          w.up_exps.slice_bytes)
+    plane_prefetch_expert(plane, lp + ".down", moe_expert_off(w.down_exps, e),
+                          w.down_exps.slice_bytes)
   }
   let ksg = match m5_kernel_for_batch(f.kn, w.sh_gate_t) { Ok(k)=>k; Err(e)=>return Err(e) }
   let ksu = match m5_kernel_for_batch(f.kn, w.sh_up_t) { Ok(k)=>k; Err(e)=>return Err(e) }
@@ -1095,19 +1249,19 @@ fn m5_moe_ffn_batch_dev(f : M5TargetDev, lw : M5LayerDev,
   for e in union {
     let lp = "L" + w.layer.to_string() + ".e" + e.to_string()
     let fg = plane_fetch_expert(plane, path, lp + ".gate",
-        w.gate_exps.file_off + (e * w.gate_exps.slice_bytes).to_int64(),
+        moe_expert_off(w.gate_exps, e),
         w.gate_exps.slice_bytes, stream)
     guard fg is Ok(a_gate) else {
       return Err(Unsupported("m5 batch expert gate fetch failed"))
     }
     let fu = plane_fetch_expert(plane, path, lp + ".up",
-        w.up_exps.file_off + (e * w.up_exps.slice_bytes).to_int64(),
+        moe_expert_off(w.up_exps, e),
         w.up_exps.slice_bytes, stream)
     guard fu is Ok(a_up) else {
       return Err(Unsupported("m5 batch expert up fetch failed"))
     }
     let fd = plane_fetch_expert(plane, path, lp + ".down",
-        w.down_exps.file_off + (e * w.down_exps.slice_bytes).to_int64(),
+        moe_expert_off(w.down_exps, e),
         w.down_exps.slice_bytes, stream)
     guard fd is Ok(a_down) else {
       return Err(Unsupported("m5 batch expert down fetch failed"))
@@ -1342,6 +1496,9 @@ pub fn m5_target_free(f : M5TargetDev) -> Unit {
   for d in f.static_devs { ignore(dev_free(d)) }
   for d in f.kvks { ignore(dev_free(d)) }
   for d in f.kvvs { ignore(dev_free(d)) }
+  for lw in f.layers {
+    if lw.moe.prev_xn != 0UL { ignore(dev_free(lw.moe.prev_xn)) }
+  }
   for d in [f.hA, f.hB, f.ffn_buf, f.normed, f.logits, f.hl_v1, f.hl_i1,
             f.hl_v2, f.hl_i2, f.hl_result, f.batch_hA, f.batch_hB, f.batch_a,
             f.batch_ffn, f.batch_xn, f.batch_normed, f.batch_probs,

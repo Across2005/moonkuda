@@ -8,6 +8,7 @@ pub fn block_geom(ggml_type : Int) -> (Int, Int) {
   match ggml_type {
     2 => (32, 18)     // Q4_0
     6 => (32, 22)     // Q5_0
+    11 => (256, 110)  // Q3_K
     12 => (256, 144)  // Q4_K
     14 => (256, 210)  // Q6_K
     30 => (1, 2)      // BF16
@@ -95,6 +96,29 @@ fn q4k_scale_min(w : FixedArray[Byte], scb : Int, j : Int) -> (Int, Int) {
     (s, m)
   }
 }
+///| Q3_K: hmask[32]@0, qs[64]@32, scales[12]@96, d fp16@108 (110 bytes).
+///| Matches ggml dequantize_row_q3_K (verified against llama.cpp's reference
+///| formula): element e in block -> t=(e/32)%8, lane=e%32,
+///| si=2*t+(lane>=16), q=qs[32+(t/4)*32+lane]>>(2*(t%4)), hmask bit t of
+///| byte lane; scale = (low4 | high2<<4) - 32; value = d*s*(q - (bit?0:4)).
+fn q3k_elem(w : FixedArray[Byte], blk : Int, e : Int) -> Float {
+  let d = fp16_to_f32((ubu(w, blk + 108) & 0xFFU) | ((ubu(w, blk + 109) & 0xFFU) << 8))
+  let t = (e / 32) % 8
+  let lane = e % 32
+  let si = 2 * t + lane / 16
+  let lowb = ub(w, blk + 96 + (si % 8))
+  let low = if si < 8 { lowb & 15 } else { lowb >> 4 }
+  let highb = ub(w, blk + 104 + (si % 4))
+  let high = (highb >> (2 * (si / 4))) & 3
+  let sc = low | (high << 4)
+  let qb = ub(w, blk + 32 + (t / 4) * 32 + lane)
+  let q = (qb >> (2 * (t % 4))) & 3
+  let hm = ub(w, blk + lane)
+  let hb = (hm >> t) & 1
+  let qv = if hb != 0 { q } else { q - 4 }
+  d * Float::from_int(sc - 32) * Float::from_int(qv)
+}
+
 ///| Q5_0: fp16 scale at +0, qh[4] at +2 (bit e is the 5th bit of element e),
 ///| qs[16] at +6 (low nibble = element j, high nibble = element j+16).
 fn q5_0_elem(w : FixedArray[Byte], blk : Int, e : Int) -> Float {
@@ -127,6 +151,7 @@ pub fn oracle_dequant_one(w : FixedArray[Byte], blk : Int, e : Int, ggml_type : 
   match ggml_type {
     14 => q6k_elem(w, blk, e)
     12 => q4k_elem(w, blk, e)
+    11 => q3k_elem(w, blk, e)
     6 => q5_0_elem(w, blk, e)
     30 => bf16_elem(w, blk, e)
     8 => q8_0_elem(w, blk, e)

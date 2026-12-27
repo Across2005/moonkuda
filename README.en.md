@@ -2,6 +2,8 @@
 
 **Languages:** [简体中文](README.md) | English
 
+[![CI](https://github.com/Across2005/moonkuda/actions/workflows/ci.yml/badge.svg)](https://github.com/Across2005/moonkuda/actions/workflows/ci.yml)
+
 MoonKUDA is a MoonBit-native local LLM inference engine core. Configuration, handles, the operator catalog, PTX loading, decoder-block / SSM / MoE forward paths, sampling, sequence state machines, continuous batching and KV bookkeeping are controlled in MoonBit; the C layer is kept to an atomic ABI bridge (dynamic loading of `nvcuda.dll`, file I/O, directory traversal, loopback sockets and on-demand GGUF tensor dequantization). The GPU path JIT-compiles PTX through `nvcuda.dll`; without a GPU or driver, a CPU sim backend executes the same MoonBit code.
 
 Weights have two paths. MKW1 snapshots cover small-model loading and per-stage numerical checks; GIDX indexes point directly into the original GGUF file, storing only tensor offsets, dimensions and ggml types, and dequantize expert slices on demand instead of materializing tens-of-GB FP32 intermediates. Correctness is defined by MoonKUDA's self-consistency contract C1–C5 rather than by layer-by-layer numerical equality with llama.cpp.
@@ -10,8 +12,14 @@ Repository: GitHub <https://github.com/Across2005/moonkuda> · GitLink <https://
 
 This English file is the English overview of the repository. The [Chinese README](README.md) keeps the full historical validation logs; detailed blueprints and evidence live under `docs/`.
 
-## Latest updates (as of 2026-12-24)
+## Latest updates (as of 2026-12-27)
 
+- **MiniCPM5-15B-A2.5B on-device Q3_gud-LCO + built-in expert predictor landed** (evidence `docs/evidence/l46-minicpm5-q3gud-lco-2026-12-27.log`):
+  - Pulled `OpenBMB/MiniCPM5-15B-A2.5B-Q3_gud-LCO-GGUF` from ModelScope (6.82 GB Q3_gud GGUF + predictor safetensors); added Q3_K single/dual/scaled-add PTX kernels, CPU oracle, and LCO expert-major packed layout (`stride = 1,351,680 = 3 × 450,560 B`); `q3k_test` parity maxrel = 0.
+  - Wired the embedded predictor (`ffn_gate_inp_pred` / `_pred_prev`): `sigmoid(W_pred·ffn_norm[b-1](t) + W_prev·ffn_norm[b](t-1)) + exp_probs_b[b]` predicts the next layer's top-16 for cross-layer prefetch; measured top-16 overlap **85.61%**, outputs unchanged token-for-token.
+  - Generalized `plane_prefetch_expert` (skip Tier1-resident slices) to MiniCPM5, hy_v3/MoE and Gemma4 prefetch paths, removing redundant per-layer reader I/O.
+  - RTX 5060 Laptop 8 GB native-debug 32-token session: LCO+predictor gen **2.07 s** (15.5 tok/s) vs Q4_K_M 3.16 s (10.1 tok/s) vs Q4+DSpark 2.47 s (13.0 tok/s); LCO expert cold-read 3.21 GB vs Q4 4.60 GB (-30.2%).
+- **Acceptance readiness**: added `.github/workflows/ci.yml` (windows-latest: `moon check --deny-warn`, `moon build`, `tools/check_l42_rules.py`, CPU-only test subset, CPU sim end-to-end example); added `examples/cpu_sim_smoke.ps1/.sh`; `moon.mod` now sets `readme`/`repository` and uses the mooncakes username `Across2005/moonkuda`; added `MOONKUDA_FORCE_SIM=1` to force the CPU scalar twin.
 - **L45 Tier1 / prefill / attention / KV-paging optimization P0–P4 landed** (see `docs/blueprints/L45-tier1-prefill-optimization.md` and `docs/evidence/l45-*.log`):
   - Gemma4 / MedGemma now support layer-major **batch prefill** (chunk ≤ 512), token-major **batch GEMV / 32-token register-tiled GEMM**, **FlashAttention prefill** (online softmax, causal + SWA + GQA, no global scores/probs), and **device-side paged KV** (16-token pages, u64 page tables, 128-page SWA ring reuse, contiguous per-layer page buffers).
   - MedGemma 64-token prompt `gen_ms` dropped from 8.06 s (P2) to 3.06 s; 512-token from 16.17 s to 7.44 s (native debug). Paged and flat KV outputs match token-for-token; `kv_cap=4096` capacity is 960 MiB vs 1.72 GiB flat, and 1563/2050-token long prompts match flat in both output and throughput.
@@ -25,7 +33,8 @@ This English file is the English overview of the repository. The [Chinese README
   - Coverage: 118 non-test source files plus 37 PTX files (automated register declaration/use audit, binary header parser review, HTTP/UTF-8 service, tokenizers, KV/snapshot, WeightPlane, and each model's GPU build/forward paths).
   - Confirmed defects fixed: missing `%w` in dequant_q4k and missing `%sb`/duplicate declarations in dequant_q6k (latent while the F32-intermediate path was disabled); HTTP request UTF-8 decoding, surrogate-pair UTF-8 encoding/length, JSON control-character escaping; bounds/overflow/hang guards in MKW1/MKT1/GIDX/.idx and GGUF discovery (corrupt sidecars now error instead of panicking); partial-failure VRAM leaks in `upload_all`, eight scratch allocators and `alloc_device_states`; `hy_layer` Tier0 sync-failure free and expert shape validation; `plane_fetch_expert` budget/geometry guards; GGUF `general.alignment` and sorted layer lists; MiniCPM5/Hy GPU token/position bounds.
   - Residual items all fixed (evidence `docs/evidence/l45-p5-engine-audit-followup-2026-12-24.log`): the gemma4/minicpm5/dspark/nanbeige builders now use wrapper + tracker cleanup that releases all device buffers, scratch structs, readers, pinned staging and streams on failure; `nb_dev_generate` resets the context first; WeightPlane ring eviction frees and skips mixed legacy entries; HTTP reads until Content-Length is satisfied (4 MiB cap, 413/400); `read_gguf_meta` treats `head_bytes` as an initial window and grows it up to the file size (512 MiB cap).
-- **Current quality gates**: `moon check --target native --deny-warn`, `moon build --target native`, `moon test --target native --no-parallelize` **176/176**, and `tools/check_l42_rules.py` **PASS (118 source files / 41,319 lines, 0 violations)**.
+- **Current quality gates**: `moon check --target native --deny-warn`, `moon build --target native`, `moon test --target native --no-parallelize` (178 tests; GPU tests need Windows + NVIDIA driver), `tools/check_l42_rules.py` **PASS (119 source files / 41,846 lines, 0 violations)**; CI runs the 45-test CPU-only subset plus the CPU sim end-to-end example.
+- Earlier L45 baseline: 118 source files / 41,319 lines, 0 violations.
 - New quality work does not add external oracle tests; correctness is enforced by the engine's own regression, self-consistency checks and baseline token sequences.
 
 ## Multilingual docs (translate.js)
@@ -59,7 +68,7 @@ Weights are not distributed in this repository; indexes and paths are under `doc
 | Dequantization | F32, Q4_0, Q8_0, Q4_K, Q6_K, BF16, IQ1_S; expert slices on demand |
 | Device ops | Base PTX ops + quantized fused GEMV kernels (Q4_K/Q8_0/Q5_K/Q6_K/BF16/IQ1_S/IQ2_XXS/IQ2_XS/IQ1_M with device lookup) + qwen4exp SSM delta GPU kernels + Muse interleaved RoPE / attention gate kernels; batch GEMV / 32-token GEMM, FlashAttention and paged KV for Gemma4/MedGemma |
 | Model coverage | MiniCPM5 + DSpark, Qwen4-35B-A3B, Hy-MT3-30B-A3B, Gemma4 / MedGemma, Muse-Glimmer 1.5 30B (52-layer dense, GPU `muse`/`musegpu`), Nanbeige4.3-3B, Qwen3.8-0.8B / Qwen3.5-2B, generic ops / quantized fused kernels |
-| Validation | `selfcheck` C1–C5 (qwen4exp / hy_v3 / gemma4moe PASS, node-based C1–C4); 176 tests pass; `tools/check_l42_rules.py` PASS; evidence logs in `docs/evidence/` |
+| Validation | `selfcheck` C1–C5 (qwen4exp / hy_v3 / gemma4moe PASS, node-based C1–C4); 178 tests (GPU tests require Windows + NVIDIA driver); `tools/check_l42_rules.py` PASS; evidence logs in `docs/evidence/` |
 | License | MIT; KUDA is referenced for design ideas only, no KUDA source included |
 
 ## Design principles
@@ -123,6 +132,8 @@ ffi/        atomic C ABI stub and MoonBit declarations
 tools/      GGUF export, quantization, tokenizer, GIDX, download and batch scripts
 docs/       blueprints, research, delivery reports, paper material and evidence logs
 tests/      MKW1 loader test fixtures
+examples/   minimal runnable CPU sim smoke scripts
+.github/    GitHub Actions CI workflow (windows-latest)
 ```
 
 ## Quick start
@@ -130,12 +141,19 @@ tests/      MKW1 loader test fixtures
 Requires the MoonBit toolchain; the GPU path additionally requires Windows and an NVIDIA driver (`nvcuda.dll`).
 
 ```bash
-# Type check / tests (no GPU required)
-moon check --target native
-moon test --target native          # 176/176
-
-# CPU sim end-to-end
+# Type check / build
+moon check --target native --deny-warn
 moon build --target native
+
+# CPU-only test subset (no GPU; same as CI)
+moon test --target native --no-parallelize src/spec_validation_tests.mbt src/minicpm5_test.mbt src/dequant_real_blocks_test.mbt src/api.mbt src/error.mbt src/table.mbt src/runtime.mbt src/sequence.mbt src/tokenizer.mbt src/tokenizer_sp.mbt src/spec_json.mbt
+
+# Full test suite (178 tests; GPU tests require Windows + NVIDIA driver)
+moon test --target native --no-parallelize
+
+# CPU sim end-to-end example (no GPU / weights required)
+pwsh examples/cpu_sim_smoke.ps1
+bash examples/cpu_sim_smoke.sh
 MOONKUDA_FORCE_SIM=1 ./_build/native/debug/build/src/src.exe
 
 # GPU end-to-end (when the driver is available)
@@ -194,7 +212,7 @@ Current gates on the repository:
 | --- | --- |
 | `moon check --target native --deny-warn` | exit 0 (0 errors; one pre-existing moon package notice) |
 | `moon build --target native` | PASS |
-| `moon test --target native --no-parallelize` | **176/176** |
+| `moon test --target native --no-parallelize` | 178 tests (GPU tests need Windows + NVIDIA driver; CI runs the 45-test CPU-only subset) |
 | `tools/check_l42_rules.py` | **PASS (118 source files / 41,319 lines, 0 violations)** |
 | Self-consistency contract | C1–C5 PASS for qwen4exp / hy_v3 / gemma4moe; undefined items SKIPPED |
 
@@ -299,6 +317,13 @@ Full breakdowns, per-layer sizes and formulas are in `docs/runtime-model-sizes.m
 | Paper preparation material | `docs/paper/MoonKUDA-paper-preparation.md` |
 | Multilingual docs page | `docs/index.html`, `tools/build_i18n_docs.py` |
 | Full evidence index | `README.md` (Chinese), `docs/evidence/` |
+
+## CI, runnable example and publishing
+
+- **CI**: `.github/workflows/ci.yml` on `windows-latest` installs MoonBit and runs `moon check --target native --deny-warn`, `moon build --target native`, `python tools/check_l42_rules.py`, the 45-test CPU-only subset (spec/minicpm5/dequant/api/error/table/runtime/sequence/tokenizer/sp/spec_json), and the CPU sim end-to-end example (asserting `OVERALL: PASS` / `BLOCK OVERALL: PASS`).
+- **Minimal runnable example**: `examples/cpu_sim_smoke.ps1` and `examples/cpu_sim_smoke.sh` build and run the CPU scalar-twin harness with `MOONKUDA_FORCE_SIM=1`; no GPU or model weights required.
+- **Mooncakes**: module `Across2005/moonkuda` (`moon.mod` carries `readme`, `repository`, `license = "MIT"`); validate with `moon publish --dry-run`.
+- **Test coverage**: 45 CPU-only tests plus the 178-test full suite (GPU tests require Windows + NVIDIA; verified on an RTX 5060 Laptop 8 GB).
 
 ## Third-party licenses and acknowledgements
 

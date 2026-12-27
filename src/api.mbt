@@ -20,7 +20,17 @@ let state : State = {
 }
 
 ///| kuInit: load driver + initialize. Falls back to CPU sim if no driver.
+///| `MOONKUDA_FORCE_SIM=1` forces the CPU scalar twin even on a GPU host.
 pub fn ku_init() -> Int {
+  match @env.get_env_var("MOONKUDA_FORCE_SIM") {
+    Some(v) =>
+      if v == "1" || v == "true" || v == "TRUE" {
+        state.backend_sim = true
+        state.initialized = true
+        return kuErrNoDriver
+      }
+    None => ()
+  }
   let load = @ffi.moonku_init_driver()
   if load != 0 {
     state.backend_sim = true

@@ -84,6 +84,10 @@ pub struct WeightPlane {
   mut reader : Int64
   mut r_slot_off : Array[Int64]
   mut r_slot_len : Array[Int]
+  ///| Predicted next-layer slices to preserve across the per-layer reader
+  ///| reclaim (matched by (file_off, len) for reader slots in state 2).
+  mut keep_off : Array[Int64]
+  mut keep_len : Array[Int]
   ///| Hub cargo counter: expert bytes staged through the managed heap.
   mut hub_bytes : Int64
   ///| Replay probes for the Z-6 keep-warm decision.
@@ -131,6 +135,8 @@ pub fn plane_new64(tier1_budget : Int64, tier2_budget : Int64) -> WeightPlane {
     reader: 0L,
     r_slot_off: [],
     r_slot_len: [],
+    keep_off: [],
+    keep_len: [],
     hub_bytes: 0L,
     hist: Map([], capacity=512),
     first_miss: 0,
@@ -747,10 +753,69 @@ pub fn plane_prefetch(p : WeightPlane, file_off : Int64, len : Int) -> Unit {
   }
 }
 
+///| Prefetch one named expert slice, skipping slices already resident in
+///| Tier 1 (the fetch will hit and never consume the reader slot) or already
+///| pending in a reader slot. Without this check every decode step re-queues
+///| all selected experts even when the cache already holds them.
+pub fn plane_prefetch_expert(p : WeightPlane, key : String,
+                             file_off : Int64, len : Int) -> Unit {
+  if p.reader == 0L { return }
+  if p.tier1.contains(key) { return }
+  if plane_reader_pending(p, file_off, len) { return }
+  let s = @ffi.moonku_reader_post(p.reader, file_off, len)
+  if s > 0 {
+    p.r_slot_off[s - 1] = file_off
+    p.r_slot_len[s - 1] = len
+  }
+}
+
 ///| After a stream sync, sent slots are safe to hand back to the reader.
 pub fn plane_reader_reclaim(p : WeightPlane) -> Unit {
   if p.reader == 0L { return }
   ignore(@ffi.moonku_reader_reclaim(p.reader))
+  p.keep_off = []
+  p.keep_len = []
+}
+
+///| Record the predicted next-layer slice list to preserve across this
+///| layer's reader reclaim (state-2 filled slots matching these offsets).
+pub fn plane_set_prefetch_keep(p : WeightPlane, offs : Array[Int64],
+                               lens : Array[Int]) -> Unit {
+  p.keep_off = offs
+  p.keep_len = lens
+}
+
+///| Reclaim reader slots after the per-layer router stream sync: drop all
+///| sent slots (state 3) and stale filled slots (state 2) except those in
+///| the predicted keep list (fresh next-layer prefetches). Pending slots
+///| (state 1) are left for their worker to finish and may be matched by
+///| the next layer's fetch. Clears the keep list afterwards.
+pub fn plane_reader_reclaim_keep(p : WeightPlane) -> Unit {
+  if p.reader == 0L { return }
+  if p.keep_off.length() == 0 {
+    ignore(@ffi.moonku_reader_reclaim(p.reader))
+    return
+  }
+  let n = p.r_slot_off.length()
+  for i in 0..<n {
+    let st = @ffi.moonku_reader_state(p.reader, i)
+    if st == 2 || st == 3 {
+      let mut keep = false
+      if st == 2 {
+        let off = p.r_slot_off[i]
+        let len = p.r_slot_len[i]
+        for j in 0..<p.keep_off.length() {
+          if p.keep_off[j] == off && p.keep_len[j] == len {
+            keep = true
+            break
+          }
+        }
+      }
+      if !keep { ignore(@ffi.moonku_reader_done(p.reader, i)) }
+    }
+  }
+  p.keep_off = []
+  p.keep_len = []
 }
 
 ///| A slot already carrying (off, len) in ANY live state (pending 1,

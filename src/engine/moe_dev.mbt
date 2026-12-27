@@ -28,6 +28,7 @@ pub struct MoEKernels {
   scale : KernelHandle
   fq4k : KernelHandle
   fq6k : KernelHandle
+  fq3k : KernelHandle
   fbf16 : KernelHandle
   silu_mul : KernelHandle
   scale_add : KernelHandle
@@ -62,6 +63,9 @@ pub fn load_moe_kernels() -> Result[MoEKernels, TransportError] {
       let fq6k = match load_kernel(ptx_for_fused(Q6K), name_for_fused(Q6K)) {
         Ok(h) => h; Err(_) => return Err(Unsupported("load failed: gemv_q6k"))
       }
+      let fq3k = match load_kernel(PTX_GEMV_Q3K, "gemv_q3k") {
+        Ok(h) => h; Err(_) => return Err(Unsupported("load failed: gemv_q3k"))
+      }
       let fbf16 = match load_kernel(ptx_for_fused(BF16), name_for_fused(BF16)) {
         Ok(h) => h; Err(_) => return Err(Unsupported("load failed: gemv_bf16"))
       }
@@ -72,8 +76,8 @@ pub fn load_moe_kernels() -> Result[MoEKernels, TransportError] {
         Ok(h) => h; Err(_) => return Err(Unsupported("load failed: scale_add_k"))
       }
       Ok({ rms: rms, gemv_f32: gemv_f32, sigmoid: sigmoid, add: add,
-           mul: mul, scale: scale, fq4k: fq4k, fq6k: fq6k, fbf16: fbf16,
-           silu_mul: silu_mul, scale_add: scale_add })
+           mul: mul, scale: scale, fq4k: fq4k, fq6k: fq6k, fq3k: fq3k,
+           fbf16: fbf16, silu_mul: silu_mul, scale_add: scale_add })
     }
   }
 }
@@ -83,13 +87,32 @@ pub fn load_moe_kernels() -> Result[MoEKernels, TransportError] {
 pub struct MoeExpertTensor {
   file_off : Int64
   slice_bytes : Int
+  ///| Byte stride between consecutive experts; equals slice_bytes for
+  ///| standard per-family 3D tensors and expert_stride for LCO packed
+  ///| expert-major tensors (gate+up+down contiguous per expert).
+  stride_bytes : Int
   ggml_type : Int
 }
 
-///| Explicit constructor.
+///| Explicit constructor (standard per-family tensor: stride == slice_bytes).
 pub fn moe_expert_tensor_new(file_off : Int64, slice_bytes : Int,
                               ggml_type : Int) -> MoeExpertTensor {
-  { file_off: file_off, slice_bytes: slice_bytes, ggml_type: ggml_type }
+  { file_off: file_off, slice_bytes: slice_bytes,
+    stride_bytes: slice_bytes, ggml_type: ggml_type }
+}
+
+///| Expert-major packed tensor view (LCO/LES layout): each expert's family
+///| slice is slice_bytes at file_off + e*stride_bytes.
+pub fn moe_expert_tensor_packed(file_off : Int64, slice_bytes : Int,
+                                  stride_bytes : Int, ggml_type : Int)
+  -> MoeExpertTensor {
+  { file_off: file_off, slice_bytes: slice_bytes,
+    stride_bytes: stride_bytes, ggml_type: ggml_type }
+}
+
+///| File offset of expert e in this tensor view.
+pub fn moe_expert_off(t : MoeExpertTensor, e : Int) -> Int64 {
+  t.file_off + e.to_int64() * t.stride_bytes.to_int64()
 }
 
 ///| The MoE block weights of one layer. The F32/BF16 tensors are device
@@ -141,6 +164,10 @@ pub struct MoeScratch {
   e_out : UInt64
   acc : UInt64
   scaled : UInt64
+  pred_l1 : UInt64
+  pred_l2 : UInt64
+  pred_probs : UInt64
+  pred_sel : UInt64
   bytes : Int
 }
 
@@ -179,10 +206,16 @@ pub fn moe_scratch_alloc(dim : Int, fe : Int, n_exp : Int)
       let e_out = match alloc(dim) { Ok(v) => v; Err(e) => return Err(e) }
       let acc = match alloc(dim) { Ok(v) => v; Err(e) => return Err(e) }
       let scaled = match alloc(dim) { Ok(v) => v; Err(e) => return Err(e) }
+      let pred_l1 = match alloc(n_exp) { Ok(v) => v; Err(e) => return Err(e) }
+      let pred_l2 = match alloc(n_exp) { Ok(v) => v; Err(e) => return Err(e) }
+      let pred_probs = match alloc(n_exp) { Ok(v) => v; Err(e) => return Err(e) }
+      let pred_sel = match alloc(n_exp) { Ok(v) => v; Err(e) => return Err(e) }
       Ok({ xn: xn, logits: logits, probs: probs, sel: sel, sh_gate: sh_gate,
            sh_up: sh_up, sh_sig: sh_sig, sh_act: sh_act, sh_out: sh_out,
            e_gate: e_gate, e_up: e_up, e_sig: e_sig, e_act: e_act,
-           e_out: e_out, acc: acc, scaled: scaled, bytes: bytes })
+           e_out: e_out, acc: acc, scaled: scaled, pred_l1: pred_l1,
+           pred_l2: pred_l2, pred_probs: pred_probs, pred_sel: pred_sel,
+           bytes: bytes })
     }
   }
 }
@@ -191,7 +224,8 @@ pub fn moe_scratch_alloc(dim : Int, fe : Int, n_exp : Int)
 pub fn moe_scratch_free(s : MoeScratch) -> Unit {
   for d in [s.xn, s.logits, s.probs, s.sel, s.sh_gate, s.sh_up, s.sh_sig,
             s.sh_act, s.sh_out, s.e_gate, s.e_up, s.e_sig, s.e_act,
-            s.e_out, s.acc, s.scaled] {
+            s.e_out, s.acc, s.scaled, s.pred_l1, s.pred_l2, s.pred_probs,
+            s.pred_sel] {
     ignore(dev_free(d))
   }
 }
@@ -282,12 +316,13 @@ pub fn moe_ffn_dev(kn : MoEKernels, p : WeightPlane, w : MoeWeightsDev,
   plane_reader_reclaim(p)
   for j in 0..<experts.length() {
     let e = experts[j]
-    plane_prefetch(p, w.gate_exps.file_off + (e * w.gate_exps.slice_bytes).to_int64(),
-                    w.gate_exps.slice_bytes)
-    plane_prefetch(p, w.up_exps.file_off + (e * w.up_exps.slice_bytes).to_int64(),
-                    w.up_exps.slice_bytes)
-    plane_prefetch(p, w.down_exps.file_off + (e * w.down_exps.slice_bytes).to_int64(),
-                    w.down_exps.slice_bytes)
+    let lp = "L" + w.layer.to_string() + ".e" + e.to_string()
+    plane_prefetch_expert(p, lp + ".gate", moe_expert_off(w.gate_exps, e),
+                          w.gate_exps.slice_bytes)
+    plane_prefetch_expert(p, lp + ".up", moe_expert_off(w.up_exps, e),
+                          w.up_exps.slice_bytes)
+    plane_prefetch_expert(p, lp + ".down", moe_expert_off(w.down_exps, e),
+                          w.down_exps.slice_bytes)
   }
   // 5. shared expert (BF16 SiLU-FFN, always on)
   let sg1 = launch_fused_gemv(kn.fbf16, w.sh_gate, s.xn, s.sh_gate, fe, dim, stream)
@@ -317,18 +352,18 @@ pub fn moe_ffn_dev(kn : MoEKernels, p : WeightPlane, w : MoeWeightsDev,
     let key_u = lp + ".up"
     let key_d = lp + ".down"
     let fg = plane_fetch_expert(p, w.path, key_g,
-                                 w.gate_exps.file_off + (e * w.gate_exps.slice_bytes).to_int64(),
+                                 moe_expert_off(w.gate_exps, e),
                                  w.gate_exps.slice_bytes, stream)
     let a_gate = match fg {
       Ok(a) => a
       Err(er) => return Err(Unsupported("expert gate fetch failed: " + transport_error_string(er)))
     }
     let fu = plane_fetch_expert(p, w.path, key_u,
-                                 w.up_exps.file_off + (e * w.up_exps.slice_bytes).to_int64(),
+                                 moe_expert_off(w.up_exps, e),
                                  w.up_exps.slice_bytes, stream)
     guard fu is Ok(a_up) else { return Err(Unsupported("expert up fetch failed")) }
     let fd = plane_fetch_expert(p, w.path, key_d,
-                                 w.down_exps.file_off + (e * w.down_exps.slice_bytes).to_int64(),
+                                 moe_expert_off(w.down_exps, e),
                                  w.down_exps.slice_bytes, stream)
     guard fd is Ok(a_down) else { return Err(Unsupported("expert down fetch failed")) }
     let eg = launch_fused_gemv(kn.fq4k, a_gate, s.xn, s.e_gate, fe, dim, stream)

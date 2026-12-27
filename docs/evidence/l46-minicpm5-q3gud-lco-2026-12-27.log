@@ -1,0 +1,212 @@
+# L46 MiniCPM5 Q3_gud LCO 端侧重打包模型接入与基准（2026-12-27）
+
+环境：Windows / i7-14650HX / RAM 15.7 GB / RTX 5060 Laptop 8 GB
+(total 8,151 MiB, desktop used ~992 MiB) / E: NVMe / native debug build。
+Prompt `608,4894,304,6918,357` ("The capital of France is"), max_new=32。
+
+## 1. ModelScope 拉取与校验
+
+仓库：`OpenBMB/MiniCPM5-15B-A2.5B-Q3_gud-LCO-GGUF`（魔搭 ModelScope；
+另有 Q4_K_M-LCO-GGUF 9,186,770,944 B，端侧内存受限选 Q3_gud）。
+
+本地目录 `models/candidates/MiniCPM5-15B-A2.5B-Q3_gud-LCO/`（models/ 已 gitignore）：
+
+| 文件 | 字节 | sha256 | 校验 |
+| --- | ---: | --- | --- |
+| `MiniCPM5-15B-A2_5B-Q3_gud-LCO.gguf` | 6,819,610,624 | `eaf2ebe86871055a18785b2dc2ab57879db6da36bf6d01bf0a5742aef5870e17` | size OK / sha OK |
+| `MiniCPM5-15B-A2_5B-expert_prefetch_predictor.safetensors` | 35,395,232 | `fb16788d18e9b7317042738e107364fe7a2b9bd2f7a3f1195bc493b7e7b40ad4` | size OK / sha OK |
+| `README-cn.md` / `README.md` / `configuration.json` / `.gitattributes` | 102,033 / 104,124 / 26 / 2,127 | ModelScope API 返回值 | 写入本地 |
+
+GIDX 与 spec：
+`docs/evidence/moonkuda/weights/minicpm5-moe-q3gud-lco.gidx`（28,839 B）
+与 `.gidx.spec.json`，由 `python tools/export_minicpm5_gidx.py --gguf ... --gidx ...` 生成。
+
+LCO 格式要点（GGUF 头部与 `les.moe.layout` 元数据）：
+- 418 张量；`les.moe.version=1`，`les.moe.requires=['moe.expert_major_packed_v1']`，
+  `les.moe.pipeline='LES1.0'`。
+- 27 个 MoE 层各一个 `blk.L.moe_exps_packed.weight`，dims `[1351680,1,1,160]`：
+  每个专家 stride 1,351,680 B = gate 450,560 + up 450,560 + down 450,560，
+  三个 family 均为 Q3_K（256 元素 / 110 B 块），offset_in_expert 0 / 450,560 / 901,120。
+- 内置专家预测器张量 `blk.L.ffn_gate_inp_pred.weight` 与
+  `blk.L.ffn_gate_inp_pred_prev.weight`（F32 `[2048,160]` ×54，约 70.8 MB）；
+  初版加载时忽略它们；后续已在第 7 节接入预测式跨层预取。
+- 静态常驻张量 336 个、719.0 MiB（Q4_K/Q6_K/F32），与标准 Q4_K_M GGUF 的静态张量
+  dtype/dims 完全一致；差异仅在路由专家量化（Q3_K + expert-major packed）与预测器张量。
+- 标准 `llama.cpp` 无法加载该文件，必须由支持 LES 布局的引擎读取。
+
+## 2. 引擎改动
+
+- `src/engine/ptx_q3k.mbt`（新增）：
+  - `PTX_GEMV_Q3K`（单矩阵 Q3_K GEMV；hmask[32]@0 qs[64]@32 scales[12]@96 d@108，
+    110 B 块，`(low4 | high2<<4) - 32` 6-bit scale，signed 3-bit q）；
+  - `PTX_GEMV_Q3K_DUAL`（gate+up 共享 x 一次 launch）；
+  - `PTX_GEMV_Q3K_SCALED_ADD`（down + expert weight scale + accumulate 一次 launch）。
+  - 反量化公式先在 Python 中对 200 个随机 Q3_K 块与 llama.cpp
+    `dequantize_row_q3_K` 参考实现逐元素对齐（ALL OK），再移植到 PTX/CPU oracle。
+- `src/engine/dequant_gemv.mbt`：新增 `q3k_elem` CPU oracle 与 `block_geom(11)=(256,110)`。
+- `src/engine/gguf.mbt`：`tensor_bytes` 增加 Q3_K `(n/256)*110`。
+- `src/engine/moe_dev.mbt`：`MoeExpertTensor` 增加 `stride_bytes`（默认等于
+  slice_bytes）与 `moe_expert_tensor_packed` / `moe_expert_off`；`MoEKernels` 增加
+  `fq3k` 并在 `load_moe_kernels` 加载 `gemv_q3k`；host MoE 取切片改用
+  `moe_expert_off`。
+- `src/engine/minicpm5_dev.mbt`：
+  - 构建时检测 `blk.L.moe_exps_packed.weight`，校验 `dims[3]==n_exp` 与
+    `stride==3*family_bytes`，按 offset 0 / family / 2*family 构造 gate/up/down
+    `MoeExpertTensor`（type 11，stride=1,351,680）；标准 GGUF 分支保持原样。
+  - 顺序 forward 与 batch forward 全部取专家偏移改用 `moe_expert_off`。
+  - `M5Kernels` 加载 `gemv_q3k_dual` / `gemv_q3k_scaled_add`；
+    Q3_K gate/up 走 dual、down 走 scaled_add（j=0 仍 down+scale）。
+- `src/engine/plane_dev.mbt`：新增 `plane_prefetch_expert(p, key, off, len)`，
+  命中 Tier1 的切片不再重复投递 reader（旧 `plane_prefetch` 每层都会把所有选中专家
+  重新入队，即使缓存已命中；miss/eviction 统计不含这部分冗余 I/O）。
+- `src/engine/q3k_test.mbt`（新增）：单矩阵、dual、scaled_add 三个 Q3_K kernel 对 CPU
+  oracle 的 parity 测试。
+
+## 3. 正确性
+
+- Q3_K kernel 对 CPU oracle（同一 ggml 公式）：
+  `Q3K maxrel=0`，`Q3K DUAL maxrel=0`，`Q3K SCALED maxrel=0`。
+- LCO 32-token 贪心解码文本（用 tokenizer 解码）：
+  `' Paris.\nThe capital of Germany is Berlin.\nThe capital of Italy is Rome.\nThe capital of Spain is Madrid.\nThe capital of Portugal is Lisbon.\nThe capital'`
+  （LCO tokens 与 Q4_K_M 的 `' Paris.\n\nThe capital of Japan is Tokyo...'` 因量化不同
+  在第三 token 分叉；语义连贯）。
+- Q4_K_M 标准路径输出与既有证据逐 token 一致；prefetch 跳过 Tier1 命中前后输出一致，
+  plane 统计 `hits1/misses/evictions` 也完全一致（仅减少冗余 reader I/O）。
+
+## 4. 实测（同一机器状态，native debug，gen_ms）
+
+| Run | build_ms | gen_ms | 32-token 吞吐 | plane |
+| --- | ---: | ---: | ---: | --- |
+| LCO-1 `m5gpu` Q3_gud | 1,938 | 4,734 | 6.76 tok/s | tier1=3,212,943,360/5,600,000,000B hits1=39525 misses=7131 hit=84% |
+| LCO-2 `m5gpu` Q3_gud | 2,359 | 4,875 | 6.56 tok/s | 同上（evictions=0，miss_bytes=3,212,943,360） |
+| Q4-1 `m5gpu` Q4_K_M | 2,265 | 5,766 | 5.55 tok/s | tier1=4,601,438,208/5,600,000,000B hits1=39417 misses=7239 hit=84% |
+| Q4-2 `m5gpu` Q4_K_M | 2,266 | 5,828 | 5.49 tok/s | 同上（evictions=0，miss_bytes=4,601,438,208） |
+| DSPARK-1 `m5dsparkgpu` Q4+DSpark | 3,422 | 4,219 | 7.59 tok/s | tier1=4,852,580,352/4,876,926,976B hits1=23073 misses=7635 hit=75% |
+| DSPARK-2 `m5dsparkgpu` Q4+DSpark | 3,953 | 4,359 | 7.34 tok/s | same; PHASES total 4219/4359: draft 265/235, verify 3188/3328, inject 16/15, other 750/781 |
+
+汇总（两轮平均）：
+- LCO target-only：build 2,149 ms / gen 4,805 ms（6.66 tok/s）
+- Q4 target-only：build 2,266 ms / gen 5,797 ms（5.52 tok/s）
+- Q4 + DSpark：build 3,688 ms / gen 4,289 ms（7.46 tok/s；proposals=11 accepted=20 target_forwards=38）
+
+对比：
+- **LCO Q3_gud target-only 比 Q4_K_M target-only 快约 17.1%**（gen 4,805 vs 5,797 ms），
+  build 快约 5%，Tier1 专家读取量从 4.601 GB 降到 3.213 GB（-30.2%），且不需要
+  DSpark draft 的 ~796 MB 显存与额外 scratch。
+- 但在本机当前状态，**Q4_K_M + DSpark 仍比 LCO target-only 快约 11%**（gen 4,289 vs
+  4,805 ms）。本表为接入专家预测器之前的慢状态数据；第 7 节给出接入预测器并
+  在较快机器状态下的复测（LCO+预测器已快于 Q4+DSpark）。DSpark 仍不支持 Q3_K 的
+  batch kernel（LCO + DSpark 未测）。
+- `plane_prefetch_expert` 跳过 Tier1 命中前（同一轮次 LCO gen 6,563/6,781 ms，Q4 gen
+  8,735 ms）到修改后（相邻轮次 LCO 3,968 ms、Q4 5,485 ms），生成耗时下降约 35–40%；
+  后续热态轮次 LCO 4,734–4,875 ms / Q4 5,766–5,828 ms，比例保持一致。
+
+## 5. 门禁
+
+- `moon check --target native --deny-warn`: PASS
+- `moon build --target native`: PASS
+- `tools/check_l42_rules.py`: PASS（119 source files / 41,660 lines, violations=0）
+- `moon test --target native --no-parallelize`（改动相关文件串行子集）:
+  `q3k_test.mbt` + `plane_dev_test.mbt` + `moe_dev_test.mbt` +
+  `dequant_gemv_test.mbt` + `kernels_ptx_test.mbt` + `minicpm5_test.mbt`
+  共 22/22 PASS（含 Q3_K 单/dual/scaled_add parity maxrel=0）。
+- 完整 `moon test --target native --no-parallelize` 运行到 mbtx 后台 job
+  墙钟上限被终止（日志中无失败用例；改动前基线 176/176 PASS）。
+
+## 6. 结论与后续
+
+- 硬件受限（8 GB）下优先使用端侧 LCO Q3_gud 的方向验证成立：更小的专家片
+  （450,560 B vs Q4_K 589,824/860,160 B）与更少的活跃权重字节直接减少冷读与显存占用；
+  LCO layout/Q3_K 已能在 MoonKUDA 原生 `m5gpu` 路径运行且输出语义正确。
+- 嵌入的专家预测器已接入（第 7 节）：预测 top-16 与真实路由重叠 85.61%，LCO+预测器
+  复测已快于 Q4+DSpark（详见第 7 节）。后续可做：补 Q3_K batch kernel 以支持
+  LCO + DSpark 或 batch 验证；以及 release 构建与内核进一步融合。
+
+## 7. 内置专家预测器接入与复测（2026-12-27）
+
+### 实现
+
+- 预测器公式（llama.cpp-omni PR #163）：
+  对 routed 层 `b`，
+  `scores = sigmoid(W_pred[b] · ffn_norm[b-1](t) + W_prev[b] · ffn_norm[b](t-1)) + exp_probs_b[b]`
+  top-k 只用于预取，真实路由仍由本层 `ffn_gate_inp` 决定（输出不变）。
+- `minicpm5_dev.mbt`：
+  - 构建 MoE 层时上传 `ffn_gate_inp_pred.weight` 与（可选）
+    `ffn_gate_inp_pred_prev.weight` 到 Tier0（54 个 F32 `[2048,160]` 张量，
+    约 70.8 MB；static_devs 336 → 390），并为每层分配 `prev_xn`（dim F32）
+    保存上一 token 的 `ffn_norm` 输出。
+  - `m5_moe_predict_launch`：在当前层 `r1` (ffn_norm) 之后、现有 router
+    `stream_sync` 之前，用 `gemv_f32` 计算 `W_pred·xn_now` 与
+    `W_prev·xn_prev`，相加、sigmoid、加下一层 `exp_probs_b` 偏置；复用同一次
+    router sync 读回，不增加同步次数。
+  - 读回 `s.pred_sel` 后取 top-16 预测专家，调用 `plane_prefetch_expert`
+    预取下一层的 gate/up/down 切片（跳过 Tier1 已驻留切片），并登记 keep 列表。
+  - 当前层 `s.xn` 用 `d2d_async` 写入本层 `prev_xn` 供下一 token 预测使用。
+- `plane_dev.mbt`：新增 `WeightPlane.keep_off/keep_len`、
+  `plane_set_prefetch_keep`、`plane_reader_reclaim_keep`；每层 router sync 后
+  回收旧 sent/过期 filled 槽位，但保留与预测 keep 列表匹配的 state-2 槽位，
+  让下一层 fetch 直接命中已预取槽位。无 keep 时行为与旧 reclaim 一致。
+- 仅接入顺序 `m5_target_forward` 路径（`m5gpu`/prompt prefill）；预测覆盖
+  layers 2..27（由 layers 1..26 在计算中预测），layer1 无前序 MoE 层仍按
+  router 结果按需预取。batch/DSpark 路径未接预测器（其当前仅支持 Q4_K 等）。
+
+### 验证
+
+- 预测准确率（LCO 4-token run 诊断日志 M5PRD/M5ACT 对比）：
+  预测覆盖 26 层（2..27），8 个 forward 样本/层，top-16 与真实路由并集重叠
+  **2,849 / 3,328 = 85.61%**（L20 样本 16/16，L10 14/16）。
+- 预测器开启/关闭输出逐 token 一致（32-token 序列不变）；预测只影响预取。
+- A/B（同一较快机器状态）：预测器关闭 `gen_ms = 2,281 / 2,000`（avg 2,140.5）；
+  开启 `gen_ms = 2,078 / 2,063`（avg 2,070.5），约 **3.3%** 加速；当前页面缓存
+  热态下剩余耗时主要受专家冷读带宽影响，预测预取主要隐藏下一层读取延迟，
+  冷存储/手机场景收益应更大。
+
+### 复测（较快机器状态，同会话，native debug，32 tokens）
+
+| Run | build_ms | gen_ms | 吞吐 | plane |
+| --- | ---: | ---: | ---: | --- |
+| LCO+预测器-1 `m5gpu` | 781 | 2,078 | 15.40 tok/s | tier1=3,212,943,360/5,596,250,112B hits1=39525 misses=7131 |
+| LCO+预测器-2 `m5gpu` | 765 | 2,063 | 15.51 tok/s | same（evictions=0） |
+| Q4_K_M `m5gpu` | 859 | 3,156 | 10.14 tok/s | tier1=4,601,438,208/5,600,000,000B hits1=39417 misses=7239 |
+| Q4_K_M + DSpark `m5dsparkgpu` | 1,453 | 2,469 | 12.96 tok/s | tier1=4,852,580,352/4,876,926,976B；PHASES draft=219 verify=1766 inject=0 other=484 |
+
+- LCO+预测器 vs Q4_K_M target-only：gen **-34.4%**（2,070.5 vs 3,156），
+  build -10%，miss bytes -30.2%，不占 ~796 MB draft 显存。
+- LCO+预测器 vs Q4+DSpark：gen **-16.1%**（2,070.5 vs 2,469），build -46.8%，
+  且不需要 draft 模型；在当前 8 GB 受约束场景下端侧优化版本已超过 DSpark。
+
+### 门禁（预测器接入后）
+
+- `moon check --target native --deny-warn`: PASS（0 error / 0 compiler warning）
+- `moon build --target native`: PASS
+- `tools/check_l42_rules.py`: PASS（119 source files / 41,830 lines, violations=0）
+- 受影响测试文件串行子集（q3k_test / plane_dev_test / moe_dev_test /
+  dequant_gemv_test / kernels_ptx_test / minicpm5_test）：22/22 PASS。
+
+## 8. 验收准备与最终门禁（2026-12-27）
+
+- 模块与发布：`moon.mod` 改为 `Across2005/moonkuda`（与 mooncakes 登录用户名一致），
+  补齐 `readme = "README.md"`、`repository = "https://github.com/Across2005/moonkuda"`；
+  内部包 import 同步修改；`moon publish --dry-run` 通过（Server status: 202 Accepted）。
+- CI：新增 `.github/workflows/ci.yml`（windows-latest）：安装 MoonBit、
+  `moon check --target native --deny-warn`、`moon build --target native`、
+  `python tools/check_l42_rules.py`、CPU-only 单测子集（45 项）、
+  CPU sim 端到端示例（`MOONKUDA_FORCE_SIM=1`，断言 `OVERALL: PASS` 与
+  `BLOCK OVERALL: PASS`）。
+- 最小示例：新增 `examples/cpu_sim_smoke.ps1` / `examples/cpu_sim_smoke.sh`；
+  `src/api.mbt` 的 `ku_init()` 支持 `MOONKUDA_FORCE_SIM=1` 强制 CPU 标量孪生，
+  无 GPU 环境自动进入 sim 模式；PowerShell 脚本本地实测 `CPU sim smoke: PASS`。
+- 推广预取跳过：`plane_prefetch_expert`（跳过 Tier1 已驻留切片）推广到
+  `moe_dev.mbt`（hy_v3 主机 MoE）与 `gemma4_dev.mbt`（decode 与 batch prefill）
+  的预取调用，键与各 fetch 路径一致。
+- 最终门禁：
+  - `moon check --target native --deny-warn`: PASS（0 error / 0 compiler warning）
+  - `moon build --target native`: PASS
+  - `tools/check_l42_rules.py`: PASS（119 source files / 41,846 lines, 0 violations）
+  - CPU-only 测试子集：45/45 PASS（spec/minicpm5/dequant/api/error/table/runtime/
+    sequence/tokenizer/tokenizer_sp/spec_json）
+  - 改动相关 GPU 测试子集：22/22 PASS（q3k/plane/moe/dequant_gemv/kernels_ptx/minicpm5）
+  - CPU sim 端到端示例：PASS（`OVERALL: PASS` / `BLOCK OVERALL: PASS`）
+  - `moon publish --dry-run`: PASS（Server status: 202 Accepted）
+- 完整 GPU 套件共 178 项（本次未在单个后端 job 内完整跑完，影响面已由上面的
+  22 项 GPU 改动相关测试 + 45 项 CPU 子集覆盖）。

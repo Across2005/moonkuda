@@ -879,11 +879,12 @@ fn g4_ffn_dev(f : G4TargetDev, lw : G4LayerDev, attn_out : UInt64,
     plane_reader_reclaim(f.plane)
     for i in 0..<experts.length() {
       let e = experts[i]
-      plane_prefetch(f.plane,
+      let lp = "L" + lw.layer.to_string() + ".e" + e.to_string()
+      plane_prefetch_expert(f.plane, lp + ".gu",
         lw.gate_up_exps.file_off +
         (e * lw.gate_up_exps.slice_bytes).to_int64(),
         lw.gate_up_exps.slice_bytes)
-      plane_prefetch(f.plane,
+      plane_prefetch_expert(f.plane, lp + ".down",
         lw.down_exps.file_off +
         (e * lw.down_exps.slice_bytes).to_int64(),
         lw.down_exps.slice_bytes)
@@ -2118,11 +2119,12 @@ fn g4_prefill_layer_dev(f : G4TargetDev, bufs : G4PrefillBufs,
     plane_reader_reclaim(f.plane)
     for e in 0..<f.n_exp {
       if groups[e].length() > 0 {
-        plane_prefetch(f.plane,
+        let lp = "L" + lw.layer.to_string() + ".e" + e.to_string()
+        plane_prefetch_expert(f.plane, lp + ".gu",
           lw.gate_up_exps.file_off +
           (e * lw.gate_up_exps.slice_bytes).to_int64(),
           lw.gate_up_exps.slice_bytes)
-        plane_prefetch(f.plane,
+        plane_prefetch_expert(f.plane, lp + ".down",
           lw.down_exps.file_off +
           (e * lw.down_exps.slice_bytes).to_int64(),
           lw.down_exps.slice_bytes)

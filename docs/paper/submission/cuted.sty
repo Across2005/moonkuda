@@ -1,0 +1,9 @@
+\NeedsTeXFormat{LaTeX2e}
+\ProvidesPackage{cuted}[2026/12/22 local single-column compatibility shim]
+% The official sn-jnl class loads cuted for the two-column title strip.
+% This manuscript is single-column and does not use the strip environment,
+% so an empty but well-formed implementation is sufficient for local builds.
+\newlength{\stripsep}
+\setlength{\stripsep}{0pt}
+\newenvironment{strip}{}{}
+\endinput

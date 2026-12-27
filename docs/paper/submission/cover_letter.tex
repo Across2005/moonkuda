@@ -1,0 +1,40 @@
+\documentclass[11pt]{article}
+\usepackage[a4paper,margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{parskip}
+\usepackage[hidelinks]{hyperref}
+\pagestyle{empty}
+\begin{document}
+
+\begin{flushright}
+22 December 2026
+\end{flushright}
+
+\vspace{1em}
+The Editor-in-Chief\\
+\emph{The Journal of Supercomputing}\\
+Springer
+
+\vspace{1em}
+\textbf{Re: Submission of MoonKUDA: A MoonBit-Hosted LLM Inference Engine with Driver-Only PTX JIT and Tiered Expert Storage on an 8 GB Consumer GPU}
+
+\vspace{1em}
+Dear Editor,
+
+I am pleased to submit the manuscript named above for consideration as a research article in \emph{The Journal of Supercomputing}.
+
+The manuscript addresses a practical high-performance computing problem: running language models whose files are much larger than the memory of a consumer GPU. It presents MoonKUDA, an inference engine in which the model-aware control plane is written in MoonBit and device access is confined to a 3,811-line C ABI stub with 99 atomic entry points. Embedded PTX is loaded through \texttt{nvcuda.dll} without a run-time CUDA Toolkit, and a four-tier hierarchy streams quantized experts directly from GGUF files. On one RTX 5060 Laptop with nominal 8 GB VRAM, the engine runs models from 9.12 to 21.27 GB. The evaluation reports the capacity ledger, a bandwidth anchor, a same-build prefill ablation, multi-model runs, and token-level correctness checks. It also examines where the approach fails or stops: projected baselines, native-debug measurements, cache policies with no headroom, a wide kernel that regressed small groups, and features that remain unimplemented.
+
+The work fits the journal's scope in three ways. It contributes to \emph{architecture and systems} through a tiered memory hierarchy for a memory-constrained accelerator and a thin host-to-device ABI. It contributes to \emph{languages and programs} by showing how a high-level systems language can own scheduling, KV accounting, weight indexing, execution planning, and serving policy while PTX remains the device target. It contributes to \emph{performance measures and methods} through an instrumented miss-byte accounting method that separates I/O-bound from compute-bound prefill stages. For the journal's HPC-for-LLM readership, the central result is not a throughput record but a replicable capacity and bottleneck analysis on an 8 GB device: 21.27 GB models run with 0.30--0.47 s per token in a single stream, and measured prefill stages fall from 8,063 to 3,063 ms at 64 tokens and from 16,172 to 7,437 ms at 512 tokens. The manuscript states the single-machine, native-debug, and projected-value boundaries explicitly.
+
+The author is responsible for the work. The manuscript is prepared for exclusive consideration by \emph{The Journal of Supercomputing}; the usual originality and submission-status declarations will be confirmed in the submission system. Data and artifact availability are described in the Declarations section, with the public repository and mirror linked there. ORCID: \mbox{0009-0001-6730-0935}.
+
+\vspace{1em}
+Sincerely,\\
+Yue Zheng\\
+South China Normal University\\
+Guangzhou, China\\
+\texttt{across2005@163.com}
+
+\end{document}

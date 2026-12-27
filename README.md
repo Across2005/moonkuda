@@ -2,13 +2,23 @@
 
 **语言 / Languages:** 简体中文 | [English](README.en.md)
 
-[![CI](https://github.com/Across2005/moonkuda/actions/workflows/ci.yml/badge.svg)](https://github.com/Across2005/moonkuda/actions/workflows/ci.yml)
+[![CI](https://github.com/Across2005/moonkuda/actions/workflows/ci.yml/badge.svg)](https://github.com/Across2005/moonkuda/actions/workflows/ci.yml) [![Preprint DOI](https://img.shields.io/badge/DOI-10.21203%2Frs.3.rs--12206897%2Fv1-blue)](https://doi.org/10.21203/rs.3.rs-12206897/v1)
 
 MoonKUDA 是 MoonBit 原生的本地大语言模型推理引擎核心。配置、句柄、算子目录、PTX 装载、decoder block 前向、采样、序列状态机、连续批处理与 KV 账本均由 MoonBit 控制；C 文件仅保留原子 ABI 桥接，包括动态加载 `nvcuda.dll`、文件读写、目录遍历、loopback socket 与 GGUF 张量按需反量化。GPU 路径通过 `nvcuda.dll` 做 PTX JIT 并发射 kernel；无 GPU 或驱动不可用时，CPU sim 后端执行同一套 MoonBit 代码。
 
 权重侧提供两条路径。MKW1 快照用于小模型加载与逐阶段数值对拍；GIDX 直连用于大 MoE 模型，只记录张量在原始 GGUF 中的偏移、维度与 ggml 类型，读取时按专家切片分块反量化，避免为 MoE 生成数十 GB FP32 中间文件。正确性判定采用 MoonKUDA 自洽性契约 C1-C5，不以 llama.cpp 逐层数值对齐为目标。
 
 仓库地址：GitHub <https://github.com/Across2005/moonkuda> · GitLink <https://gitlink.org.cn/Across2005/moonkuda>
+
+## 📄 论文 / Paper
+
+论文已作为预印本发布在 Research Square（2026-12-22）：
+
+> **MoonKUDA: A MoonBit-Hosted LLM Inference Engine with Driver-Only PTX JIT and Tiered Expert Storage on an 8 GB Consumer GPU**
+> Yue Zheng — DOI: [10.21203/rs.3.rs-12206897/v1](https://doi.org/10.21203/rs.3.rs-12206897/v1)
+
+- 预印本链接：<https://doi.org/10.21203/rs.3.rs-12206897/v1>
+- 论文源文件与 PDF：`docs/paper/submission/`（`main.pdf`、`main.tex`；匿名审稿版 `main_anonymous.pdf` / `main_anonymous.tex`），说明见 [`docs/paper/README.md`](docs/paper/README.md)。
 
 ## 🌐 多语言支持（感谢 translate.js）
 

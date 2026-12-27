@@ -1,0 +1,383 @@
+\documentclass[pdflatex,sn-basic,Numbered]{sn-jnl}
+
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath,amssymb}
+\usepackage{url}
+\usepackage{array}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage{microtype}
+\hypersetup{pdfauthor={},pdftitle={MoonKUDA: A MoonBit-Hosted LLM Inference Engine with Driver-Only PTX JIT and Tiered Expert Storage on an 8 GB Consumer GPU},pdfkeywords={LLM inference, consumer GPU, memory hierarchy, PTX JIT, MoonBit, mixture-of-experts}}
+
+\begin{document}
+
+\title[MoonKUDA: MoonBit-Hosted LLM Inference on an 8 GB GPU]{MoonKUDA: A MoonBit-Hosted LLM Inference Engine with Driver-Only PTX JIT and Tiered Expert Storage on an 8 GB Consumer GPU}
+
+\abstract{Large language models increasingly run on consumer GPUs with memory far below model size. We present MoonKUDA, an engine whose model-aware control plane is written in MoonBit and whose device access is confined to a 3,811-line C ABI stub with 99 atomic entry points. The engine loads embedded PTX through nvcuda.dll, without CUDA Toolkit or nvcc at run time, and streams quantized experts directly from GGUF files through a four-tier hierarchy. On an RTX 5060 Laptop with nominal 8 GB VRAM, models from 9.12 to 21.27 GB run in a native-debug build. Nanbeige Q8 reaches 48.75 ms per token, implying 148 GB/s effective bandwidth, close to the reported D2D range. MedGemma 2 prefill falls from 8,063 ms to 3,063 ms for 64 tokens and from 16,172 ms to 7,437 ms for 512 tokens in measured same-build stages. Greedy outputs match reference oracles token for token, with one near-tie exception.}
+
+\makeatletter
+\begingroup
+\let\newpage\relax
+\maketitle
+\endgroup
+\makeatother
+
+\noindent\textbf{Keywords:} LLM inference, consumer GPU, memory hierarchy, PTX JIT, MoonBit, mixture-of-experts
+\par\medskip
+
+\section{Introduction}\label{sec:intro}
+
+A 21.27 GB language model on a nominal 8 GB graphics card is not a request for 21.27 GB of video memory. It is a request for a supply chain that moves the right quantized bytes into the device at the right time, keeps the policy and state that select those bytes outside the device, and still produces the same tokens as a reference implementation. Consumer laptops expose the hard version of this problem: the GPU is memory-bound, the host has limited free RAM, the NVMe drive supplies expert slices at gigabytes per second rather than terabytes per second, and the Windows driver exposes a low-level device interface without requiring a full CUDA Toolkit installation. The inference engine therefore has to be a memory system before it is a compute kernel.
+
+GPU language-model serving has developed a set of memory mechanisms along this boundary. vLLM treats the key-value cache as pages and manages it like a virtual-memory allocator \cite{kwon2023paged}. DeepSpeed-Inference distributes transformer execution across GPUs and applies kernel fusion and quantization at scale \cite{aminabadi2022deepspeed}. On consumer hardware, PowerInfer exploits activation sparsity to place hot and cold neurons differently \cite{song2024powerinfer}; LLM in a Flash streams weights from flash storage under a DRAM budget \cite{alizadeh2024llmflash}; FlexGen places tensors across GPU memory, host memory, and disk and searches for a throughput-oriented schedule \cite{sheng2023flexgen}; and MoE-Infinity caches experts for single-user machines \cite{xue2024moeinfinity}. Local workflows rely on llama.cpp and the GGUF format \cite{llamacpp,gguf}, on user-facing runtimes such as Ollama \cite{ollama}, and on post-training quantization studies of llama.cpp \cite{sparrenberg2025llamacpp}. GPU kernel programming sits one layer below, in DSLs such as Triton \cite{tillet2019triton}, functional array languages such as Futhark \cite{henriksen2017futhark}, or the PTX instruction set itself \cite{ptxisa}.
+
+These lines of work leave a specific systems question open. Most engines place model-aware control policy in C, C++, or Python, with device kernels in CUDA or a domain-specific compiler. The choice is rarely treated as an object of study: the host language is infrastructure around the GPU, and the interesting boundary is usually the kernel or the cache policy. A different arrangement is possible. If a general-purpose systems language can own scheduling, sampling, sequence and KV accounting, weight indexing, execution policy, and the HTTP or workbench surface, while the C layer is reduced to atomic driver and file operations, then the high-level language becomes part of the system architecture rather than a wrapper around it. Whether such an arrangement is practical for a complete engine can be tested by building the engine and measuring where the remaining complexity and cost live.
+
+MoonKUDA is an LLM inference engine built around that boundary. Its model-aware control plane is written in MoonBit; its C stub is 3,811 lines and exposes 99 atomic \texttt{extern "C"} entry points for driver loading, kernel launch, memory copies, pinned reader slots, file I/O, and GGUF dequantization. Device kernels are embedded PTX sources loaded through \texttt{nvcuda.dll}; the tested run-time path does not invoke \texttt{nvcc} or the CUDA Toolkit. The engine plans execution from a declarative feature tree, indexes quantized GGUF files directly by offset, and stages expert slices through four tiers: resident VRAM, an expert LRU in VRAM, a pinned host LRU, and the file system. The test machine is one RTX 5060 Laptop with nominal 8 GB VRAM (8,518,369,280 B reported; 4.4--4.6 GB free at start), 15.7 GB of host RAM, and an internal NVMe volume.
+
+The evidence in this article is deliberately bounded. All performance numbers come from one native-debug build on that machine unless a release label is given; 64-token and 512-token serial baselines are projected, not measured; the D2D reference is reported both as two size-specific measurements and as a summary interval; and several planned features remain unfinished. Those limits are part of the result. The central claim concerns capacity and control-plane feasibility: a high-level systems language can carry the model-aware control plane of a real GPU engine, the device boundary can be compressed to a thin C ABI plus a driver-only PTX path, and a four-tier hierarchy can make models substantially larger than VRAM usable under a nominal 8 GB ceiling.
+
+The contributions are three, each stated so that evidence could refute it.
+
+\textbf{Control-plane ownership.} MoonBit hosts the model-aware control plane, while a 3,811-line C ABI stub (7.8\% of the combined MoonBit and C source) exposes 99 atomic entry points. The claim is refuted if scheduling, sampling, KV accounting, execution selection, or serving logic must move into C, or if the C stub owns model state or routing policy. The ABI covers reader threads and GGUF dequantization; the ownership claim concerns model-aware policy and state.
+
+\textbf{Driver-only device access.} The run-time path loads embedded PTX through \texttt{nvcuda.dll}; PTX targeting \texttt{sm\_90} executes on the \texttt{sm\_120} device without \texttt{nvcc} or the CUDA Toolkit. The claim is refuted if the tested path requires the Toolkit at run time or if the \texttt{sm\_120} path cannot be reproduced. The evidence supports a driver-only execution path on this device; portable kernel generation remains future work.
+
+\textbf{Capacity engineering and diagnosis.} Direct GIDX indexing of GGUF plus a four-tier hierarchy makes models from 9.12 to 21.27 GB executable on the nominal 8 GB machine, and instrumented miss bytes per unit time separate I/O-bound from compute-bound prefill regimes. The claim is refuted if the 21.27 GB case cannot complete in the reported memory envelope or if the measured miss bytes and A/B stages do not distinguish the two regimes. The evidence is single-machine, single-stream, and native-debug. It supports capacity feasibility and the diagnostic method on this machine.
+
+Section~\ref{sec:related} positions MoonKUDA against serving systems, offloading systems, local runtimes, and GPU language interfaces. Section~\ref{sec:design} describes the architecture and the storage hierarchy. Section~\ref{sec:method} states the measurement and optimization method. Section~\ref{sec:eval} reports code scale, capacity, bandwidth, prefill ablations, multi-model runs, and correctness. Section~\ref{sec:discussion} discusses what the language boundary does and does not buy, when the method transfers, and the threats to validity. Section~\ref{sec:conclusion} concludes.
+
+\section{Related Work}\label{sec:related}
+
+\subsection{Serving systems and memory management}
+
+vLLM makes the KV cache a first-class memory object. PagedAttention partitions the cache into blocks, tracks them through a block table, and reduces internal and external fragmentation during serving \cite{kwon2023paged}. DeepSpeed-Inference targets large transformer inference through parallelism, kernel fusion, and quantization \cite{aminabadi2022deepspeed}. FlexGen turns the GPU, CPU, and disk into one placement problem and searches for a throughput-oriented schedule; its evaluation emphasizes batched workloads where latency can be traded for aggregate throughput \cite{sheng2023flexgen}. These systems establish that memory placement and scheduling determine what an inference engine can run, but their control planes remain within established Python/C++/CUDA runtimes. The choice of host language is not the object of study.
+
+FlexGen also makes a trade-off explicit that returns throughout this article: a placement policy tuned for aggregate throughput can be a poor fit for a single-stream laptop, because batching amortizes weight transfers at the cost of latency. MoonKUDA works at the opposite end of that axis. It keeps one request in flight and tries to make each expert transfer predictable. The comparison therefore runs along two axes, memory tier and scheduling objective.
+
+MoonKUDA shares the premise that memory management is central. It differs in where the mechanism sits. PagedAttention manages KV blocks for requests that already fit the serving budget; MoonKUDA assumes the model itself does not fit and builds a weight-supply hierarchy around expert slices. Its KV cache is a flat per-sequence allocation in the measured configuration; a device-side paged KV design is future work. The two mechanisms are complementary.
+
+\subsection{Consumer-GPU inference, compression, and local runtimes}
+
+PowerInfer observes that large language models activate a small fraction of neurons for a given input and uses that sparsity to place hot and cold neurons across a consumer GPU and CPU \cite{song2024powerinfer}. LLM in a Flash targets DRAM-limited devices, stores weights in flash, and reduces transfer volume through windowing and row-column bundling \cite{alizadeh2024llmflash}. MoE-Infinity builds an expert cache for personal machines and uses sequence-level activation traces to guide it \cite{xue2024moeinfinity}. These systems establish the value of sparse activation and hierarchical storage. MoonKUDA does not exploit neuron-level activation sparsity; it streams quantized experts selected by the model router and uses measured miss bytes to decide whether a stage is limited by storage or by launch and compute.
+
+The local stack supplies both context and a reference point. llama.cpp is a C/C++ inference runtime with CPU and accelerator backends \cite{llamacpp}; GGUF is the container format it uses for quantized tensors \cite{gguf}; Ollama packages local models behind a user-facing runtime and model library \cite{ollama}; and Sparrenberg et al. evaluate post-training quantization on commodity hardware in llama.cpp \cite{sparrenberg2025llamacpp}. MoonKUDA uses GGUF/GGML block geometry as a compatibility reference and llama.cpp outputs as an oracle where available. Table~\ref{tab:related} compares mechanisms and evaluation scope.
+
+The GGUF side of this stack is not just a file extension. A block format such as Q4\_0 (18 bytes per 32 values) or Q4\_K (144 bytes per 256) fixes the dequantization arithmetic, the alignment rules, and the number of bytes a kernel must touch. MoonKUDA adopts those block geometries so that existing model files remain usable, and it pays for that compatibility with a wider kernel dispatch table and a larger test surface. The trade-off is deliberate: a new format could reduce dispatch complexity, but it would also narrow the set of models a user can run without conversion.
+
+\subsection{GPU languages, kernel DSLs, and the device interface}
+
+Triton is a Python-embedded language and compiler for tiled neural-network computations; it lowers blocked programs to GPU code and exposes tiling and shared-memory decisions to the kernel author \cite{tillet2019triton}. Futhark is a purely functional array language with nested parallelism and in-place array updates, compiled for GPU execution \cite{henriksen2017futhark}. PTX is the lower-level virtual instruction set through which NVIDIA drivers accept device code \cite{ptxisa}. These interfaces define the space in which GPU work is usually expressed: a DSL, a functional array language, or an assembly-level target.
+
+MoonKUDA occupies a different layer. Its PTX kernels are embedded strings and generators rather than the output of a compiler from a MoonBit GPU dialect; the language is used for the host control plane, typed data layout, error handling, verification, and serving surface. The contribution sits at the host-control layer: an existence proof that a general-purpose high-level language can own the control plane while PTX remains the low-level device target, and that the C boundary can be kept small enough to enumerate. This distinction matters for evaluating the language claim: the 45,229 MoonBit lines are not evidence that MoonBit generates faster kernels, and the article does not make that claim.
+
+A second distinction is the unit of reuse. Triton and Futhark reuse a program shape across kernels; MoonKUDA reuses an engine across model families with different attention, state, and feed-forward nodes. Those are different kinds of amortization. A kernel language lowers the cost of writing one operator; a feature tree lowers the cost of adding one architecture. The 29 PTX sources still have to be written, but the host does not accrete a new layer loop for every model. This is why the article reports kernel count and ABI count separately: they measure different parts of the maintenance surface.
+
+\begin{table}[!htbp]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\renewcommand{\arraystretch}{1.08}
+\caption{Structural comparison with representative serving, offloading, local-runtime, and GPU-language systems. The table compares mechanisms and evaluation scope. CUDA/CUDA-Toolkit statements follow the cited papers or official repositories; the not-GPU-centric scope for LLM in a Flash reflects the memory scope stated in that work.}\label{tab:related}
+\begin{tabular}{@{}p{0.13\textwidth} p{0.19\textwidth} p{0.13\textwidth} p{0.18\textwidth} p{0.14\textwidth} p{0.15\textwidth}@{}}
+\toprule
+Work or system & Layer and control plane & GPU stack & Memory mechanism & Evaluation emphasis & Contrast with MoonKUDA \\
+\midrule
+vLLM / PagedAttention \cite{kwon2023paged} & Serving runtime; GPU kernels plus Python/C++ host & NVIDIA CUDA & Paged KV cache within the serving budget & Serving throughput and latency & KV management, not a host-language or 8 GB capacity study \\
+DeepSpeed-Inference \cite{aminabadi2022deepspeed} & Large-scale inference; Python/C++ runtime & Multi-GPU CUDA/HPC & Parallelism, fusion, quantization & Throughput and latency at scale & One 8 GB consumer GPU, not scale-out \\
+PowerInfer \cite{song2024powerinfer} & Consumer-GPU serving; GPU/CPU hybrid & CUDA GPU plus CPU & Activation-aware hot/cold neurons & Token rate and latency & No activation sparsity; streams experts with a MoonBit control plane \\
+LLM in a Flash \cite{alizadeh2024llmflash} & DRAM-limited inference; storage-oriented runtime & Not GPU-centric in the stated scope & Flash weight streaming, windowing, row-column bundling & Memory-bound inference speed & VRAM tier plus NVMe expert slices \\
+FlexGen \cite{sheng2023flexgen} & Single-GPU batched inference; GPU/CPU/disk runtime & CUDA GPU plus CPU and disk & LP-based placement and 4-bit compression & Throughput under batched workloads & Interactive single-stream use and MoE slices \\
+MoE-Infinity \cite{xue2024moeinfinity} & Personal-machine MoE; expert-cache runtime & GPU/CPU with limited GPU memory & Sparsity-aware expert cache & Expert-cache effectiveness and latency & Adds the language/ABI boundary and PTX-JIT path \\
+llama.cpp / GGUF \cite{llamacpp,gguf,sparrenberg2025llamacpp} & Local quantized inference; C/C++ runtime & CUDA optional; CPU backends & Quantized GGUF tensors and backend offload & Quantized inference speed & Used as format and oracle precedent \\
+Ollama \cite{ollama} & Local runtime and model packaging & GPU backend optional & Model packaging and runtime management & Usability and deployment & Research vehicle for control-plane language and capacity accounting \\
+Triton \cite{tillet2019triton} & GPU kernel DSL and compiler & NVIDIA GPUs; lowers to PTX & Kernel tiling and shared memory & Kernel performance & Policy stays in a general-purpose host language \\
+Futhark \cite{henriksen2017futhark} & Functional GPU language & GPU via generated code & Purely functional nested parallelism & Kernel and array performance & Full control plane rather than kernels alone \\
+PTX ISA \cite{ptxisa} & Device ISA and ABI & NVIDIA driver & Registers, shared and global memory & Low-level execution semantics & Consumes PTX; does not claim a new ISA \\
+\midrule
+\textbf{MoonKUDA (this work)} & \textbf{Full engine on a consumer GPU; 45,229 MoonBit lines and a 3,811-line C stub} & \textbf{Driver-only at run time; embedded PTX JIT} & \textbf{Tier0--Tier3, GIDX-direct GGUF, dynamic expert LRU} & \textbf{Capacity, effective bandwidth, prefill ablation, token identity} & \textbf{Language boundary and 8 GB capacity accounting} \\
+\bottomrule
+\end{tabular}
+
+\end{table}
+
+\section{System Design}\label{sec:design}
+
+\subsection{Hardware envelope, layering, and the ABI boundary}
+
+MoonKUDA starts from a machine that is ordinary on a desk and hostile to a large model. The GPU is an RTX 5060 Laptop with nominal 8 GB VRAM; the operating system reports 8,518,369,280 B (8.52 GB, 8,123 MiB) in total and about 4.4--4.6 GB free at process start. Host RAM is 15.7 GB, with roughly 3--8 GB available depending on desktop state. The internal NVMe volume sustains about 2.4--3.0 GB/s with 8--16 threads over 256 KiB--1 MiB slices, about 0.7 GB/s with one thread, and about 5 GB/s through a warm page cache. The models exercised here range from 9.12 to 21.27 GB. The capacity gap is therefore not a 10\% shortfall; the file can be more than twice the nominal VRAM, and the free-memory gap is larger still.
+
+The software follows the same boundary in six layers, shown as a conceptual 3D exploded view in Fig.~\ref{fig:arch3d} and as a 2D ownership map in Fig.~\ref{fig:abi}. The top three layers are MoonBit: an application/service layer (CLI, HTTP service, workbench UI), a control plane (scheduler, sampler, sequence and KV ledger, weight index, execution policy), and a unified GPU engine (ModelSpec, ExecutionPlan, WeightPlane, PTX kernels). The fourth layer is the C ABI stub. Below it sit the NVIDIA driver and the hardware and storage. The counted MoonBit source is 45,229 lines across 144 files; the C stub is 3,811 lines in one file, or 7.8\% of the combined MoonBit and C source (8.9\% if test files are excluded from MoonBit). The stub exposes 99 \texttt{extern "C"} entry points. The engine contains 29 PTX source files, 65 PTX constants or generators, 68 literal \texttt{.visible .entry} declarations, and about 72 device-kernel entries after the 32-token generator is expanded.
+
+The numbers show where the boundary lies. The C stub still owns responsibilities that are awkward to express through a foreign interface in a managed language: dynamic loading of \texttt{nvcuda.dll}, PTX module loading, kernel launch, explicit memory copies, pinned-memory slots, four background reader workers, file I/O, and GGUF dequantization. Model-aware policy remains in MoonBit: expert selection, slot eviction, token routing, sampling, KV accounting, and execution-path selection are all decided there and exercised by the same test suite. The boundary is therefore semantic ownership plus an enumerable ABI, with line counts as supporting evidence rather than the argument itself.
+
+Canonical tensor roles and sidecar specifications are the mechanism behind that separation. The converter emits a role name and a shape description; the loader checks dimensions and roles; the execution plan reads features, not names. A new architecture can therefore be added as a set of feature leaves and roles before its device path is complete, and the missing path is reported as an unsupported node rather than a silent fallback. The same structure gives the self-check its inputs: C1--C5 are generated from the role table and feature tree, and undefined combinations are marked SKIPPED. The static lint further protects the boundary: \texttt{tools/check\_l42\_rules.py} scans 113 source files and 38,566 lines for architecture-specific branches in converged modules and reports zero violations; \texttt{moon check --target native --deny-warn} reports zero errors.
+
+\begin{figure}[tbp]
+\centering
+\includegraphics[width=\textwidth]{figures/fig1_architecture_3d.png}
+\caption{Conceptual exploded view of the MoonKUDA runtime. The spatial layout is illustrative and not to scale; it only identifies logical layers. The C ABI layer is the narrow interface between the MoonBit engine and the NVIDIA driver. The four small blocks at the right denote Tier0--Tier3 storage, not physical hardware.}\label{fig:arch3d}
+\end{figure}
+
+\begin{figure}[tbp]
+\centering
+\includegraphics[width=\textwidth]{figures/fig2_control_plane.png}
+\caption{Control-plane ownership and the C ABI boundary. MoonBit covers the application, policy and state layer, and the unified GPU engine; the C stub exposes 99 atomic entry points and remains responsible for reader threads and GGUF dequantization. The run-time GPU path uses \texttt{nvcuda.dll} and embedded PTX, without invoking \texttt{nvcc} or the CUDA Toolkit.}\label{fig:abi}
+\end{figure}
+
+\subsection{Model specification, execution planning, and driver-only PTX}
+
+The engine separates architecture semantics from storage and execution. \texttt{ModelSpec} describes the computation as a feature tree: a decoder root, a schedule (uniform, hybrid full-attention plus recurrent, or looped physical layers), an attention family (separate Q/K/V/O, fused QKV with gate, or sparse/indexed variants), state (KV cache, GDN convolution and delta state, or a device-resident delta SSM), feed-forward structure (dense or mixture-of-experts, with shared experts, routing normalization, and scales), and residual/embedding extras such as hyper-connections, tied or untied heads, per-layer embeddings, and loop norms. Tensor roles are canonicalized; the loader reads a sidecar specification or a legacy table and does not branch on a model name. \texttt{WeightStore} answers only how to fetch a tensor or slice from GIDX, a snapshot, or a GGUF file. \texttt{ExecutionPlan} chooses the backend, the Tier0/Tier1 placement, prefetch policy, and kernel family. The separation is what lets one Gemma4 path serve both a Q4\_0/Q6\_K QAT model and a Q8\_0/Q4\_K/Q5\_0 model without a separate model branch, and lets the same schedule support 22 physical layers looped twice.
+
+The device path is deliberately below the level of a GPU language. Kernel sources are MoonBit strings and generators; the 32-token GEMV generator, for example, emits five width-specific kernels from one common emitter. A \texttt{FusedKind} tag dispatches among Q8\_0, Q4\_0, Q5\_0, Q4\_K, Q5\_K, Q6\_K, BF16, and IQ-family formats. The C stub loads each module through the driver and launches it with explicit argument buffers. The tested PTX declares \texttt{.version 8.0} and \texttt{.target sm\_90}; the driver's JIT accepts it on the \texttt{sm\_120} RTX 5060 Laptop. The run-time path needs the display driver, not \texttt{nvcc} or the CUDA Toolkit. The claim is reproducibility of the driver-only path on this device. PTX remains hand-written or metaprogrammed, target-specific, and dependent on driver JIT behavior. The host still needs a C compiler to build the stub, and the kernel source remains responsible for register, shared-memory, barrier, and address arithmetic.
+
+The kernel collection is narrow by design. It contains fused quantized GEMV for single-token decode, wider 8-token and 32-token GEMM for prefill, FlashAttention with online softmax, decode attention with a V layout, MoE gather/scatter, and small state-update kernels for the SSM and delta paths. Some kernels are specialized further where the arithmetic makes it worthwhile: a Q4\_K dual GEMV for gate and up projections, a Q6\_K scaled-add path for down projections, and state-update kernels that stay on device. The specialization is visible to the planner as a \texttt{FusedKind} tag, not as a model-name branch. That is what makes the 32-token generator expand into several kernels while the host dispatch remains one table.
+
+Error handling follows the same boundary. Device loads, kernel lookups, shape checks, and transport failures return typed errors rather than a silent fallback; a missing kernel produces a locating message such as \texttt{load failed: gemv\_q4k\_b32}, and a failed router synchronization reports its return code. This matters in a multi-model engine: an unavailable optimized kernel should fail the plan, not select a different arithmetic path and change both the timing and the numerical behavior. The C boundary returns codes that the MoonBit layer converts into typed errors, and the self-check reports unsupported nodes explicitly. Unsupported feature nodes follow the same path: the planner rejects them before execution instead of discovering a numerical mismatch later. The self-check marks undefined contract items as SKIPPED, so the gap stays visible in the evidence rather than being counted as a pass.
+
+\subsection{Four-tier storage and capacity accounting}
+
+The capacity result comes from placing bytes in four tiers rather than from compressing a model into 8 GB. Tier0 holds token-independent state in VRAM: static attention and shared-FFN weights, router and normalization tensors, a tied or untied head where applicable, the KV cache, and fixed scratch. Tier1 is a VRAM expert cache managed by \texttt{WeightPlane}, with a slot ring and asynchronous prefetch. Tier2 is a pinned host LRU with a default budget of 300,000,000 B. Tier3 is the GGUF file on NVMe, addressed through GIDX offsets; expert slices are read directly and dequantized inside the kernel or in the C stub when needed. The hierarchy is shown in Fig.~\ref{fig:tiers}. The important point is not that four names exist; it is that each tier has an explicit byte budget and a measured miss stream, so the capacity account can be checked against the file size and the resident state.
+
+The reader is part of the tier. Each plane has a fixed number of pinned slots and a small pool of worker threads; a slot is handed from the reader to the weight plane, used by a kernel, and returned. The slot count is part of the capacity budget because pinned host memory is scarce on a 15.7 GB machine, and the staging buffer must be released before the reader attaches. The same accounting applies to scratch: the prefill buffers are registered with the target and freed together. A design that only allocated weights would miss these host-side peaks even when the VRAM budget looked correct.
+
+For Gemma4 and MedGemma, the Tier1 budget is
+\begin{equation}
+B_{\mathrm{Tier1}} = \min(\mathrm{free}_{\mathrm{VRAM}} - 768\,\mathrm{MiB},\,5.6\,\mathrm{GB}),
+\label{eq:tier1}
+\end{equation}
+subject to the model's cap (5.2 GB for MiniCPM5). The 768 MiB reserve leaves room for the desktop and WDDM, and the cap keeps the cache from starving KV, scratch, and the allocator. Observed budgets on this machine range from 3.4 to 4.71 GB as KV capacity and free memory change. The coupling is visible in the MedGemma runs: at \texttt{kv\_cap=64} the Tier1 budget is 3,727,687,680 B, while at \texttt{kv\_cap=521} it falls to 3,398,434,816 B because the KV allocation grows to 234,741,760 B. A 21.27 GB Qwen4 file, by contrast, runs with 1.464 GB of Tier0, about 0.25 GB of active experts per token, and 60 MiB of device-resident SSM state. The file size, the resident state, and the per-token traffic are three different quantities; conflating them produces impossible capacity claims.
+
+\begin{figure}[tbp]
+\centering
+\includegraphics[width=\textwidth]{figures/fig3_storage_tiers.png}
+\caption{Four-tier weight supply. Tier3 holds quantized GGUF tensors on NVMe and is indexed by GIDX offsets. C reader workers prefetch expert slices into Tier1; Tier2 is a pinned host cache, and Tier0 holds static weights, KV state, and scratch. Arrows show supply paths, not a claim that every access traverses all four tiers.}\label{fig:tiers}
+\end{figure}
+
+The KV and scratch formulas make the budget concrete. For the Gemma4/MedGemma geometry (30 layers: 25 sliding-window layers with \texttt{n\_kv}=8 and head dimension 256, plus five full-attention layers with \texttt{n\_kv}=2 and head dimension 512), one position costs
+\begin{equation}
+25(2\cdot 8\cdot 256\cdot 4) + 5(2\cdot 2\cdot 512\cdot 4)
+= 450{,}560\ \text{B/position}.
+\label{eq:kv}
+\end{equation}
+At \texttt{kv\_cap}=64 the KV cache is 28,835,840 B; at 521 it is 234,741,760 B. A 4,096-position flat cache would require 1,845,493,760 B (1.72 GiB), which is why a device-side paged or sliding-window KV design is left to future work rather than assumed. Prefill scratch for the same family is 16,539,648 B (15.77 MiB) at 64 tokens and 125,378,560 B (119.57 MiB) at 512 tokens; both are registered and released with the target's scratch list. On the 8 GB card, the 512-token run allocates successfully without OOM at \texttt{kv\_cap}=521.
+
+The resulting model ledger is easier to read as ranges than as a single headline. Gemma4 QAT (14.44 GB) keeps 1.577 GB in Tier0, a 4.713 GB Tier1 budget, and 802,897,920 B of active experts per token. MedGemma 2 (16.39 GB) keeps 2.579 GB in Tier0, a 3.728 GB budget at the default KV cap, and 862,371,840 B of active experts per token. MiniCPM5 (9.12 GB target plus 0.86 GB draft) fills 4.85 GB of a 4.88 GB Tier1 budget with zero evictions and reports 1.635 GB of GIDX traffic per token. Hy-MT3 (19.50 GB) keeps about 2.33 GB in Tier0 and moves about 3.4 GB per token. Qwen4 (21.27 GB) keeps 1.464 GB and moves about 0.25 GB of active experts per token. Nanbeige Q8 (4.43 GB file) allocates 3.894 GB for 22 resident layers and streams 1.521 GB per token only when forced to 17 of 22 layers; at 22 of 22 it reads about 7.23 GB of device weights per token because the physical layers are looped. These accounts set up the evaluation: the question is not whether every weight fits, but whether the bytes that move per token fit the supply path.
+
+\section{Methodology}\label{sec:method}
+
+\subsection{Instrumentation and measured quantities}
+
+The first optimization step is instrumentation, because a cache policy cannot be judged from end-to-end latency alone. The weight plane records, for each query, first-hit count, first-miss count, eviction count, bytes moved on a miss, bytes evicted, and replay misses. The terminology matters. A first miss is a compulsory access to a slice that is not in Tier1 when first requested; the first-miss ceiling is the best hit rate that capacity alone permits. A replay miss is an access that misses again after eviction. The difference between the two separates a capacity limit from a replacement-policy problem. In the 32-token MedGemma decode experiment the Tier1 hit rate is 80.3\% against an 82.0\% first-miss ceiling, with 14,254 first hits, 3,506 misses, 1,431 evictions, and 308 replay misses. The cache is already close to its capacity ceiling. LFU lowers the hit rate to 77\% and raises replay misses to 752; pair-aware counting leaves the counters unchanged. The operational conclusion is to keep plain LRU and move the optimization effort to prefill, not to keep tuning a replacement policy that has little headroom.
+
+The timing unit is \texttt{gen\_ms}, which covers prompt prefill and generation; \texttt{build\_ms} covers metadata, static-weight upload, and scratch allocation. Unless a release label is attached, all numbers in this article are from the native-debug build. Repeated runs on the same device vary with page-cache state, GPU thermal state, and desktop occupancy by roughly 10--30\%. Where the source data contain a same-session range, the range is reported; where only a single run exists, the table or caption says so. This is why the main tables carry a build column and why cross-build comparisons are avoided. A release measurement in one row does not become a baseline for a debug measurement in another.
+
+\subsection{Bottleneck classification and optimization order}
+
+For a stage that moves weight bytes, the diagnostic ratio is
+\begin{equation}
+R_{\mathrm{eff}} = \frac{\mathrm{miss\_bytes}}{\mathrm{gen\_ms}},
+\label{eq:ratio}
+\end{equation}
+which is an effective supply rate rather than a hardware counter. If $R_{\mathrm{eff}}$ sits near the measured NVMe range of 2.4--3.0 GB/s, the stage is I/O-bound and further kernel fusion has little room. If $R_{\mathrm{eff}}$ is well below that range while the cache hit rate is stable, the stage is limited by launch count, redundant per-token weight decoding, attention work, or host synchronization. The D2D range provides a second anchor for a fully resident model: if effective bandwidth approaches 145--149 GB/s, the kernel is close to the device's measured copy ceiling, and lower-bit quantization or larger batching is a more productive direction than another launch fusion.
+
+The 64-token MedGemma prefill illustrates the I/O-bound end. The final stage takes 3,063 ms, moves 5,939,586,048 B of miss bytes, and therefore sustains about 1.94 GB/s, close to the 2.4--3.0 GB/s NVMe observation. The 512-token prefill at P3a takes 16,172 ms with 6,809,144,320 B of miss bytes, or about 0.42 GB/s, far below the storage ceiling. The first case is a supply problem; the second is a compute and launch problem with a large idle-storage margin. The optimization sequence follows that distinction. For 64 tokens the engine builds a layer-major expert union, prefetches the union once per layer, and synchronizes the router once per layer instead of once per token. For 512 tokens it widens the token dimension: a token-major GEMV for up to 8 tokens, a 32-token register-blocked GEMM for larger groups, FlashAttention with online softmax and no global score/probability arrays, a unified \texttt{[kh][cap][hd]} K/V layout, and a 32-row expert gather/scatter path. The grouping is not cosmetic. A 32-token kernel applied to a group with at most eight active experts spends most of its issue slots on predicated-off work; an intermediate run regressed from 12,406 ms to 13,562 ms on the 512-token prompt. Dispatching groups of at least 16 to the 32-token kernel and groups of at most 8 to the 8-token kernel removes the regression and reaches 7,437 ms.
+
+This order, instrumentation first, then bottleneck classification, then layout and batching before microkernel tuning, is the transferable part of the method. It also explains the negative results. The 64-token prompt remains dominated by 5.94 GB of unique expert reads after the kernel work; the 512-token prompt moves to 7.44 s once weight reuse and attention launch overhead are addressed. A team that begins with register-level kernel tuning on the 512-token case would optimize the wrong stage, because at P3a the storage path is idle most of the time.
+
+The stages are reproducible checkpoints rather than a synthetic sweep. P2, P3a, P3b, and P3c correspond to successive commits in the repository, each adding one change and re-running the same prompt shape. A stage is accepted only if the output sequence is unchanged and the counter totals remain consistent with the byte accounting. This makes the ablation closer to a sequence of engineering decisions than to a factorial experiment: the order of changes is not randomized, and later changes can interact with earlier ones. The compensation is that the measured factors answer the practical question, which change moved the bottleneck, and the miss-byte records show why.
+
+\subsection{Correctness guardrails}
+
+Optimization is accepted only when the output token sequence stays unchanged and the cache counters remain consistent with the accounting model. The engine uses three levels of evidence. At the operator level, a PTX kernel is compared with a MoonBit scalar twin and with a GGML/llama.cpp reference on real quantized blocks; the Q5\_0 real-block test reports zero host-vs-oracle and zero device-vs-oracle difference, and the fused relative error is zero. At the model level, greedy token sequences are compared with a reference or, where no external oracle is available, with a fixed prefix from the prior stage. The Gemma4 QAT four-token output is [9079, 236761, 107, 100]; the 64-token prompt yields [7001]; the 512-token mode continuation yields [5279]; MiniCPM5 yields [8181, 350, 220, 608]; and Nanbeige yields [13, 13]. Hy-MT3 matches llama.cpp token for token except for one near tie with a logit difference of 0.033. At the state level, the 0.8B test keeps 800,881,920 B of raw quantized bytes in 284 tensors on the device and reads them back with zero difference; KV and SSM allocations have read-back tests as well.
+
+The contract layer makes the limits explicit. Self-check nodes C1--C5 cover role existence and dimensions, weight and dequantization replay, routing and structure, output finiteness and connectivity, and generation determinism and readability. An undefined contract item is reported as SKIPPED rather than PASS. For Gemma4 fused gate\_up layouts, for example, some replay items are marked SKIPPED. The test suite reports 176 of 176 passing; three F:-drive block tests print SKIP in an environment without that drive and are counted as passing by the harness. The static lint reports zero architecture-branch violations over 113 files and 38,566 lines. The L45 optimization series did not add a new external oracle test; it relied on the 176-test regression suite, the C1--C5 self-check, internal invariants, and the unchanged token sequence. That is a narrower validation base than a fresh independent oracle at every stage, and the Discussion treats it as such.
+
+\section{Evaluation}\label{sec:eval}
+
+\subsection{Setup, build, and measurement protocol}
+
+All measurements come from one Windows machine: an Intel i7-14650HX (16 cores, 24 threads), 15.7 GB of host RAM, an RTX 5060 Laptop with nominal 8 GB VRAM (8,518,369,280 B reported; about 4.4--4.6 GB free at process start), and an internal NVMe volume. The runs use a native-debug build unless a row explicitly says release. The main tables therefore have a build column or a build note, and no table compares a release result against a debug result. A repeated run can vary by 10--30\% with page-cache state, GPU thermal state, and desktop occupancy; where the source material contains a same-session range, that range is used.
+
+Three measurement choices need to be kept distinct. First, \texttt{gen\_ms} includes prompt prefill and generation; \texttt{build\_ms} covers metadata, static-weight upload, and scratch allocation. Second, a model file size is not a resident footprint: the same run can have a 21.27 GB file, 1.464 GB of Tier0 state, and about 0.25 GB of active experts per token. Third, a projected serial baseline is not a measured P0 latency. The 64-token P0 value of about 13.4 s is obtained from roughly 206 ms per forward pass times 65; the 512-token value of about 105 s is the corresponding 512-plus-one extrapolation. Those numbers appear only with a projected marker and never enter a measured speedup ratio.
+
+The test suite provides a separate engineering check. \texttt{moon test --target native --no-parallelize} reports 176 of 176 passing; three F:-drive block tests print SKIP when the drive is absent and are counted as passing by the harness. \texttt{moon check --target native --deny-warn} reports zero errors, and the architecture-branch lint reports zero violations over 113 files and 38,566 lines. The 176 tests cover PTX operators, model device paths, KV snapshot and block-store paths, ModelSpec, the host runner, and node-level self-check. The test count measures engineering coverage; operator and token checks carry the semantic-equivalence argument.
+
+\subsection{Code scale, capacity, and bandwidth anchor}
+
+Table~\ref{tab:scale} summarizes the code and verification scale. MoonBit contributes 45,229 lines in 144 files, including 6,244 lines of tests and the 320-line FFI declaration file; the non-test MoonBit source is 38,665 lines. The C stub is 3,811 lines in one file, 7.8\% of the combined MoonBit and C source. The 99-entry ABI is small enough to enumerate and audit, but it is not a one-line shim: it contains the pinned reader slots, file I/O, and GGUF dequantization that the engine needs. The engine has 29 PTX source files and 65 PTX constants or generators, with 68 literal entries and about 72 entries after the 32-token generator expands. The evidence directory contains 140 dated logs (11,021 lines) and 36 blueprints from 141 commits over 13 commit days. Together these artifacts make the boundary claims inspectable, although they do not substitute for an independent replication.
+
+\begin{table}[tbp]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\caption{Code, ABI, test, and evidence scale at the reported baseline. The lint line count (38,566) and the code line count (38,665) come from different counting paths and are not interchangeable.}\label{tab:scale}
+\begin{tabular}{@{}p{0.25\textwidth} p{0.24\textwidth} p{0.41\textwidth}@{}}
+\toprule
+Artifact or check & Size & Notes \\
+\midrule
+MoonBit source & 45,229 lines; 144 files & Includes 6,244 test lines and 320-line \texttt{ffi/ffi.mbt}; 38,665 non-test lines \\
+C ABI stub & 3,811 lines; 1 file & 7.8\% of combined MoonBit and C source; reader threads and GGUF dequantization \\
+ABI surface & 99 \texttt{extern "C"} entry points & Driver load, PTX module load, launch, memory, pinned slots, file I/O, dequant \\
+PTX sources & 29 files; 65 constants or generators & 68 literal \texttt{.visible .entry} declarations; about 72 entries after expansion \\
+Tests & 176/176 passing & Three F:-drive block tests print SKIP and are counted as passing \\
+Lint and type check & 113 files; 38,566 lines; 0 violations & \texttt{check\_l42\_rules.py} plus \texttt{moon check --deny-warn}: 0 errors \\
+Evidence and history & 140 logs; 11,021 lines; 36 blueprints & 141 commits across 13 commit days; source snapshot 2026-12-22 \\
+\bottomrule
+\end{tabular}
+
+\end{table}
+
+Table~\ref{tab:models} combines the capacity ledger with the measured result for each model family. The table separates four quantities: file size, Tier0 resident state, Tier1 budget or fill, and active bytes per token. The separation explains how a 21.27 GB Qwen4 file runs on a nominal 8 GB card: 1.464 GB stays in Tier0, about 0.25 GB of experts are active per token, and the rest is supplied as slices. It also explains why a 4.43 GB Nanbeige Q8 file can still be memory-bound: its 22 physical layers are looped twice, so a token reads about 7.23 GB of device weights even though the file is smaller than the VRAM ceiling. For MedGemma, the 512-token run uses \texttt{kv\_cap=521}; the larger KV allocation lowers the Tier1 budget from the default 3.728 GB to 3.398 GB, which is the kind of coupling a fixed-capacity calculator misses.
+
+\begin{table}[!htbp]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\renewcommand{\arraystretch}{1.06}
+\caption{Capacity ledger and representative result for each model family. \emph{File} is the model file size; \emph{Tier0} is static or resident VRAM; \emph{Tier1} is an expert-cache budget or fill; \emph{Active} is expert or weight traffic per token. Nanbeige's 7.23 GB/token is a device-weight read across two loops, not a host DRAM footprint. The 512-token MedGemma run uses \texttt{kv\_cap=521}; text gives the associated Tier1 change.}\label{tab:models}
+\begin{tabular}{@{}p{0.18\textwidth} p{0.10\textwidth} p{0.11\textwidth} p{0.12\textwidth} p{0.12\textwidth} p{0.27\textwidth}@{}}
+\toprule
+Model & File (GB) & Tier0 (GB) & Tier1 (GB) & Active per token & Result (native debug) \\
+\midrule
+Gemma4 26B-A4B QAT & 14.44 & 1.58 & 4.71 budget & 0.803 GB & 64-token prefill 4.625 s; 4-token generation 1.39--2.38 s \\
+MedGemma 2 26B-A4B & 16.39 & 2.58 & 3.73 budget & 0.862 GB & 64-token prefill 3.063 s; 512-token prefill 7.437 s \\
+MiniCPM5-15B-A2.5B + DSpark & 9.12 + 0.86 & 1.55 combined & 4.88 budget/fill & 1.635 GB & 32-token DSpark 3.36--3.38 s, about 9.5 tok/s; 21--24\% over target \\
+Hy-MT3-30B-A3B & 19.50 & 2.33 & stream & 3.4 GB & 344 ms/token, 2.91 tok/s; limited by E: read chain \\
+Qwen4-35B-A3B & 21.27 & 1.46 & stream & 0.25 GB & 0.30--0.47 s/token, 2.1--3.4 tok/s; SM state 60 MiB \\
+Nanbeige4.3-3B Q8 & 4.43 & 3.89 resident & --- & 7.23 GB device read & 48.75 ms/token, 20.5 tok/s at 22/22 layers \\
+Qwen3.8-0.8B device test & 3.01 F32 snapshot & 0.80 resident & --- & --- & 10.75 ms/token, 93 tok/s; 284 tensors, 0 read-back difference \\
+\bottomrule
+\end{tabular}
+
+\end{table}
+
+Fig.~\ref{fig:capacity} plots the file sizes of five large models against Tier0 and Tier1. All five files exceed the 8.52 GB total-VRAM reference, while the sum of Tier0 and Tier1 remains below it for the rows that report both. The point of the figure is to separate the capacity problem from the residency problem. A file above the line is not a failure; it is a statement that most of the model must be supplied on demand. A Tier1 dot below the file dot is not compression in the lossy sense; it is a smaller set of bytes selected for the current token distribution.
+
+\begin{figure}[tbp]
+\centering
+\includegraphics[width=\textwidth]{figures/fig4_capacity.png}
+\caption{Capacity envelope on a log scale. Circles are model file sizes, squares are Tier0 resident state, and diamonds are Tier1 expert-cache budgets or fills. The dashed line marks the reported 8.52 GB total VRAM. Nanbeige Q8 is omitted from this comparison because its looped-layer traffic is accounted for separately.}\label{fig:capacity}
+\end{figure}
+
+The bandwidth anchor comes from Nanbeige Q8. With all 22 layers resident, attention fusion reduces decode from 113.4 ms/token to 48.75 ms/token (20.5 tok/s) and the per-token launch count from about 9,200 to about 840. The run reads about 7.23 GB of device weights per token; over 48.75 ms this implies about 148 GB/s of effective device bandwidth. That number is derived, not an independent copy measurement. The source reports two size-specific D2D values, 147.4 GB/s at 128 MiB and 137.9 GB/s at 512 MiB, and also a summary interval of 145--149 GB/s. Fig.~\ref{fig:bandwidth} keeps both statements visible: the effective 148 GB/s sits inside the summary interval, while the 512 MiB point is lower. The claim supported by the data is that the fully resident kernel is close to the device's measured copy rate; the claim not made is that 148 GB/s is a new D2D measurement. When five of the 22 layers are streamed instead, decode rises to 414--457 ms/token (2.2--2.4 tok/s), an effective read rate of 3.2--3.7 GB/s, consistent with a storage-limited supply and a warm page cache.
+
+Two reporting details follow from these runs. First, the ranges in the tables are not confidence intervals; they are observed values from the source sessions, and a single report is marked as such. Second, a latency comparison is meaningful only at the same model, quantization, prompt length, generation length, and build type. The table keeps those columns explicit for that reason. It also distinguishes a cache budget from a cache fill, because a 4.88 GB budget with zero evictions is a different statement from 4.85 GB actually filled.
+
+\begin{figure}[tbp]
+\centering
+\includegraphics[width=\textwidth]{figures/fig5_bandwidth.png}
+\caption{Bandwidth anchors on a log scale. Nanbeige effective bandwidth is computed from 7.23 GB per token over 48.75 ms. The shaded band is the 145--149 GB/s D2D summary interval reported in the source; the two D2D points are size-specific measurements (147.4 GB/s at 128 MiB and 137.9 GB/s at 512 MiB). Pinned H2D and NVMe observations are shown for scale.}\label{fig:bandwidth}
+\end{figure}
+
+\subsection{Prefill ablation, multi-model runs, and correctness}
+
+Table~\ref{tab:prefill} and Fig.~\ref{fig:prefill} report the MedGemma prefill ablation. The measured 64-token path goes from 8,063 ms at P2 to 3,844 ms at P3a, 3,344 ms at P3b, and 3,063 ms at P3c. Those are same-build stages, so the ratios are direct: 2.10$\times$ from P2 to P3a, 1.15$\times$ from P3a to P3b, and 2.63$\times$ from P2 to P3c. The 512-token path begins at P3a with 16,172 ms, falls to 12,453 ms at P3b (1.30$\times$) and to 7,437 ms at P3c (1.67$\times$ over P3b, 2.17$\times$ over P3a). P0 is not measured for either prompt; the projected 13.4 s and 105 s values are shown only as context. The ratios of 4.4$\times$ and 14.1$\times$ that can be formed against those projections are not used as results.
+
+The diagnosis follows the ratios. The 64-token case at P3c still moves 5.94 GB of miss bytes and sustains about 1.94 GB/s, so the remaining time is dominated by unique expert reads. That is why the 64-token stage changes only modestly between P3a, P3b, and P3c after the first batching step, and why Gemma4 QAT at the same 64-token shape stays near 4.6 s with 6.10 GB of unique reads. The 512-token case is different: P3a sustains only 0.42 GB/s, so the storage path is not the limit. FlashAttention removes per-token attention launch and global score/probability arrays; the 32-token GEMM and expert gather/scatter increase the number of tokens served by one weight decode; and the K/V layout change makes Q/K/V/O access contiguous. The 32-token kernel alone is not universally better: small expert groups regress when predicated-off lanes dominate, which is why the dual-width 8/32 dispatch is part of the final stage.
+
+\begin{table}[tbp]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\caption{MedGemma 2 26B-A4B Q4\_K\_M prefill ablation with \texttt{gen\_ms}, \texttt{max\_new}=1, native debug. P0 values are projected from about 206 ms per forward pass (65 forwards at 64 tokens; 513 at 512 tokens) and are not independent measurements. The 512-token P0 is not measured. Same-build measured factors are 2.63$\times$ at 64 tokens and 2.17$\times$ at 512 tokens.}\label{tab:prefill}
+\begin{tabular}{@{}p{0.16\textwidth} p{0.36\textwidth} p{0.18\textwidth} p{0.18\textwidth}@{}}
+\toprule
+Stage & Main change & 64-token (ms) & 512-token (ms) \\
+\midrule
+P0 serial & Per-token forward; projected, not measured & 13,400$^{*}$ & 105,000$^{*}$ \\
+P2 & Layer-major batch prefill, expert-union prefetch, one router sync per layer & 8,063 & not measured \\
+P3a & Token-major batch GEMV up to 8 tokens; batched norms, RoPE, KV write, GELU, routing, gather/scatter & 3,844 & 16,172 \\
+P3b & FlashAttention prefill; unified K/V layout; decode V path & 3,344 & 12,453 \\
+P3c & 32-token wide-register GEMM; 32-row expert gather/scatter; batched embedding and router transfers & 3,063 & 7,437 \\
+\bottomrule
+\end{tabular}
+
+\end{table}
+
+\begin{figure}[tbp]
+\centering
+\includegraphics[width=\textwidth]{figures/fig6_prefill.png}
+\caption{MedGemma prefill ablation at 64 and 512 tokens. Left and right panels use separate linear y-axes. The hatched 64-token P0 bar is projected; the 512-token projected P0 is omitted. Accent bars mark P3c. Same-build measured factors are 2.63$\times$ for 64 tokens (P2 to P3c) and 2.17$\times$ for 512 tokens (P3a to P3c).}\label{fig:prefill}
+\end{figure}
+
+The multi-model runs show the same pattern at different scales. MiniCPM5-15B-A2.5B with DSpark reaches 3,359--3,375 ms for 32 new tokens, about 9.5 tok/s, against 4,266--4,391 ms for the target-only path, a 21--24\% reduction; eight-token generation is 1,484 ms versus 1,813 ms, and a 12+4 schedule is 1,438 ms versus 2,046 ms. The output sequence matches target-only generation token for token. The DSpark case is a useful check on the batching claim. Its speculative path adds draft work and verification, so a naive count of accepted tokens could overstate the gain. The reported 32-token reduction of 21--24\% is end-to-end for the same target and prompt condition, and the output sequence is identical to target-only generation. Eight-token and 12+4 shapes show the trade-off between draft length and verification cost. This is a different mechanism from the prefill batch, but the same accounting rule applies: an optimization counts only when the token sequence and the total latency both support the claim. Qwen4-35B-A3B drops from a 34.2 s/token host baseline to 0.30--0.47 s/token on the GPU path, with the synchronization count falling from 1,465 to 585 between the L39 and L40 stages; the ratio is about 70--110$\times$ on this machine, but it compares a host path and a device path, not two serving configurations. Hy-MT3-30B-A3B reaches 2.91 tok/s (344 ms/token) with about 3.4 GB of active traffic per token, and the run is limited by the E: read chain rather than by a GPU compute ceiling. A projected 280 tok/s at an assumed 0.96 TB/s would require a device bandwidth this machine does not have; the number is an upper bound, not a result.
+
+Correctness evidence is summarized in Table~\ref{tab:correctness}. The operator test on a real Q5\_0 block reports zero host-vs-oracle difference, zero device-vs-oracle difference, and zero fused relative error. The byte-level test reads back 800,881,920 B across 284 tensors with zero difference. At the model level, the listed greedy sequences match their reference oracles; Hy-MT3 is the exception with one near tie at a logit difference of 0.033, which we report rather than hide. The C1--C5 self-check passes the defined items and marks undefined items SKIPPED; it is not a blanket PASS. The evidence supports token-identical behavior within this test set. It does not establish semantic equivalence for every prompt, quantization combination, or long-context condition.
+
+\begin{table}[tbp]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\caption{Correctness evidence. The self-check contract reports undefined items as SKIPPED rather than PASS. The test suite reports 176/176 passing with three conditional F:-drive skips counted as passing; this is an engineering coverage result, not a proof of semantic equivalence for all prompts.}\label{tab:correctness}
+\begin{tabular}{@{}p{0.22\textwidth} p{0.36\textwidth} p{0.28\textwidth}@{}}
+\toprule
+Model or check & Reference or condition & Result \\
+\midrule
+Q5\_0 real block & Host scalar twin vs oracle; device vs oracle & 0 difference; 0 difference; fused relative error 0 \\
+Qwen3.8-0.8B raw bytes & 284 tensors; 800,881,920 B read-back & 0 difference \\
+Gemma4 QAT & 4-token [9079, 236761, 107, 100]; 64-token [7001]; 512-token [5279] & Matches oracle / prior stage \\
+MedGemma 2 & 8/32 fixed prefix; 64-token [7001]; 512-token [5279] & Matches oracle / prior stage \\
+MiniCPM5 + DSpark & [8181, 350, 220, 608]; target-only vs DSpark & Match token for token; DSpark proposals 11, accepted 20, forwards 38 \\
+Nanbeige Q8 & [13, 13] vs F32 reference & Match \\
+Hy-MT3 & llama.cpp token comparison & Match except one near tie, logit difference 0.033 \\
+C1--C5 self-check & Role, replay, routing, finiteness, determinism & Defined items pass; undefined items SKIPPED \\
+\bottomrule
+\end{tabular}
+
+\end{table}
+
+Taken together, the evaluation supports a specific reading. On this machine, a four-tier hierarchy plus GIDX-direct access makes models far larger than VRAM executable, and the same-build prefill stages reduce latency in ways consistent with the measured miss stream. The same-build stages isolate capacity and prefetch effects within one engine; language and storage effects remain coupled in the end-to-end number. The combination is feasible, the bottlenecks can be located with a small set of counters, and the optimization that follows can preserve the output sequence.
+
+\section{Discussion and Threats to Validity}\label{sec:discussion}
+
+\subsection{What the MoonBit boundary buys, and what it does not}
+
+The language boundary buys three things that matter in an engine of this size. The first is a compact way to represent model heterogeneity. Schedules, attention variants, state kinds, feed-forward structures, and residual extras are algebraic data; pattern matching keeps dispatch local, and a rejected shape or an unsupported feature is an explicit error value rather than a null pointer or a silent fallback. The second is a single place to keep policy and verification. Scheduling, sampling, sequence and KV accounting, weight indexing, execution planning, and the workbench share one language, one build, and one test command. The third is an auditable boundary. The 99-entry C ABI can be read as a list, and the architecture-branch lint can reject a model-name branch in a converged module. These are properties of the control plane, not evidence that MoonBit generates better device code.
+
+The features that carried the most weight were ordinary ones: sum types for schedules and kernels, exhaustive matching at dispatch points, explicit error returns for load and shape failures, and typed layouts for quantized blocks. None of these is unique to MoonBit, and the argument does not depend on uniqueness. The relevant property is that they let a single codebase express model semantics, execution policy, and verification without a second host language in the loop. The PTX kernels remain outside that codebase in the sense that they are strings, but their generators, dispatch tags, and test harness live inside it. The split is practical: policy and structure in the language, vector arithmetic in the kernel text.
+
+The costs are equally concrete. PTX is still embedded as strings and generated by MoonBit emitters; there is no typed PTX abstract syntax tree, no register allocator, and no portable mapping from a MoonBit function to a kernel. The C stub is not disposable: it owns the driver symbols, kernel launch, pinned slots, reader threads, file I/O, and GGUF dequantization. Host orchestration can also become the bottleneck. Qwen4-35B-A3B needed 1,465 device or stream synchronizations in an earlier stage and still uses 585 after the L40 changes; the improvement from 34.2 s/token to 0.30--0.47 s/token came partly from moving work into fewer device interactions, not from the host language becoming free. In the current design, MoonBit is the right place for policy and verification and the wrong place for a hot per-GEMV loop.
+
+The boundary also constrains how the language claim should be read. The comparison in Table~\ref{tab:related} does not place MoonKUDA against a MoonBit kernel compiler, because no such compiler is used. It places MoonKUDA against systems whose control planes are written in other languages and whose device paths rely on CUDA or a DSL. The result is an existence proof at the engine level: a general-purpose high-level language can own the model-aware control plane while PTX remains the device target. The result is not a claim that MoonBit is faster than C, that PTX is easier to write than CUDA, or that a managed language removes the need for manual memory layout. The engine still uses explicit offsets, explicit frees, pinned buffers, and register-level kernel code because those are where the performance lives.
+
+\subsection{When the diagnostic method transfers}
+
+The method that transfers is smaller than the engine: instrument the supply path, compute an effective rate, classify the stage, then change the largest lever. It applies when a byte counter is available, when the supply ceiling is known, and when an output oracle can guard the change. On a 64-token prompt the ratio of miss bytes to generation time was near the NVMe range, and the response was to build the expert union once per layer and prefetch it. On a 512-token prompt the ratio was far below the storage ceiling, and the response was to widen the token dimension and remove attention launch overhead. The same logic explains why a fully resident Nanbeige run at about 148 GB/s effective bandwidth has little room from launch fusion, why a five-layer streaming run at 3.2--3.7 GB/s is supply-limited, and why a 21.27 GB MoE model can be useful at 0.30--0.47 s/token without pretending that the GPU has become larger.
+
+The method also gains credibility from the failures it predicts or records. The LFU policy looked plausible but reduced the hit rate from 80.3\% to 77\% and raised replay misses from 308 to 752, so plain LRU remained. A 32-token kernel looked like a uniform improvement but regressed the 512-token prompt from 12,406 ms to 13,562 ms when small expert groups spent issue slots on predicated-off work; the 8/32 dual-width dispatch fixed it. A 64-token prompt still spends most of its time on 5.94 GB of unique expert reads after the batching changes, so further microkernel work has a low ceiling there. These are not anecdotes appended to a success story; they are the reason the diagnostic matters. An optimization that ignores the byte stream can look rational at the kernel level and be irrelevant at the stage level.
+
+The transfer conditions are also limits. The method assumes that the missing bytes dominate the stage and that the counters are trustworthy. If another engine changes quantization, caching, or the model architecture between comparisons, the ratio changes meaning. If the workload is heavily batched, the effective rate may be dominated by cache reuse rather than by the storage ceiling. If the GPU is much faster, the same expert stream becomes more storage-bound; if it is much smaller, the capacity ledger changes. The report therefore states the hardware, build, and model on every result instead of presenting the ratios as universal constants.
+
+\subsection{Threats to validity}
+
+The first threat is the measurement scope. All runs use one laptop, one GPU, one NVMe volume, and a single stream. The 10--30\% run-to-run variation from page-cache state, GPU thermal state, and desktop occupancy is large enough that a single point estimate can mislead. Ranges are reported where the source data contain them; where only a single run exists, the table or caption says so. The second threat is build type. Most results are native debug; release measurements appear only in isolated rows and are not used as baselines for debug stages. The 176/176 test count includes three F:-drive block tests that print SKIP without that drive and are counted as passing by the harness; the count is an engineering coverage number, not 176 independent semantic proofs.
+
+The third threat is the boundary between projection and observation. The 64-token and 512-token serial baselines, about 13.4 s and 105 s, are projected from per-forward timing, not measured as P0 runs. The 4.4$\times$ and 14.1$\times$ ratios inherit that projection. The reported bandwidth anchor has two forms: the text reports a 145--149 GB/s D2D summary interval, while the size-specific measurements are 147.4 GB/s at 128 MiB and 137.9 GB/s at 512 MiB. The effective 148 GB/s for Nanbeige is derived from 7.23 GB over 48.75 ms, not an independent copy benchmark. The 280 tok/s figure for Hy-MT3 is an upper bound at an assumed 0.96 TB/s, not a measurement. The capacity claim rests on keeping these categories separate.
+
+The fourth threat is model and feature coverage. Gemma4 results require PLE and shared-KV paths to be disabled; Qwen4 QSA positions at or beyond 4 are not implemented; the sliding-window boundary beyond 1,024 tokens is untested, and the longest prompt in this set is 512 tokens; device-side KV paging is not implemented; the newest GPU CLI is not wired into the HTTP service; a full release baseline and a high-end GPU roofline are not present. Nanbeige's 7.23 GB per-token read is a consequence of looping 22 physical layers twice, not a generic property of Q8 models. MiniCPM5 combines a target and a draft model, so its Tier0 and Tier1 numbers are combined. The capacity table is a ledger for the tested configurations.
+
+These limits define the next experiments. A release build, a second GPU, long-context tests beyond 1,024 tokens, and a device-side KV page table would each change the confidence of a different claim. The present result establishes a complete control plane, a thin ABI, a driver-only PTX path, and a four-tier supply chain in a working engine, and the instrumentation explains where the remaining time goes.
+
+\section{Conclusion}\label{sec:conclusion}
+
+MoonKUDA asks whether a high-level systems language can own the model-aware control plane of a GPU inference engine without giving up access to the device. The answer from this implementation is yes, with boundaries. MoonBit carries the application, scheduling, sampling, sequence and KV accounting, weight indexing, execution planning, and serving surface; a 3,811-line C stub exposes 99 atomic entry points; embedded PTX is loaded through \texttt{nvcuda.dll} without a run-time CUDA Toolkit; and a four-tier hierarchy with GIDX-direct GGUF indexing makes models from 9.12 to 21.27 GB executable on a nominal 8 GB laptop GPU. On Nanbeige Q8, 48.75 ms/token implies about 148 GB/s effective bandwidth, near the reported D2D range. On MedGemma, 64-token prefill falls from 8,063 ms to 3,063 ms and 512-token prefill from 16,172 ms to 7,437 ms in measured same-build stages, while the output sequences remain token-identical to the tested references.
+
+The result is also a method. Instrument the supply path, compute bytes per unit time, compare with the storage or device ceiling, and choose batching and layout before microkernel tuning. The method explains both the wins and the negative results: a cache policy with no headroom, a wide kernel that regresses small groups, and a 64-token stage that remains I/O-bound after the compute work. Future work follows the ledger: a device-side KV page table, long-context validation beyond 1,024 tokens, and release-build and second-GPU baselines. Those experiments would test the remaining claims. The present article establishes the boundary and the accounting that make them testable.
+
+\section*{Declarations}
+
+\paragraph{Data Availability.} The artifact repository is withheld during anonymous review and will be linked in the final version. It contains 140 dated evidence logs (11,021 lines), 36 blueprints, 176 tests, and the static regression script \texttt{tools/check\_l42\_rules.py}. The repository also contains the PTX sources, the C ABI stub, and the model ledgers used for the tables. The source snapshot for this article is commit \texttt{247eb4ee02e7b58a4ae17551e5a77f4304398ea3} (2026-12-22).
+
+\paragraph{Competing Interests.} The author declares no competing interests.
+
+\paragraph{Funding.} The author declares that no external funding was received for this work.
+
+\paragraph{Author Contributions.} Omitted for anonymous review.
+
+\paragraph{Acknowledgements.} Omitted for anonymous review.
+
+\bibliography{references}
+
+\end{document}

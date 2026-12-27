@@ -2,13 +2,23 @@
 
 **Languages:** [简体中文](README.md) | English
 
-[![CI](https://github.com/Across2005/moonkuda/actions/workflows/ci.yml/badge.svg)](https://github.com/Across2005/moonkuda/actions/workflows/ci.yml)
+[![CI](https://github.com/Across2005/moonkuda/actions/workflows/ci.yml/badge.svg)](https://github.com/Across2005/moonkuda/actions/workflows/ci.yml) [![Preprint DOI](https://img.shields.io/badge/DOI-10.21203%2Frs.3.rs--12206897%2Fv1-blue)](https://doi.org/10.21203/rs.3.rs-12206897/v1)
 
 MoonKUDA is a MoonBit-native local LLM inference engine core. Configuration, handles, the operator catalog, PTX loading, decoder-block / SSM / MoE forward paths, sampling, sequence state machines, continuous batching and KV bookkeeping are controlled in MoonBit; the C layer is kept to an atomic ABI bridge (dynamic loading of `nvcuda.dll`, file I/O, directory traversal, loopback sockets and on-demand GGUF tensor dequantization). The GPU path JIT-compiles PTX through `nvcuda.dll`; without a GPU or driver, a CPU sim backend executes the same MoonBit code.
 
 Weights have two paths. MKW1 snapshots cover small-model loading and per-stage numerical checks; GIDX indexes point directly into the original GGUF file, storing only tensor offsets, dimensions and ggml types, and dequantize expert slices on demand instead of materializing tens-of-GB FP32 intermediates. Correctness is defined by MoonKUDA's self-consistency contract C1–C5 rather than by layer-by-layer numerical equality with llama.cpp.
 
 Repository: GitHub <https://github.com/Across2005/moonkuda> · GitLink <https://gitlink.org.cn/Across2005/moonkuda>
+
+## Paper
+
+The paper is available as a preprint on Research Square (posted December 22, 2026):
+
+> **MoonKUDA: A MoonBit-Hosted LLM Inference Engine with Driver-Only PTX JIT and Tiered Expert Storage on an 8 GB Consumer GPU**
+> Yue Zheng — DOI: [10.21203/rs.3.rs-12206897/v1](https://doi.org/10.21203/rs.3.rs-12206897/v1)
+
+- Preprint: <https://doi.org/10.21203/rs.3.rs-12206897/v1>
+- Source and PDF: `docs/paper/submission/` (`main.pdf`, `main.tex`; anonymous version `main_anonymous.pdf` / `main_anonymous.tex`), see [`docs/paper/README.md`](docs/paper/README.md).
 
 This English file is the English overview of the repository. The [Chinese README](README.md) keeps the full historical validation logs; detailed blueprints and evidence live under `docs/`.
 

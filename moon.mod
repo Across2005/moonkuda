@@ -1,5 +1,5 @@
 name = "Across2005/moonkuda"
-version = "0.1.0"
+version = "0.1.1"
 preferred_target = "native"
 license = "MIT"
 description = "MoonBit-native inference engine core with PTX JIT backend"

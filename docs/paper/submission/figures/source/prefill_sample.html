@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>MedGemma 64-token prefill — style sample</title>
+<style>html,body{margin:0;background:#fcfcf8}.wrap{width:1000px;margin:0 auto}</style>
+</head>
+<body>
+<div class="wrap">
+<svg id="prefill-sample" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="prefill-sample-title prefill-sample-desc" viewBox="0 0 1000 600" width="1000" height="600">
+  <title id="prefill-sample-title">MedGemma 64-token prefill: measured optimizations and projected serial baseline</title>
+  <desc id="prefill-sample-desc">Bar chart of native-debug prefill latency falling from 8063 milliseconds at P2 to 3063 milliseconds at P3c, with a separately hatched projected serial baseline of 13400 milliseconds.</desc>
+  <defs>
+    <pattern id="projHatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <rect width="8" height="8" fill="#f4efe8"/>
+      <line x1="0" y1="0" x2="0" y2="8" stroke="#8a705c" stroke-width="2"/>
+    </pattern>
+    <style>.sans{font-family:'Segoe UI','Helvetica Neue',Arial,sans-serif}.mono{font-family:'IBM Plex Mono','Consolas',monospace}</style>
+  </defs>
+  <rect x="0" y="0" width="1000" height="600" fill="#fcfcf8"/>
+
+  <text x="58" y="42" class="sans" font-size="13" font-weight="600" fill="#6b5b4c" letter-spacing="1.2">PREFILL ABLATION / STYLE SAMPLE</text>
+  <text x="58" y="72" class="sans" font-size="25" font-weight="600" fill="#1f2933">MedGemma 64-token prefill</text>
+  <text x="58" y="96" class="sans" font-size="14" fill="#5b6776">gen_ms, max_new = 1, native debug; lower is better</text>
+
+  <g stroke="#dfe3e8" stroke-width="1">
+    <line x1="88" y1="130" x2="952" y2="130"/>
+    <line x1="88" y1="205" x2="952" y2="205"/>
+    <line x1="88" y1="280" x2="952" y2="280"/>
+    <line x1="88" y1="355" x2="952" y2="355"/>
+    <line x1="88" y1="430" x2="952" y2="430"/>
+  </g>
+  <g class="mono" font-size="12" fill="#5b6776" text-anchor="end">
+    <text x="78" y="134">14,000</text>
+    <text x="78" y="209">10,500</text>
+    <text x="78" y="284">7,000</text>
+    <text x="78" y="359">3,500</text>
+    <text x="78" y="434">0</text>
+  </g>
+  <text x="26" y="280" class="mono" font-size="11" fill="#5b6776" text-anchor="middle" transform="rotate(-90 26 280)" letter-spacing="1">GEN_MS</text>
+
+  <!-- P0 projected: 13,400 ms, h=287.1, top=142.9 -->
+  <rect x="132" y="143" width="100" height="287" fill="url(#projHatch)" stroke="#8a705c" stroke-width="1.5" stroke-dasharray="6 4"/>
+  <text x="182" y="134" class="mono" font-size="13" font-weight="600" fill="#6b5b4c" text-anchor="middle">13,400*</text>
+  <text x="182" y="455" class="sans" font-size="14" font-weight="600" fill="#1f2933" text-anchor="middle">P0 serial</text>
+  <text x="182" y="474" class="mono" font-size="11" fill="#8a5a3b" text-anchor="middle">PROJECTED</text>
+
+  <!-- P2: 8,063, h=172.8, top=257.2 -->
+  <rect x="302" y="257" width="100" height="173" fill="#d7dee5" stroke="#54606d" stroke-width="1"/>
+  <text x="352" y="247" class="mono" font-size="13" fill="#1f2933" text-anchor="middle">8,063</text>
+  <text x="352" y="455" class="sans" font-size="14" font-weight="600" fill="#1f2933" text-anchor="middle">P2</text>
+  <text x="352" y="474" class="mono" font-size="11" fill="#5b6776" text-anchor="middle">layer-major</text>
+
+  <!-- P3a: 3,844, h=82.4, top=347.6 -->
+  <rect x="472" y="348" width="100" height="82" fill="#d7dee5" stroke="#54606d" stroke-width="1"/>
+  <text x="522" y="338" class="mono" font-size="13" fill="#1f2933" text-anchor="middle">3,844</text>
+  <text x="522" y="455" class="sans" font-size="14" font-weight="600" fill="#1f2933" text-anchor="middle">P3a</text>
+  <text x="522" y="474" class="mono" font-size="11" fill="#5b6776" text-anchor="middle">batch GEMV</text>
+
+  <!-- P3b: 3,344, h=71.7, top=358.3 -->
+  <rect x="642" y="358" width="100" height="72" fill="#d7dee5" stroke="#54606d" stroke-width="1"/>
+  <text x="692" y="348" class="mono" font-size="13" fill="#1f2933" text-anchor="middle">3,344</text>
+  <text x="692" y="455" class="sans" font-size="14" font-weight="600" fill="#1f2933" text-anchor="middle">P3b</text>
+  <text x="692" y="474" class="mono" font-size="11" fill="#5b6776" text-anchor="middle">flash attention</text>
+
+  <!-- P3c: 3,063, h=65.6, top=364.4 -->
+  <rect x="812" y="364" width="100" height="66" fill="#c24e2a" stroke="#8e3518" stroke-width="1"/>
+  <text x="862" y="354" class="mono" font-size="14" font-weight="600" fill="#a33d1f" text-anchor="middle">3,063</text>
+  <text x="862" y="455" class="sans" font-size="14" font-weight="600" fill="#1f2933" text-anchor="middle">P3c</text>
+  <text x="862" y="474" class="mono" font-size="11" fill="#5b6776" text-anchor="middle">32-token GEMM</text>
+
+  <line x1="58" y1="515" x2="952" y2="515" stroke="#d7d2c8" stroke-width="1"/>
+  <rect x="60" y="528" width="12" height="12" fill="#d7dee5" stroke="#54606d" stroke-width="0.8"/>
+  <text x="80" y="539" class="sans" font-size="12" fill="#5b6776">measured, native debug</text>
+  <rect x="270" y="528" width="12" height="12" fill="#c24e2a" stroke="#8e3518" stroke-width="0.8"/>
+  <text x="290" y="539" class="sans" font-size="12" fill="#5b6776">focal result</text>
+  <rect x="420" y="528" width="12" height="12" fill="url(#projHatch)" stroke="#8a705c" stroke-width="1" stroke-dasharray="3 2"/>
+  <text x="440" y="539" class="sans" font-size="12" fill="#5b6776">projected baseline</text>
+  <text x="952" y="539" class="mono" font-size="11" fill="#8a5a3b" text-anchor="end">* ~206 ms/forward × 65; not independently measured</text>
+
+  <text x="58" y="574" class="mono" font-size="10" fill="#7a8594">E-EXTRA / E-PREFILL64 · MoonKUDA source material §4.3 · sample for Gate A palette review</text>
+</svg>
+</div>
+</body>
+</html>

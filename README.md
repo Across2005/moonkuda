@@ -10,15 +10,18 @@ MoonKUDA 是 MoonBit 原生的本地大语言模型推理引擎核心。配置�
 
 仓库地址：GitHub <https://github.com/Across2005/moonkuda> · GitLink <https://gitlink.org.cn/Across2005/moonkuda>
 
-## 📄 论文 / Paper
+当前发布：mooncakes `Across2005/moonkuda@0.1.3` · CI（windows-latest）绿色 · MIT 许可
 
-论文已作为预印本发布在 Research Square（2026-12-22）：
+## 📄 论文与案例演示材料 / Paper & Case Study
+
+本项目以论文作为完整的案例与演示材料：设计原则、架构、容量账本、L45 优化曲线、全引擎审查结论与边界说明均在论文中系统化呈现，并可回溯到仓库 `docs/evidence/` 的实测日志。预印本已发布于 Research Square（2026-12-22）：
 
 > **MoonKUDA: A MoonBit-Hosted LLM Inference Engine with Driver-Only PTX JIT and Tiered Expert Storage on an 8 GB Consumer GPU**
 > Yue Zheng — DOI: [10.21203/rs.3.rs-12206897/v1](https://doi.org/10.21203/rs.3.rs-12206897/v1)
 
 - 预印本链接：<https://doi.org/10.21203/rs.3.rs-12206897/v1>
 - 论文源文件与 PDF：`docs/paper/submission/`（`main.pdf`、`main.tex`；匿名审稿版 `main_anonymous.pdf` / `main_anonymous.tex`），说明见 [`docs/paper/README.md`](docs/paper/README.md)。
+- 引用信息：[`CITATION.cff`](CITATION.cff)（软件与预印本）。
 
 ## 🌐 多语言支持（感谢 translate.js）
 
@@ -51,7 +54,7 @@ MoonKUDA 是 MoonBit 原生的本地大语言模型推理引擎核心。配置�
   - 覆盖 118 个非测试源文件与 37 个 PTX 文件（寄存器声明/使用自动审计 + 二进制头解析器、HTTP 服务/UTF-8、Tokenizer、KV/快照、WeightPlane、各模型 GPU 构建与执行路径定向审查）。
   - 已修确认缺陷：dequant_q4k 缺 `%w`、dequant_q6k 缺 `%sb`/重复声明（潜在于已关闭的 F32 中间路径，公开 API 启用时会 JIT 失败）；HTTP 请求 UTF-8 解码、代理对 UTF-8 编码与长度、JSON 控制字符转义；MKW1/MKT1/GIDX/.idx 与 GGUF 发现的越界/溢出/挂起防护（损坏 sidecar 返回错误而非 panic）；`upload_all` 与 8 个 scratch 分配器、`alloc_device_states` 的部分失败显存泄漏；`hy_layer` Tier0 同步失败释放与专家形状校验；`plane_fetch_expert` 预算/几何校验；GGUF `general.alignment` 与层索引排序；MiniCPM5/Hy GPU 前向 token/位置边界校验。
   - 残余项已全部修复（证据 `docs/evidence/l45-p5-engine-audit-followup-2026-12-24.log`）：gemma4/minicpm5/dspark/nanbeige 大型构建器改为 wrapper + tracker，失败时释放全部设备缓冲、scratch、reader、pinned staging 与 stream；`nb_dev_generate` 起始自动 `nb_dev_reset`；WeightPlane ring 驱逐兼容混入的 legacy 条目并释放其缓冲；HTTP 按 Content-Length 循环接收（4 MiB 上限，超限 413、损坏 400）；`read_gguf_meta` 的 `head_bytes` 改为初始窗口，不足时自动倍增至文件大小（上限 512 MiB）。
-- **当前验收口径**：`moon check --target native --deny-warn`、`moon build --target native`、`moon test --target native --no-parallelize`（GPU 全量 178 项）、`tools/check_l42_rules.py` **PASS（119 源文件 / 41,846 行，0 违规）**；CI 运行 CPU-only 子集（43 项）+ CPU sim 端到端示例（`examples/cpu_sim_smoke.ps1`）。。
+- **当前验收口径**：`moon check --target native --deny-warn`、`moon build --target native`、`moon test --target native --no-parallelize`（GPU 全量 178 项）、`tools/check_l42_rules.py` **PASS（119 源文件 / 41,846 行，0 违规）**；CI 运行 CPU-only 子集（43 项）+ CPU sim 端到端示例（`examples/cpu_sim_smoke.ps1`）；本机 2026-12-27 复核 CPU-only 43/43 PASS、CPU sim 输出 `OVERALL: PASS` / `BLOCK OVERALL: PASS`。
 - 下方保留此前各阶段（L42/L43/L44 与历史验证日志）的原始说明与实测记录。
 
 ## 已测试模型与架构（实测覆盖）
@@ -666,7 +669,7 @@ SKIPPED 表示该架构的对应契约尚未定义；引擎不对其下结论，
 
 | 检查项 | 结果 | 证据 |
 | --- | --- | --- |
-| `moon check` / `moon test` | 0 error；178 项测试（本次相关 22 项 + CI CPU 子集 43 项已 PASS）；`check_l42_rules.py` 119 文件 / 41,846 行 0 违规 | 本地构建输出；L45 证据 `docs/evidence/l45-p4-paged-kv-2026-12-24.log`、`docs/evidence/l45-p5-muse-glimmer-gpu-2026-12-24.log`、`docs/evidence/l45-p5-muse-glimmer-batch-2026-12-24.log`、`docs/evidence/l45-p5-engine-audit-2026-12-24.log`、`docs/evidence/l45-p5-engine-audit-followup-2026-12-24.log` |
+| `moon check` / `moon test` | 0 error；完整套件 178 项（GPU 测试需 Windows + NVIDIA 驱动；CI CPU 子集 43/43 PASS，CPU sim 端到端 PASS）；`check_l42_rules.py` 119 文件 / 41,846 行 0 违规 | 本地构建输出；L45 证据 `docs/evidence/l45-p4-paged-kv-2026-12-24.log`、`docs/evidence/l45-p5-muse-glimmer-gpu-2026-12-24.log`、`docs/evidence/l45-p5-muse-glimmer-batch-2026-12-24.log`、`docs/evidence/l45-p5-engine-audit-2026-12-24.log`、`docs/evidence/l45-p5-engine-audit-followup-2026-12-24.log` |
 | L42 Phase 4 收敛 | tokenizer 统一分派、service bind/completion 收敛、catalog/workbench 保存 tree_path/capability/missing_nodes、selfcheck 由 spec 生成 `SC SPEC`；qwen4exp/hy_v3/gemma4 selfcheck PASS | `docs/evidence/l42-phase4-service-tokenizer-selfcheck-2026-12-18.log` |
 | L42 Phase 5 清理与防回归 | `tools/check_l42_rules.py` 扫 92 个源文件/10 个收敛结构文件 0 违规；fixture 必须带 `.spec.json`；旧 legacy 分支降级并留说明；`runnercheck`/`selfcheck` 回归 PASS | `docs/evidence/l42-phase5-cleanup-guard-2026-12-18.log` |
 | L43 Phase 0 sidecar 迁移 | `LazySnapshot.source_path` + `specwrite`；qwen4-exp/hy-mt3/gemma4moe GIDX 全部 `META: source=*.spec.json`；162/162，selfcheck/q4full 基线不变 | `docs/evidence/l43-phase0-spec-sidecar-2026-12-19.log` |
@@ -824,20 +827,23 @@ bash tools/run_batch_tests.sh \
 | L45 P5 Muse-Glimmer 批处理 prompt prefill（chunk=32、token-major batch GEMV + FlashAttention 复用、13-token 12.8×、34-token 双 chunk、输出与串行一致） | `docs/evidence/l45-p5-muse-glimmer-batch-2026-12-24.log` |
 | L45 全引擎审查与加固证据 | `docs/evidence/l45-p5-engine-audit-2026-12-24.log` |
 | L45 全引擎审查残余修复证据（构建器清理/HTTP 循环/GGUF 自适应头部） | `docs/evidence/l45-p5-engine-audit-followup-2026-12-24.log` |
+| L46 MiniCPM5 Q3_gud-LCO + 内置专家预测器证据 | `docs/evidence/l46-minicpm5-q3gud-lco-2026-12-27.log` |
 | 英文版仓库说明 | `README.en.md` |
 | 多语言文档页（README → HTML + translate.js） | `docs/index.html`、`tools/build_i18n_docs.py` |
 | DSpark 开源实现调研与 MoonKUDA 对齐 | `docs/evidence/minicpm5-dspark-research-2026-12-19.md` |
 | ModelScope 候选模型调研（2026-12-18） | `docs/evidence/modelscope-candidates-2026-12-18.md` |
 | Nanbeige4.3-3B 架构与前向 | `docs/evidence/nanbeige-research-2026-12-18.md` |
 | 推理时模型实际尺寸与 Nanbeige 层常驻/NVMe 预取账本 | `docs/runtime-model-sizes.md` |
+| 论文与案例演示（预印本、PDF、源文件） | DOI [10.21203/rs.3.rs-12206897/v1](https://doi.org/10.21203/rs.3.rs-12206897/v1)、`docs/paper/README.md`、`docs/paper/submission/main.pdf` |
 | 论文素材：代码量、架构思路与布局、内存/效率实测、MoonBit 优势、引擎实践、兼容设计 | `docs/paper/MoonKUDA-paper-preparation.md` |
+| 引用元数据（软件与预印本） | `CITATION.cff` |
 | 验收日志 | `docs/evidence/selfcheck.log`、`docs/evidence/batch-hy-mt3.log` |
 
 ## 持续集成、最小示例与发布
 
 - **CI**：`.github/workflows/ci.yml` 在 `windows-latest` 上运行：安装 MoonBit、`moon check --target native --deny-warn`、`moon build --target native`、`python tools/check_l42_rules.py`、CPU-only 单测子集（spec/minicpm5/dequant/api/error/table/runtime/sequence/sp/spec_json，共 43 项）以及 CPU sim 端到端示例（检查 `OVERALL: PASS` / `BLOCK OVERALL: PASS`）。
 - **最小可运行示例**：`examples/cpu_sim_smoke.ps1` 与 `examples/cpu_sim_smoke.sh`，无需 GPU 和权重，构建后以 `MOONKUDA_FORCE_SIM=1` 运行 CPU 标量孪生端到端 harness。
-- **Mooncakes**：模块名 `Across2005/moonkuda`（`moon.mod` 已设置 `readme`/`repository`/`license = "MIT"`）；发布校验命令 `moon publish --dry-run`。
+- **Mooncakes**：模块名 `Across2005/moonkuda`，当前已发布版本 **0.1.3**（`moon.mod` 已设置 `description`/`readme`/`repository`/`license = "MIT"`）；发布校验命令 `moon publish --dry-run`。
 - **测试覆盖**：CPU-only 测试 43 项（spec/dequant/api/table/runtime/sequence/cli 等）；完整套件 178 项，其中 GPU 测试需要 Windows + NVIDIA 驱动；本机 RTX 5060 Laptop 8GB 上通过。
 
 ## 第三方许可与致谢

@@ -10,20 +10,24 @@ Weights have two paths. MKW1 snapshots cover small-model loading and per-stage n
 
 Repository: GitHub <https://github.com/Across2005/moonkuda> · GitLink <https://gitlink.org.cn/Across2005/moonkuda>
 
-## Paper
+Current release: mooncakes `Across2005/moonkuda@0.1.3` · CI (windows-latest) green · MIT license
 
-The paper is available as a preprint on Research Square (posted December 22, 2026):
+## Paper and case study
+
+The paper serves as the project's complete case study and demonstration material: design principles, architecture, capacity ledger, L45 optimization curve, full-engine audit conclusions and stated boundaries are all presented systematically and trace back to the measurement logs under `docs/evidence/`. It is available as a preprint on Research Square (posted December 22, 2026):
 
 > **MoonKUDA: A MoonBit-Hosted LLM Inference Engine with Driver-Only PTX JIT and Tiered Expert Storage on an 8 GB Consumer GPU**
 > Yue Zheng — DOI: [10.21203/rs.3.rs-12206897/v1](https://doi.org/10.21203/rs.3.rs-12206897/v1)
 
 - Preprint: <https://doi.org/10.21203/rs.3.rs-12206897/v1>
 - Source and PDF: `docs/paper/submission/` (`main.pdf`, `main.tex`; anonymous version `main_anonymous.pdf` / `main_anonymous.tex`), see [`docs/paper/README.md`](docs/paper/README.md).
+- Citation metadata: [`CITATION.cff`](CITATION.cff) (software and preprint).
 
 This English file is the English overview of the repository. The [Chinese README](README.md) keeps the full historical validation logs; detailed blueprints and evidence live under `docs/`.
 
 ## Latest updates (as of 2026-12-27)
 
+- **Repository release**: module `Across2005/moonkuda@0.1.3` published on mooncakes; the paper package is tracked under `docs/paper/`, the preprint DOI is linked across both READMEs, `CITATION.cff` and `docs/index.html` were refreshed; local verification reran the 43-test CPU-only subset (43/43 PASS) and the CPU sim end-to-end example (`OVERALL: PASS` / `BLOCK OVERALL: PASS`).
 - **MiniCPM5-15B-A2.5B on-device Q3_gud-LCO + built-in expert predictor landed** (evidence `docs/evidence/l46-minicpm5-q3gud-lco-2026-12-27.log`):
   - Pulled `OpenBMB/MiniCPM5-15B-A2.5B-Q3_gud-LCO-GGUF` from ModelScope (6.82 GB Q3_gud GGUF + predictor safetensors); added Q3_K single/dual/scaled-add PTX kernels, CPU oracle, and LCO expert-major packed layout (`stride = 1,351,680 = 3 × 450,560 B`); `q3k_test` parity maxrel = 0.
   - Wired the embedded predictor (`ffn_gate_inp_pred` / `_pred_prev`): `sigmoid(W_pred·ffn_norm[b-1](t) + W_prev·ffn_norm[b](t-1)) + exp_probs_b[b]` predicts the next layer's top-16 for cross-layer prefetch; measured top-16 overlap **85.61%**, outputs unchanged token-for-token.
@@ -222,8 +226,8 @@ Current gates on the repository:
 | --- | --- |
 | `moon check --target native --deny-warn` | exit 0 (0 errors; one pre-existing moon package notice) |
 | `moon build --target native` | PASS |
-| `moon test --target native --no-parallelize` | 178 tests (GPU tests need Windows + NVIDIA driver; CI runs the 43-test CPU-only subset) |
-| `tools/check_l42_rules.py` | **PASS (118 source files / 41,319 lines, 0 violations)** |
+| `moon test --target native --no-parallelize` | 178 tests (GPU tests need Windows + NVIDIA driver; CI runs the 43-test CPU-only subset; local rerun 43/43 PASS plus CPU sim end-to-end PASS) |
+| `tools/check_l42_rules.py` | **PASS (119 source files / 41,846 lines, 0 violations)** |
 | Self-consistency contract | C1–C5 PASS for qwen4exp / hy_v3 / gemma4moe; undefined items SKIPPED |
 
 ### L45 prefill optimization curve (MedGemma Q4_K_M, native debug)
@@ -323,8 +327,11 @@ Full breakdowns, per-layer sizes and formulas are in `docs/runtime-model-sizes.m
 | Muse-Glimmer 1.5 30B batch prefill evidence | `docs/evidence/l45-p5-muse-glimmer-batch-2026-12-24.log` |
 | Full engine audit/hardening evidence | `docs/evidence/l45-p5-engine-audit-2026-12-24.log` |
 | Engine audit residual fixes evidence | `docs/evidence/l45-p5-engine-audit-followup-2026-12-24.log` |
+| MiniCPM5 Q3_gud-LCO + built-in expert predictor evidence (L46) | `docs/evidence/l46-minicpm5-q3gud-lco-2026-12-27.log` |
 | Model size ledger | `docs/runtime-model-sizes.md` |
+| Paper and case study (preprint, PDF, sources) | DOI [10.21203/rs.3.rs-12206897/v1](https://doi.org/10.21203/rs.3.rs-12206897/v1), `docs/paper/README.md`, `docs/paper/submission/main.pdf` |
 | Paper preparation material | `docs/paper/MoonKUDA-paper-preparation.md` |
+| Citation metadata (software and preprint) | `CITATION.cff` |
 | Multilingual docs page | `docs/index.html`, `tools/build_i18n_docs.py` |
 | Full evidence index | `README.md` (Chinese), `docs/evidence/` |
 
@@ -332,7 +339,7 @@ Full breakdowns, per-layer sizes and formulas are in `docs/runtime-model-sizes.m
 
 - **CI**: `.github/workflows/ci.yml` on `windows-latest` installs MoonBit and runs `moon check --target native --deny-warn`, `moon build --target native`, `python tools/check_l42_rules.py`, the 43-test CPU-only subset (spec/minicpm5/dequant/api/error/table/runtime/sequence/sp/spec_json), and the CPU sim end-to-end example (asserting `OVERALL: PASS` / `BLOCK OVERALL: PASS`).
 - **Minimal runnable example**: `examples/cpu_sim_smoke.ps1` and `examples/cpu_sim_smoke.sh` build and run the CPU scalar-twin harness with `MOONKUDA_FORCE_SIM=1`; no GPU or model weights required.
-- **Mooncakes**: module `Across2005/moonkuda` (`moon.mod` carries `readme`, `repository`, `license = "MIT"`); validate with `moon publish --dry-run`.
+- **Mooncakes**: module `Across2005/moonkuda`, latest published version **0.1.3** (`moon.mod` carries `description`, `readme`, `repository`, `license = "MIT"`); validate with `moon publish --dry-run`.
 - **Test coverage**: 43 CPU-only tests plus the 178-test full suite (GPU tests require Windows + NVIDIA; verified on an RTX 5060 Laptop 8 GB).
 
 ## Third-party licenses and acknowledgements

@@ -1,0 +1,30 @@
+cff-version: 1.2.0
+message: "If you use MoonKUDA, please cite the preprint and the repository."
+type: software
+title: "MoonKUDA: A MoonBit-Hosted LLM Inference Engine with Driver-Only PTX JIT and Tiered Expert Storage on an 8 GB Consumer GPU"
+abstract: "MoonKUDA is a MoonBit-native local LLM inference engine core whose control plane is written in MoonBit while device access is confined to a minimal atomic C ABI stub. It loads embedded PTX through nvcuda.dll without a run-time CUDA Toolkit and streams quantized experts from GGUF files through GIDX direct indexing and a tiered storage hierarchy. A CPU sim backend executes the same MoonBit code without a GPU."
+authors:
+  - family-names: Zheng
+    given-names: Yue
+    email: across2005@163.com
+    affiliation: "Civil Aviation University of China"
+version: 0.1.3
+date-released: 2026-12-27
+license: MIT
+repository-code: "https://github.com/Across2005/moonkuda"
+url: "https://github.com/Across2005/moonkuda"
+preferred-citation:
+  type: article
+  title: "MoonKUDA: A MoonBit-Hosted LLM Inference Engine with Driver-Only PTX JIT and Tiered Expert Storage on an 8 GB Consumer GPU"
+  authors:
+    - family-names: Zheng
+      given-names: Yue
+      email: across2005@163.com
+      affiliation: "Civil Aviation University of China"
+  doi: "10.21203/rs.3.rs-12206897/v1"
+  url: "https://doi.org/10.21203/rs.3.rs-12206897/v1"
+  publisher:
+    name: Research Square
+  year: 2026
+  month: 12
+  day: 22

@@ -49,10 +49,11 @@
 
 主机 FP32 CLI 参考路径仍保留用于逐阶段对拍与无设备场景：0.8B 主机路径 0.319 tok/s（release，3 轮中位）、hy-mt3 30B 单 token 全前向 25.1 s（层 17.3 s + LM head 7.3 s），top-10 与 debug 构建逐位一致。历史 12-12 审计中 GPU 档与强制 CPU 档同速（0.31220 tok/s）只反映当时 CLI host 路径，不代表当前设备层路径；当前设备路径与各模型 GPU 入口见上节与 `README.md`。
 
-## 当前状态与后续工作
+## 当前状态与版本边界
 
 - 已完成：架构描述驱动的引擎骨架、边界安全 GGUF/MKT1/GIDX 解析、分层驻留器与 WeightPlane、设备端状态、基础/量化融合/批处理/FlashAttention/paged KV PTX kernel 及对拍、带宽基准；qwen35/qwen08b 设备层循环与生成、hy_v3 30B 主机/GPU 前向、qwen4exp GPU 加速前向（QSA k-pool indexer 长上下文（dense 预算 + top-k 池选择 + tail））、Gemma4/MedGemma 批处理 prefill + FlashAttention + paged KV、MiniCPM5/DSpark GPU 投机解码、Nanbeige Q8_0 GPU looped、Muse-Glimmer 1.5 30B GPU 路径（含 chunk=32 批处理 prefill）；专用 GPU 路径已接入 ModelRunner 的 HTTP 服务与 workbench（`Qwen4Gpu`/`Gemma4Gpu`/`MuseGpu`/`NanbeigeGpu` 与 `GpuPtx` 下 MiniCPM5 GPU）。
-- 后续：qwen4exp/hy-mt3 批量 prefill/FlashAttention、其余模型设备侧 PagedAttention、CUDA Graph、更多模型权重导出/量化，以及 DSpark 双模型投机对的服务化接入（当前以 CLI `m5dspark`/`m5dsparkgpu` 验收）。
+- 当前版本未包含：qwen4exp/hy-mt3 批量 prefill/FlashAttention、其余模型设备侧 PagedAttention、CUDA Graph、更多模型权重导出/量化。
+- GPU 推理上线：Qwen4Gpu、Gemma4Gpu、MuseGpu、NanbeigeGpu 与 SigmoidMoe（hy_v3 GPU / `GpuPtx` 下 MiniCPM5 GPU）均通过 `ModelRunner` 暴露给 HTTP `serve` 与 workbench；DSpark 双模型投机对（`m5dspark`/`m5dsparkgpu`）仍以 CLI 运行。
 - 当前边界：HTTP `serve` 通过 ModelRunner 提供 service-ready 的 HostDecoder/SigmoidMoe/Qwen4Gpu/Gemma4Gpu/MuseGpu/NanbeigeGpu 路径（`GpuPtx` 下 MiniCPM5 走 GPU target）；DSpark 双模型投机路径以 CLI 为准。
 
 质量门禁：`moon check --target native --deny-warn`、`moon build --target native`、`moon test --target native --no-parallelize` **180/180**、`tools/check_l42_rules.py` **PASS（119 源文件 / 42,346 行，0 违规）**；全引擎审查证据 `docs/evidence/l45-p5-engine-audit-2026-12-24.log` 与 `docs/evidence/l45-p5-engine-audit-followup-2026-12-24.log`。

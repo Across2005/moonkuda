@@ -10,7 +10,7 @@ Weights have two paths. MKW1 snapshots cover small-model loading and per-stage n
 
 Repository: GitHub <https://github.com/Across2005/moonkuda> · GitLink <https://gitlink.org.cn/Across2005/moonkuda>
 
-Current release: mooncakes `Across2005/moonkuda@0.1.4` · CI (windows-latest) green · MIT license
+Current release: mooncakes `Across2005/moonkuda@0.1.5` · CI (windows-latest) green · MIT license
 
 ## Paper and case study
 
@@ -28,7 +28,7 @@ This English file is the English overview of the repository. The [Chinese README
 ## Latest updates (as of 2026-12-27)
 
 - **L47: Qwen4exp QSA long context + GPU paths in service/workbench**: implemented the QSA k-pool indexer (raw/pooled indexer key cache, mean -> RMSNorm -> sectioned RoPE, lightning-indexer head scores, top-2048-cell pool selection plus tail; mathematically dense while all pools fit the 2048-cell budget), removed the `pos<4` limit in `q4full`/`ModelRunner`, and wired the dedicated GPU runners into `ModelRunner` service/workbench (`Qwen4Gpu`, `Gemma4Gpu`, `MuseGpu`, `NanbeigeGpu`, MiniCPM5 GPU under `GpuPtx`; DSpark dual-model speculative decoding stays CLI-only). Full test suite **180/180 PASS**; L42 rules **119 files / 42,346 lines, 0 violations**.
-- **Repository release**: module `Across2005/moonkuda@0.1.3` published on mooncakes; the paper package is tracked under `docs/paper/`, the preprint DOI is linked across both READMEs, `CITATION.cff` and `docs/index.html` were refreshed; local verification reran the 43-test CPU-only subset (43/43 PASS) and the CPU sim end-to-end example (`OVERALL: PASS` / `BLOCK OVERALL: PASS`).
+- **Repository release**: module `Across2005/moonkuda@0.1.5` published on mooncakes; the paper package is tracked under `docs/paper/`, the preprint DOI is linked across both READMEs, `CITATION.cff` and `docs/index.html` were refreshed; local verification reran the 43-test CPU-only subset (43/43 PASS) and the CPU sim end-to-end example (`OVERALL: PASS` / `BLOCK OVERALL: PASS`).
 - **MiniCPM5-15B-A2.5B on-device Q3_gud-LCO + built-in expert predictor landed** (evidence `docs/evidence/l46-minicpm5-q3gud-lco-2026-12-27.log`):
   - Pulled `OpenBMB/MiniCPM5-15B-A2.5B-Q3_gud-LCO-GGUF` from ModelScope (6.82 GB Q3_gud GGUF + predictor safetensors); added Q3_K single/dual/scaled-add PTX kernels, CPU oracle, and LCO expert-major packed layout (`stride = 1,351,680 = 3 × 450,560 B`); `q3k_test` parity maxrel = 0.
   - Wired the embedded predictor (`ffn_gate_inp_pred` / `_pred_prev`): `sigmoid(W_pred·ffn_norm[b-1](t) + W_prev·ffn_norm[b](t-1)) + exp_probs_b[b]` predicts the next layer's top-16 for cross-layer prefetch; measured top-16 overlap **85.61%**, outputs unchanged token-for-token.
@@ -71,6 +71,21 @@ Weights are not distributed in this repository; indexes and paths are under `doc
 | **Muse-Glimmer 1.5 30B Coder393 EfficientThink** (`muse-glimmer`) | 52-layer dense text decoder: 39 SWA (window=2048, interleaved RoPE θ=500000) + 13 full (NoPE), GQA 32/2×128, dim=6656, ffn=19968, sigmoid attention-output gate, centered RMSNorm (pre eps 1e-5 / post eps 1e-8), vocab=202048; frozen 50-layer vision tower not integrated | Q4_LynnStyle GGUF 17,896,096,224 B (Q4_K/Q5_K/Q6_K/Q8_0/F32, 731 tensors) | GPU `muse`/`musegpu` (contiguous per-layer GGUF span + SliceReader prefetch; on 8 GB: 16/52 resident, alloc ≈6.36 GB): `The capital of France is` → `[13796,26,589,7963]` = ` Paris. The capital`, matching an independent Python GGUF reference argmax `13796`; `2 + 2 =` → ` 4\n2 + `; 12-token coherent; batch prompt prefill (chunk=32, `MUSE_BATCH=0` falls back to serial) + FlashAttention reuse: 13-token prompt `gen_ms` 136.3 s→10.6 s (12.8×), 9-token 52.5→39.5 s, 34-token two-chunk prompt outputs ` Tokyo.`; `resident=0` full-streaming output identical. Limits: decode remains single-token (no paged KV or concurrent batching), no mmproj vision or DFlash-2 draft |
 | **Nanbeige4.3-3B** | Looped Transformer 22×2 layers | F32 MKW1 snapshot / Q8_0 GGUF 4.43 GB | Host `nbfull`/`full`, GPU `nbgpu` (22/22 or 17/22 resident + NVMe prefetch); main output `[13,13]`, tiny Q8_0 fixture `[17,31]`; ~48.75 ms/token (20.5 tok/s) fused full-resident |
 | **Qwen3.8-0.8B / Qwen3.5-2B dense/SSM** | 24 layers (18 SSM + 6 full-attention) + MTP | F32 MKW1 snapshots (3.01 GB / 7.53 GB) | Host full layers, unified Host Runner and `full`/`bench`; 0.8B all 284 tensors (800,881,920 B) resident with zero read-back diff; device-layer loop covered by engine tests (`P1-9b PERF` ~60 tok/s native debug); `selfcheck` coverage |
+
+## All-model GPU inference online status (2026-12-27)
+
+Every model with a GPU path is wired through the unified `ModelRunner`; the HTTP service and workbench select the matching GPU backend under the `GpuPtx` policy (one bound model at a time):
+
+| Model | GPU inference path | HTTP service / workbench (ModelRunner) |
+| --- | --- | --- |
+| Qwen4-35B-A3B | `q4full` (fused GEMV/prefetch/Tier0/SSM delta + QSA long-context indexer) | Online: `Qwen4Gpu` → `gidx-qwen4-gpu` |
+| MiniCPM5-15B-A2.5B (incl. Q3_gud-LCO) | `m5gpu` (Tier0 resident + WeightPlane expert streaming, `GpuPtx` target) | Online: `SigmoidMoe` → `gidx-multi-token` (host fallback) |
+| DSpark draft | `m5dsparkgpu` (paired GPU speculative decoding with MiniCPM5) | CLI dual-model pair (the service catalog binds one model) |
+| Gemma4 26B-A4B / MedGemma 2 26B-A4B | `g4gpu`/`gemma4gpu` (Tier0 + WeightPlane, batch prefill/FlashAttention/paged KV) | Online: `Gemma4Gpu` → `gidx-gemma4-gpu` |
+| Hy-MT3-30B-A3B | `hy_forward_build`/`hy_generate_dev` (tiered residency + expert streaming) | Online: `SigmoidMoe` → `gidx-multi-token` |
+| Muse-Glimmer 1.5 30B | `muse`/`musegpu` (52-layer GPU, chunk=32 batch prefill) | Online: `MuseGpu` → `gidx-muse-gpu` |
+| Nanbeige4.3-3B | `nbgpu` (Q8_0 GPU looped, layer residency + NVMe prefetch) | Online: `NanbeigeGpu` → `gidx-nanbeige-gpu` (`GpuPtx` policy) |
+| Qwen3.8-0.8B / Qwen3.5-2B | Device-layer loop and device attention/SSM/KV verified by engine tests `P1-x` | `HostDecoder` → `full-stack` / `gidx-host-decoder` (host FP32 reference path) |
 
 ## Status snapshot
 
@@ -341,7 +356,7 @@ Full breakdowns, per-layer sizes and formulas are in `docs/runtime-model-sizes.m
 
 - **CI**: `.github/workflows/ci.yml` on `windows-latest` installs MoonBit and runs `moon check --target native --deny-warn`, `moon build --target native`, `python tools/check_l42_rules.py`, the 43-test CPU-only subset (spec/minicpm5/dequant/api/error/table/runtime/sequence/sp/spec_json), and the CPU sim end-to-end example (asserting `OVERALL: PASS` / `BLOCK OVERALL: PASS`).
 - **Minimal runnable example**: `examples/cpu_sim_smoke.ps1` and `examples/cpu_sim_smoke.sh` build and run the CPU scalar-twin harness with `MOONKUDA_FORCE_SIM=1`; no GPU or model weights required.
-- **Mooncakes**: module `Across2005/moonkuda`, latest published version **0.1.4** (`moon.mod` carries `description`, `readme`, `repository`, `license = "MIT"`); validate with `moon publish --dry-run`.
+- **Mooncakes**: module `Across2005/moonkuda`, latest published version **0.1.5** (`moon.mod` carries `description`, `readme`, `repository`, `license = "MIT"`); validate with `moon publish --dry-run`.
 - **Test coverage**: 43 CPU-only tests plus the 180-test full suite (GPU tests require Windows + NVIDIA; verified on an RTX 5060 Laptop 8 GB).
 
 ## Third-party licenses and acknowledgements

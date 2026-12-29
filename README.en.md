@@ -10,7 +10,7 @@ Weights have two paths. MKW1 snapshots cover small-model loading and per-stage n
 
 Repository: GitHub <https://github.com/Across2005/moonkuda> · GitLink <https://gitlink.org.cn/Across2005/moonkuda>
 
-Current release: mooncakes `Across2005/moonkuda@0.1.5` · CI (windows-latest) green · MIT license
+Current release: mooncakes `Across2005/moonkuda@0.1.6` · CI (windows-latest) green · MIT license
 
 ## Paper and case study
 
@@ -22,13 +22,14 @@ The paper serves as the project's complete case study and demonstration material
 - Preprint: <https://doi.org/10.21203/rs.3.rs-12206897/v1>
 - Source and PDF: `docs/paper/submission/` (`main.pdf`, `main.tex`; anonymous version `main_anonymous.pdf` / `main_anonymous.tex`), see [`docs/paper/README.md`](docs/paper/README.md).
 - Citation metadata: [`CITATION.cff`](CITATION.cff) (software and preprint).
+- **Version note**: the repository baseline used when the paper was written and submitted is commit `247eb4ee02e7b58a4ae17551e5a77f4304398ea3` (2026-12-22, L45 P3c, `moon.mod` version 0.1.0), **earlier than the current final version 0.1.6**. The measurements and model states in the paper correspond to that writing-time version; the repository subsequently completed L46/L47 (MiniCPM5 Q3_gud-LCO, Qwen4exp QSA long context, GPU service wiring), so the two differ: the preprint/submission is authoritative for the paper, and the repository is authoritative for the final code.
 
 This English file is the English overview of the repository. The [Chinese README](README.md) keeps the full historical validation logs; detailed blueprints and evidence live under `docs/`.
 
 ## Latest updates (as of 2026-12-27)
 
 - **L47: Qwen4exp QSA long context + GPU paths in service/workbench**: implemented the QSA k-pool indexer (raw/pooled indexer key cache, mean -> RMSNorm -> sectioned RoPE, lightning-indexer head scores, top-2048-cell pool selection plus tail; mathematically dense while all pools fit the 2048-cell budget), removed the `pos<4` limit in `q4full`/`ModelRunner`, and wired the dedicated GPU runners into `ModelRunner` service/workbench (`Qwen4Gpu`, `Gemma4Gpu`, `MuseGpu`, `NanbeigeGpu`, MiniCPM5 GPU under `GpuPtx`; DSpark dual-model speculative decoding stays CLI-only). Full test suite **180/180 PASS**; L42 rules **119 files / 42,346 lines, 0 violations**.
-- **Repository release**: module `Across2005/moonkuda@0.1.5` published on mooncakes; the paper package is tracked under `docs/paper/`, the preprint DOI is linked across both READMEs, `CITATION.cff` and `docs/index.html` were refreshed; local verification reran the 43-test CPU-only subset (43/43 PASS) and the CPU sim end-to-end example (`OVERALL: PASS` / `BLOCK OVERALL: PASS`).
+- **Repository release**: module `Across2005/moonkuda@0.1.6` published on mooncakes; the paper package is tracked under `docs/paper/`, the preprint DOI is linked across both READMEs, `CITATION.cff` and `docs/index.html` were refreshed; local verification reran the 43-test CPU-only subset (43/43 PASS) and the CPU sim end-to-end example (`OVERALL: PASS` / `BLOCK OVERALL: PASS`).
 - **MiniCPM5-15B-A2.5B on-device Q3_gud-LCO + built-in expert predictor landed** (evidence `docs/evidence/l46-minicpm5-q3gud-lco-2026-12-27.log`):
   - Pulled `OpenBMB/MiniCPM5-15B-A2.5B-Q3_gud-LCO-GGUF` from ModelScope (6.82 GB Q3_gud GGUF + predictor safetensors); added Q3_K single/dual/scaled-add PTX kernels, CPU oracle, and LCO expert-major packed layout (`stride = 1,351,680 = 3 × 450,560 B`); `q3k_test` parity maxrel = 0.
   - Wired the embedded predictor (`ffn_gate_inp_pred` / `_pred_prev`): `sigmoid(W_pred·ffn_norm[b-1](t) + W_prev·ffn_norm[b](t-1)) + exp_probs_b[b]` predicts the next layer's top-16 for cross-layer prefetch; measured top-16 overlap **85.61%**, outputs unchanged token-for-token.
@@ -72,9 +73,9 @@ Weights are not distributed in this repository; indexes and paths are under `doc
 | **Nanbeige4.3-3B** | Looped Transformer 22×2 layers | F32 MKW1 snapshot / Q8_0 GGUF 4.43 GB | Host `nbfull`/`full`, GPU `nbgpu` (22/22 or 17/22 resident + NVMe prefetch); main output `[13,13]`, tiny Q8_0 fixture `[17,31]`; ~48.75 ms/token (20.5 tok/s) fused full-resident |
 | **Qwen3.8-0.8B / Qwen3.5-2B dense/SSM** | 24 layers (18 SSM + 6 full-attention) + MTP | F32 MKW1 snapshots (3.01 GB / 7.53 GB) | Host full layers, unified Host Runner and `full`/`bench`; 0.8B all 284 tensors (800,881,920 B) resident with zero read-back diff; device-layer loop covered by engine tests (`P1-9b PERF` ~60 tok/s native debug); `selfcheck` coverage |
 
-## All-model GPU inference online status (2026-12-27)
+## All-model GPU inference implementation and online status (2026-12-27)
 
-Every model with a GPU path is wired through the unified `ModelRunner`; the HTTP service and workbench select the matching GPU backend under the `GpuPtx` policy (one bound model at a time):
+The repository contains the complete GPU inference implementation for every supported model (device ops, KV/SSM state, PTX kernels and dedicated runners); every model with a dedicated GPU runner is wired through the unified `ModelRunner` into the HTTP service and workbench, which select the matching GPU backend under the `GpuPtx` policy (one bound model at a time). The Qwen3.8-0.8B / Qwen3.5-2B device-layer GPU path is verified by engine tests `P1-x`, while its service entry uses the host `HostDecoder`; the table below distinguishes this accurately:
 
 | Model | GPU inference path | HTTP service / workbench (ModelRunner) |
 | --- | --- | --- |
@@ -356,7 +357,7 @@ Full breakdowns, per-layer sizes and formulas are in `docs/runtime-model-sizes.m
 
 - **CI**: `.github/workflows/ci.yml` on `windows-latest` installs MoonBit and runs `moon check --target native --deny-warn`, `moon build --target native`, `python tools/check_l42_rules.py`, the 43-test CPU-only subset (spec/minicpm5/dequant/api/error/table/runtime/sequence/sp/spec_json), and the CPU sim end-to-end example (asserting `OVERALL: PASS` / `BLOCK OVERALL: PASS`).
 - **Minimal runnable example**: `examples/cpu_sim_smoke.ps1` and `examples/cpu_sim_smoke.sh` build and run the CPU scalar-twin harness with `MOONKUDA_FORCE_SIM=1`; no GPU or model weights required.
-- **Mooncakes**: module `Across2005/moonkuda`, latest published version **0.1.5** (`moon.mod` carries `description`, `readme`, `repository`, `license = "MIT"`); validate with `moon publish --dry-run`.
+- **Mooncakes**: module `Across2005/moonkuda`, latest published version **0.1.6** (`moon.mod` carries `description`, `readme`, `repository`, `license = "MIT"`); validate with `moon publish --dry-run`.
 - **Test coverage**: 43 CPU-only tests plus the 180-test full suite (GPU tests require Windows + NVIDIA; verified on an RTX 5060 Laptop 8 GB).
 
 ## Third-party licenses and acknowledgements

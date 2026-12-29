@@ -10,7 +10,7 @@ MoonKUDA 是 MoonBit 原生的本地大语言模型推理引擎核心。配置�
 
 仓库地址：GitHub <https://github.com/Across2005/moonkuda> · GitLink <https://gitlink.org.cn/Across2005/moonkuda>
 
-当前发布：mooncakes `Across2005/moonkuda@0.1.5` · CI（windows-latest）绿色 · MIT 许可
+当前发布：mooncakes `Across2005/moonkuda@0.1.6` · CI（windows-latest）绿色 · MIT 许可
 
 ## 📄 论文与案例演示材料 / Paper & Case Study
 
@@ -22,6 +22,7 @@ MoonKUDA 是 MoonBit 原生的本地大语言模型推理引擎核心。配置�
 - 预印本链接：<https://doi.org/10.21203/rs.3.rs-12206897/v1>
 - 论文源文件与 PDF：`docs/paper/submission/`（`main.pdf`、`main.tex`；匿名审稿版 `main_anonymous.pdf` / `main_anonymous.tex`），说明见 [`docs/paper/README.md`](docs/paper/README.md)。
 - 引用信息：[`CITATION.cff`](CITATION.cff)（软件与预印本）。
+- **版本说明**：论文撰写与投稿所基于的仓库基线为提交 `247eb4ee02e7b58a4ae17551e5a77f4304398ea3`（2026-12-22，L45 P3c，`moon.mod` 版本 0.1.0），**早于当前最终版本 0.1.6**。论文中的实测数据与模型状态对应撰写时版本；当前仓库在论文之后继续完成了 L46/L47 等改动（MiniCPM5 Q3_gud-LCO、Qwen4exp QSA 长上下文、GPU 路径服务化），因此两处存在版本差：论文以预印本/投稿版本为准，仓库以最终版本为准。
 
 ## 🌐 多语言支持（感谢 translate.js）
 
@@ -37,7 +38,7 @@ MoonKUDA 是 MoonBit 原生的本地大语言模型推理引擎核心。配置�
 - **L47：Qwen4exp QSA 长上下文 + 全模型 GPU 推理上线**（证据 `docs/evidence/l47-qsa-gpu-service-2026-12-27.log`）：
   - `src/qwen4_forward.mbt` 实现 QSA k-pool indexer（raw/pooled key cache、mean→RMSNorm→sectioned RoPE、lightning-indexer 头评分、top-2048-cell 池选择 + tail；2048-cell 预算内与 dense causal GQA 等价）；`q4full` / `ModelRunner` 解除 `pos<4` 限制。
   - `ModelRunner` 专用 GPU 后端完整接入 HTTP 服务与 workbench：`Qwen4Gpu`（qwen4exp）、`Gemma4Gpu`（Gemma4/MedGemma）、`MuseGpu`、`NanbeigeGpu`，以及 `SigmoidMoe` 下的 hy_v3 GPU 与 MiniCPM5 GPU（`GpuPtx` 策略，失败回退 host）；DSpark 双模型投机对仍以 CLI 运行。
-  - 完整套件 **180/180 PASS**、L42 规则 **119 文件 / 42,346 行 / 0 违规**；CI 绿色；mooncakes 发布 `Across2005/moonkuda@0.1.5`。
+  - 完整套件 **180/180 PASS**、L42 规则 **119 文件 / 42,346 行 / 0 违规**；CI 绿色；mooncakes 发布 `Across2005/moonkuda@0.1.6`。
 - **MiniCPM5-15B-A2.5B 端侧 Q3_gud-LCO 与内置专家预测器已接入**（证据 `docs/evidence/l46-minicpm5-q3gud-lco-2026-12-27.log`）：
   - 从 ModelScope 拉取 `OpenBMB/MiniCPM5-15B-A2.5B-Q3_gud-LCO-GGUF`（Q3_gud 6.82 GB + 专家预测器 safetensors）；新增 Q3_K 单/dual/scaled_add PTX kernel、CPU oracle 与 LCO expert-major packed 布局读取（`stride=1,351,680 = 3×450,560 B`）；`q3k_test` 对拍 maxrel=0。
   - 接入文件内专家预测器（`ffn_gate_inp_pred` / `_pred_prev`）：按 `sigmoid(W_pred·ffn_norm[b-1](t) + W_prev·ffn_norm[b](t-1)) + exp_probs_b[b]` 预测下一层 top-16 并跨层预取；实测预测与真实路由重叠 **85.61%**，只影响预取，输出逐 token 不变。
@@ -79,9 +80,9 @@ MoonKUDA 是 MoonBit 原生的本地大语言模型推理引擎核心。配置�
 
 更细的模型尺寸与每 token 活跃字节见 `docs/runtime-model-sizes.md`；完整测试计数与证据见下方「验收」与 `docs/evidence/`。
 
-### 全模型 GPU 推理上线状态（2026-12-27）
+### 全模型 GPU 推理实现与上线状态（2026-12-27）
 
-所有已支持 GPU 推理的模型均已接入统一 `ModelRunner`；HTTP 服务与 workbench 在 `GpuPtx` 策略下可直接选择相应 GPU 后端（一次绑定一个模型）：
+仓库已完整包含各模型 GPU 推理实现（设备端算子、KV/SSM 状态、PTX 内核与专用 runner）；具备专用 GPU runner 的模型均通过统一 `ModelRunner` 接入 HTTP 服务与 workbench，在 `GpuPtx` 策略下可直接选择相应 GPU 后端（一次绑定一个模型）。Qwen3.8-0.8B / Qwen3.5-2B 的设备层 GPU 路径由引擎测试 `P1-x` 验收，服务入口为主机 `HostDecoder`；下表如实区分：
 
 | 模型 | GPU 推理路径 | HTTP 服务 / workbench（ModelRunner） |
 | --- | --- | --- |
@@ -863,7 +864,7 @@ bash tools/run_batch_tests.sh \
 
 - **CI**：`.github/workflows/ci.yml` 在 `windows-latest` 上运行：安装 MoonBit、`moon check --target native --deny-warn`、`moon build --target native`、`python tools/check_l42_rules.py`、CPU-only 单测子集（spec/minicpm5/dequant/api/error/table/runtime/sequence/sp/spec_json，共 43 项）以及 CPU sim 端到端示例（检查 `OVERALL: PASS` / `BLOCK OVERALL: PASS`）。
 - **最小可运行示例**：`examples/cpu_sim_smoke.ps1` 与 `examples/cpu_sim_smoke.sh`，无需 GPU 和权重，构建后以 `MOONKUDA_FORCE_SIM=1` 运行 CPU 标量孪生端到端 harness。
-- **Mooncakes**：模块名 `Across2005/moonkuda`，当前已发布版本 **0.1.5**（`moon.mod` 已设置 `description`/`readme`/`repository`/`license = "MIT"`）；发布校验命令 `moon publish --dry-run`。
+- **Mooncakes**：模块名 `Across2005/moonkuda`，当前已发布版本 **0.1.6**（`moon.mod` 已设置 `description`/`readme`/`repository`/`license = "MIT"`）；发布校验命令 `moon publish --dry-run`。
 - **测试覆盖**：CPU-only 测试 43 项（spec/dequant/api/table/runtime/sequence/cli 等）；完整套件 180 项，其中 GPU 测试需要 Windows + NVIDIA 驱动；本机 RTX 5060 Laptop 8GB 上通过。
 
 ## 第三方许可与致谢

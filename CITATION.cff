@@ -8,7 +8,7 @@ authors:
     given-names: Yue
     email: across2005@163.com
     affiliation: "Civil Aviation University of China"
-version: 0.1.5
+version: 0.1.6
 date-released: 2026-12-27
 license: MIT
 repository-code: "https://github.com/Across2005/moonkuda"

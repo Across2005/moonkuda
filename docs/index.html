@@ -169,7 +169,7 @@ body {
 <p>MoonKUDA 是 MoonBit 原生的本地大语言模型推理引擎核心。配置、句柄、算子目录、PTX 装载、decoder block 前向、采样、序列状态机、连续批处理与 KV 账本均由 MoonBit 控制；C 文件仅保留原子 ABI 桥接，包括动态加载 <code>nvcuda.dll</code>、文件读写、目录遍历、loopback socket 与 GGUF 张量按需反量化。GPU 路径通过 <code>nvcuda.dll</code> 做 PTX JIT 并发射 kernel；无 GPU 或驱动不可用时，CPU sim 后端执行同一套 MoonBit 代码。</p>
 <p>权重侧提供两条路径。MKW1 快照用于小模型加载与逐阶段数值对拍；GIDX 直连用于大 MoE 模型，只记录张量在原始 GGUF 中的偏移、维度与 ggml 类型，读取时按专家切片分块反量化，避免为 MoE 生成数十 GB FP32 中间文件。正确性判定采用 MoonKUDA 自洽性契约 C1-C5，不以 llama.cpp 逐层数值对齐为目标。</p>
 <p>仓库地址：GitHub <a href="https://github.com/Across2005/moonkuda">https://github.com/Across2005/moonkuda</a> · GitLink <a href="https://gitlink.org.cn/Across2005/moonkuda">https://gitlink.org.cn/Across2005/moonkuda</a></p>
-<p>当前发布：mooncakes <code>Across2005/moonkuda@0.1.5</code> · CI（windows-latest）绿色 · MIT 许可</p>
+<p>当前发布：mooncakes <code>Across2005/moonkuda@0.1.6</code> · CI（windows-latest）绿色 · MIT 许可</p>
 <h2 id="paper-case-study">📄 论文与案例演示材料 / Paper &amp; Case Study</h2>
 <p>本项目以论文作为完整的案例与演示材料：设计原则、架构、容量账本、L45 优化曲线、全引擎审查结论与边界说明均在论文中系统化呈现，并可回溯到仓库 <code>docs/evidence/</code> 的实测日志。预印本已发布于 Research Square（2026-12-22）：</p>
 <blockquote>
@@ -180,6 +180,7 @@ Yue Zheng — DOI: <a href="https://doi.org/10.21203/rs.3.rs-12206897/v1">10.212
 <li>预印本链接：<a href="https://doi.org/10.21203/rs.3.rs-12206897/v1">https://doi.org/10.21203/rs.3.rs-12206897/v1</a></li>
 <li>论文源文件与 PDF：<code>docs/paper/submission/</code>（<code>main.pdf</code>、<code>main.tex</code>；匿名审稿版 <code>main_anonymous.pdf</code> / <code>main_anonymous.tex</code>），说明见 <a href="https://github.com/Across2005/moonkuda/blob/main/docs/paper/README.md"><code>docs/paper/README.md</code></a>。</li>
 <li>引用信息：<a href="https://github.com/Across2005/moonkuda/blob/main/CITATION.cff"><code>CITATION.cff</code></a>（软件与预印本）。</li>
+<li><strong>版本说明</strong>：论文撰写与投稿所基于的仓库基线为提交 <code>247eb4ee02e7b58a4ae17551e5a77f4304398ea3</code>（2026-12-22，L45 P3c，<code>moon.mod</code> 版本 0.1.0），<strong>早于当前最终版本 0.1.6</strong>。论文中的实测数据与模型状态对应撰写时版本；当前仓库在论文之后继续完成了 L46/L47 等改动（MiniCPM5 Q3_gud-LCO、Qwen4exp QSA 长上下文、GPU 路径服务化），因此两处存在版本差：论文以预印本/投稿版本为准，仓库以最终版本为准。</li>
 </ul>
 <h2 id="translatejs">🌐 多语言支持（感谢 translate.js）</h2>
 <p>感谢 <a href="https://github.com/xnx3/translate">translate.js</a> 作者 <strong>管雷鸣（xnx3）</strong> 对 MoonKUDA 项目的关注与宣传帮助。</p>
@@ -194,7 +195,7 @@ Yue Zheng — DOI: <a href="https://doi.org/10.21203/rs.3.rs-12206897/v1">10.212
 <li><strong>L47：Qwen4exp QSA 长上下文 + 全模型 GPU 推理上线</strong>（证据 <code>docs/evidence/l47-qsa-gpu-service-2026-12-27.log</code>）：</li>
 <li><code>src/qwen4_forward.mbt</code> 实现 QSA k-pool indexer（raw/pooled key cache、mean→RMSNorm→sectioned RoPE、lightning-indexer 头评分、top-2048-cell 池选择 + tail；2048-cell 预算内与 dense causal GQA 等价）；<code>q4full</code> / <code>ModelRunner</code> 解除 <code>pos&lt;4</code> 限制。</li>
 <li><code>ModelRunner</code> 专用 GPU 后端完整接入 HTTP 服务与 workbench：<code>Qwen4Gpu</code>（qwen4exp）、<code>Gemma4Gpu</code>（Gemma4/MedGemma）、<code>MuseGpu</code>、<code>NanbeigeGpu</code>，以及 <code>SigmoidMoe</code> 下的 hy_v3 GPU 与 MiniCPM5 GPU（<code>GpuPtx</code> 策略，失败回退 host）；DSpark 双模型投机对仍以 CLI 运行。</li>
-<li>完整套件 <strong>180/180 PASS</strong>、L42 规则 <strong>119 文件 / 42,346 行 / 0 违规</strong>；CI 绿色；mooncakes 发布 <code>Across2005/moonkuda@0.1.5</code>。</li>
+<li>完整套件 <strong>180/180 PASS</strong>、L42 规则 <strong>119 文件 / 42,346 行 / 0 违规</strong>；CI 绿色；mooncakes 发布 <code>Across2005/moonkuda@0.1.6</code>。</li>
 <li><strong>MiniCPM5-15B-A2.5B 端侧 Q3_gud-LCO 与内置专家预测器已接入</strong>（证据 <code>docs/evidence/l46-minicpm5-q3gud-lco-2026-12-27.log</code>）：</li>
 <li>从 ModelScope 拉取 <code>OpenBMB/MiniCPM5-15B-A2.5B-Q3_gud-LCO-GGUF</code>（Q3_gud 6.82 GB + 专家预测器 safetensors）；新增 Q3_K 单/dual/scaled_add PTX kernel、CPU oracle 与 LCO expert-major packed 布局读取（<code>stride=1,351,680 = 3×450,560 B</code>）；<code>q3k_test</code> 对拍 maxrel=0。</li>
 <li>接入文件内专家预测器（<code>ffn_gate_inp_pred</code> / <code>_pred_prev</code>）：按 <code>sigmoid(W_pred·ffn_norm[b-1](t) + W_prev·ffn_norm[b](t-1)) + exp_probs_b[b]</code> 预测下一层 top-16 并跨层预取；实测预测与真实路由重叠 <strong>85.61%</strong>，只影响预取，输出逐 token 不变。</li>
@@ -287,8 +288,8 @@ Yue Zheng — DOI: <a href="https://doi.org/10.21203/rs.3.rs-12206897/v1">10.212
 </tbody>
 </table>
 <p>更细的模型尺寸与每 token 活跃字节见 <code>docs/runtime-model-sizes.md</code>；完整测试计数与证据见下方「验收」与 <code>docs/evidence/</code>。</p>
-<h3 id="gpu-2026-12-27">全模型 GPU 推理上线状态（2026-12-27）</h3>
-<p>所有已支持 GPU 推理的模型均已接入统一 <code>ModelRunner</code>；HTTP 服务与 workbench 在 <code>GpuPtx</code> 策略下可直接选择相应 GPU 后端（一次绑定一个模型）：</p>
+<h3 id="gpu-2026-12-27">全模型 GPU 推理实现与上线状态（2026-12-27）</h3>
+<p>仓库已完整包含各模型 GPU 推理实现（设备端算子、KV/SSM 状态、PTX 内核与专用 runner）；具备专用 GPU runner 的模型均通过统一 <code>ModelRunner</code> 接入 HTTP 服务与 workbench，在 <code>GpuPtx</code> 策略下可直接选择相应 GPU 后端（一次绑定一个模型）。Qwen3.8-0.8B / Qwen3.5-2B 的设备层 GPU 路径由引擎测试 <code>P1-x</code> 验收，服务入口为主机 <code>HostDecoder</code>；下表如实区分：</p>
 <table>
 <thead>
 <tr>
@@ -1834,7 +1835,7 @@ debug 约 0.145 tok/s），与引擎测试中的纯 GPU 设备层循环（native
 <ul>
 <li><strong>CI</strong>：<code>.github/workflows/ci.yml</code> 在 <code>windows-latest</code> 上运行：安装 MoonBit、<code>moon check --target native --deny-warn</code>、<code>moon build --target native</code>、<code>python tools/check_l42_rules.py</code>、CPU-only 单测子集（spec/minicpm5/dequant/api/error/table/runtime/sequence/sp/spec_json，共 43 项）以及 CPU sim 端到端示例（检查 <code>OVERALL: PASS</code> / <code>BLOCK OVERALL: PASS</code>）。</li>
 <li><strong>最小可运行示例</strong>：<code>examples/cpu_sim_smoke.ps1</code> 与 <code>examples/cpu_sim_smoke.sh</code>，无需 GPU 和权重，构建后以 <code>MOONKUDA_FORCE_SIM=1</code> 运行 CPU 标量孪生端到端 harness。</li>
-<li><strong>Mooncakes</strong>：模块名 <code>Across2005/moonkuda</code>，当前已发布版本 <strong>0.1.5</strong>（<code>moon.mod</code> 已设置 <code>description</code>/<code>readme</code>/<code>repository</code>/<code>license = "MIT"</code>）；发布校验命令 <code>moon publish --dry-run</code>。</li>
+<li><strong>Mooncakes</strong>：模块名 <code>Across2005/moonkuda</code>，当前已发布版本 <strong>0.1.6</strong>（<code>moon.mod</code> 已设置 <code>description</code>/<code>readme</code>/<code>repository</code>/<code>license = "MIT"</code>）；发布校验命令 <code>moon publish --dry-run</code>。</li>
 <li><strong>测试覆盖</strong>：CPU-only 测试 43 项（spec/dequant/api/table/runtime/sequence/cli 等）；完整套件 180 项，其中 GPU 测试需要 Windows + NVIDIA 驱动；本机 RTX 5060 Laptop 8GB 上通过。</li>
 </ul>
 <h2 id="_21">第三方许可与致谢</h2>

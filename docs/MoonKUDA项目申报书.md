@@ -55,7 +55,7 @@
 - 当前版本未包含：qwen4exp/hy-mt3 批量 prefill/FlashAttention、其余模型设备侧 PagedAttention、CUDA Graph、更多模型权重导出/量化。
 - GPU 推理上线：Qwen4Gpu、Gemma4Gpu、MuseGpu、NanbeigeGpu 与 SigmoidMoe（hy_v3 GPU / `GpuPtx` 下 MiniCPM5 GPU）均通过 `ModelRunner` 暴露给 HTTP `serve` 与 workbench；DSpark 双模型投机对（`m5dspark`/`m5dsparkgpu`）仍以 CLI 运行。
 - 当前边界：HTTP `serve` 通过 ModelRunner 提供 service-ready 的 HostDecoder/SigmoidMoe/Qwen4Gpu/Gemma4Gpu/MuseGpu/NanbeigeGpu 路径（`GpuPtx` 下 MiniCPM5 走 GPU target）；DSpark 双模型投机路径以 CLI 为准；Qwen3.8-0.8B / Qwen3.5-2B 的 GPU 推理实现已完整入库并由引擎测试 `P1-x` 验收，服务入口为主机 `HostDecoder`。
-- 版本说明：论文撰写与投稿所基于的仓库基线为提交 `247eb4ee02e7b58a4ae17551e5a77f4304398ea3`（2026-12-22，L45 P3c，`moon.mod` 0.1.0），早于当前最终版本 `0.1.6`；论文中的实测数据对应撰写时版本，仓库当前内容对应最终版本。
+- 版本说明：论文撰写与投稿所基于的仓库基线为提交 `247eb4ee02e7b58a4ae17551e5a77f4304398ea3`（2026-12-22，L45 P3c，`moon.mod` 0.1.0），早于当前最终版本 `0.1.7`；论文中的实测数据对应撰写时版本，仓库当前内容对应最终版本。
 
 质量门禁：`moon check --target native --deny-warn`、`moon build --target native`、`moon test --target native --no-parallelize` **180/180**、`tools/check_l42_rules.py` **PASS（119 源文件 / 42,346 行，0 违规）**；全引擎审查证据 `docs/evidence/l45-p5-engine-audit-2026-12-24.log` 与 `docs/evidence/l45-p5-engine-audit-followup-2026-12-24.log`。
 

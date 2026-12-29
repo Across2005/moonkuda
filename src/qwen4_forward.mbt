@@ -1,10 +1,12 @@
 ///| L37: qwen4exp (Qwen4-35B-A3B) host FP32 forward baseline.
+const Q4_INDEXER_TOP_K : Int = 2048
 ///|
 ///| Reads quantized weights directly from GGUF (shard1 via GIDX, shard2 PLE
 ///| table via row slices); no FP32 tensor materialization. Covers trunk layers
 ///| 0..39 (blk.40 nextn MTP is excluded), HC wide residual, layer-1 PLE,
-///| 30 SSM layers, 10 full-attention layers (dense QSA tail window pos<kpool),
-///| softmax top-8 + shared MoE, final output_hc mixer and output.weight head.
+///| 30 SSM layers, 10 full-attention QSA layers (dense path while all pools fit
+///| the top-k budget, k-pool indexer selection beyond it), softmax top-8 +
+///| shared MoE, final output_hc mixer and output.weight head.
 
 struct Q4PleTable {
   path : String
@@ -19,6 +21,7 @@ pub struct Q4Forward {
   trunk_layers : Int
   attn_layers : Array[Bool]
   kpool : Int
+  indexer_dim : Int
   batch : Bool
   aux : Bool
   policy : ExecPolicy
@@ -33,6 +36,8 @@ pub struct Q4State {
   delta_gpu : Bool
   mut ple_hist : Array[Float]
   prev_tokens : Array[Int]
+  idx_k : Array[Array[Float]]
+  idx_pool : Array[Array[Float]]
   mut pos : Int
   ctx_cap : Int
 }
@@ -1603,6 +1608,17 @@ pub fn q4_forward_build_with_policy(gidx_path : String, ctx_cap : Int,
     }
     attn_layers.push(has_attn)
   }
+  let mut indexer_dim = 0
+  for i in 0..<trunk {
+    if attn_layers[i] && indexer_dim == 0 {
+      let pre = "blk." + i.to_string() + "."
+      match lazy_tensor_meta(snap, pre + "indexer.k_norm.weight") {
+        Some(t) =>
+          if t.dims.length() > 0 { indexer_dim = t.dims[0] }
+        None => ()
+      }
+    }
+  }
   let ple = if snap.ple_layer >= 0 {
     match q4_ple_table_for(snap) {
       Some(t) => Some(t)
@@ -1620,6 +1636,7 @@ pub fn q4_forward_build_with_policy(gidx_path : String, ctx_cap : Int,
     trunk_layers: trunk,
     attn_layers,
     kpool: 4,
+    indexer_dim,
     batch: policy.batch,
     aux: policy.aux,
     policy,
@@ -1671,6 +1688,9 @@ pub fn q4_state_new(f : Q4Forward, ctx_cap : Int) -> Q4State {
   let v_cache : Array[Array[Float]] = []
   let ssm : Array[SsmState?] = []
   let delta_dev : Array[UInt64] = []
+  let idx_k : Array[Array[Float]] = []
+  let idx_pool : Array[Array[Float]] = []
+  let max_pools = ctx_cap / f.kpool + 2
   // L39 T4: device-resident delta state when the GPU delta kernel is loaded
   // and the geometry matches its transposed [head][i][j] layout.
   let delta_gpu_geom = if !f.policy.delta_gpu {
@@ -1695,11 +1715,20 @@ pub fn q4_state_new(f : Q4Forward, ctx_cap : Int) -> Q4State {
     if f.attn_layers[i] {
       k_cache.push(Array::make(ctx_cap * nkv * hd, (0.0 : Float)))
       v_cache.push(Array::make(ctx_cap * nkv * hd, (0.0 : Float)))
+      if f.indexer_dim > 0 {
+        idx_k.push(Array::make(ctx_cap * f.indexer_dim, (0.0 : Float)))
+        idx_pool.push(Array::make(max_pools * f.indexer_dim, (0.0 : Float)))
+      } else {
+        idx_k.push([])
+        idx_pool.push([])
+      }
       ssm.push(None)
       delta_dev.push(0UL)
     } else {
       k_cache.push([])
       v_cache.push([])
+      idx_k.push([])
+      idx_pool.push([])
       ssm.push(Some(SsmState::new(i, conv_dim, snap.ssm_conv, snap.ssm_dt_rank, snap.ssm_state)))
       let mut dev = 0UL
       if delta_gpu {
@@ -1732,7 +1761,8 @@ pub fn q4_state_new(f : Q4Forward, ctx_cap : Int) -> Q4State {
   }
   let n_prev = if snap.ple_layer >= 0 && snap.ple_ngram > 1 { snap.ple_ngram - 1 } else { 0 }
   let prev = Array::make(n_prev, -1)
-  { k_cache, v_cache, ssm, delta_dev, delta_gpu, ple_hist, prev_tokens: prev, pos: 0, ctx_cap }
+  { k_cache, v_cache, ssm, delta_dev, delta_gpu, ple_hist, prev_tokens: prev,
+    idx_k, idx_pool, pos: 0, ctx_cap }
 }
 
 ///| Release the device-resident delta states owned by `st` (idempotent).
@@ -2194,7 +2224,7 @@ fn q4_ssm_step(f : Q4Forward, st : Q4State, layer : Int,
   q4_gemv(f.gpu, snap, pre + "ssm_out.weight", 0, dim, gated)
 }
 
-// ---- full attention (dense QSA-tail window for pos < kpool) ----
+// ---- full attention (QSA k-pool indexer + top-k selection) ----
 
 fn q4_rope_heads(v : Array[Float], n_heads : Int, head_dim : Int, pos : Int,
                  sections : Array[Int], freq_base : Float) -> Unit {
@@ -2204,6 +2234,154 @@ fn q4_rope_heads(v : Array[Float], n_heads : Int, head_dim : Int, pos : Int,
     rope_sectioned_apply(seg, [pos, pos, pos, 0], sections, freq_base)
     for d in 0..<head_dim { v[h * head_dim + d] = seg[d] }
   }
+}
+
+///| QSA k-pool indexer: cache the raw indexer key for `pos` and refresh the
+///| pooled key of a completed kpool block (mean -> RMSNorm -> sectioned RoPE
+///| at the block's first member position).
+fn q4_indexer_cache_step(f : Q4Forward, st : Q4State, layer : Int, pre : String,
+                         x : Array[Float], pos : Int) -> Bool {
+  if f.indexer_dim <= 0 { return true }
+  let snap = f.snap
+  let idx_dim = f.indexer_dim
+  let raw = match q4_gemv(f.gpu, snap, pre + "indexer.k_proj.weight", 0, idx_dim, x) {
+    Some(v) => v
+    None => return false
+  }
+  let ik = st.idx_k[layer]
+  if ik.length() < (pos + 1) * idx_dim { return false }
+  for d in 0..<idx_dim { ik[pos * idx_dim + d] = raw[d] }
+  let kpool = f.kpool
+  if kpool <= 1 { return true }
+  if (pos + 1) % kpool == 0 {
+    let pool_idx = pos / kpool
+    let ip = st.idx_pool[layer]
+    if (pool_idx + 1) * idx_dim > ip.length() { return false }
+    let mean = Array::make(idx_dim, (0.0 : Float))
+    let base = (pos + 1 - kpool) * idx_dim
+    for k in 0..<kpool {
+      for d in 0..<idx_dim {
+        mean[d] = mean[d] + ik[base + k * idx_dim + d]
+      }
+    }
+    let inv = Float::from_int(1) / Float::from_int(kpool)
+    for d in 0..<idx_dim { mean[d] = mean[d] * inv }
+    let knw = match lazy_tensor(snap, pre + "indexer.k_norm.weight") {
+      Some(w) => w
+      None => return false
+    }
+    let pooled = match q4_vec_rmsnorm(mean, knw, snap.eps) {
+      Some(v) => v
+      None => return false
+    }
+    let first_pos = pool_idx * kpool
+    rope_sectioned_apply(pooled, [first_pos, first_pos, first_pos, 0],
+                         snap.rope_sections, snap.rope_freq_base)
+    for d in 0..<idx_dim {
+      ip[pool_idx * idx_dim + d] = pooled[d]
+    }
+  }
+  true
+}
+
+///| QSA pool selection for long contexts: score each completed kpool block
+///| with the lightning-indexer head sum and keep the top indexer_top_k cells
+///| plus the incomplete tail cells.
+fn q4_qsa_select_positions(f : Q4Forward, st : Q4State, layer : Int,
+                           pre : String, x : Array[Float], pos : Int)
+                           -> Array[Int]? {
+  let snap = f.snap
+  let idx_dim = f.indexer_dim
+  let idx_h = snap.indexer_heads
+  if idx_dim <= 0 || idx_h <= 0 { return None }
+  let qflat = match q4_gemv(f.gpu, snap, pre + "indexer.q_proj.weight", 0,
+                            idx_h * idx_dim, x) {
+    Some(v) => v
+    None => return None
+  }
+  let qnw = match lazy_tensor(snap, pre + "indexer.q_norm.weight") {
+    Some(w) => w
+    None => return None
+  }
+  let q_idx = Array::make(idx_h * idx_dim, (0.0 : Float))
+  for h in 0..<idx_h {
+    let seg = Array::make(idx_dim, (0.0 : Float))
+    for d in 0..<idx_dim { seg[d] = qflat[h * idx_dim + d] }
+    let normed = match q4_vec_rmsnorm(seg, qnw, snap.eps) {
+      Some(v) => v
+      None => return None
+    }
+    rope_sectioned_apply(normed, [pos, pos, pos, 0],
+                         snap.rope_sections, snap.rope_freq_base)
+    for d in 0..<idx_dim { q_idx[h * idx_dim + d] = normed[d] }
+  }
+  let n_pool = (pos + 1) / f.kpool
+  if n_pool <= 0 { return None }
+  let ip = st.idx_pool[layer]
+  if n_pool * idx_dim > ip.length() { return None }
+  let inv_sqrt = Float::from_int(1) /
+    @math.powf(Float::from_int(idx_dim), (0.5 : Float))
+  let scores = Array::make(n_pool, (0.0 : Float))
+  for p in 0..<n_pool {
+    let base = p * idx_dim
+    let mut total : Float = 0.0
+    for h in 0..<idx_h {
+      let mut dot : Float = 0.0
+      for d in 0..<idx_dim {
+        dot = dot + q_idx[h * idx_dim + d] * ip[base + d]
+      }
+      if dot > (0.0 : Float) { total = total + dot }
+    }
+    scores[p] = total * inv_sqrt
+  }
+  let order = Array::make(n_pool, 0)
+  for i in 0..<n_pool { order[i] = i }
+  order.sort_by((a, b) => {
+    let sa = scores[a]
+    let sb = scores[b]
+    if sa > sb { -1 } else if sa < sb { 1 }
+    else if a < b { -1 } else if a > b { 1 } else { 0 }
+  })
+  let top_cap = Q4_INDEXER_TOP_K / f.kpool
+  let top_pools = if n_pool < top_cap { n_pool } else { top_cap }
+  let positions : Array[Int] = []
+  for j in 0..<top_pools {
+    let pi = order[j]
+    for k in 0..<f.kpool { positions.push(pi * f.kpool + k) }
+  }
+  let n_tail = (pos + 1) % f.kpool
+  for k in 0..<n_tail { positions.push(pos - n_tail + 1 + k) }
+  Some(positions)
+}
+
+fn q4_attn_apply(q : Array[Float], gate : Array[Float], kc : Array[Float],
+                 vc : Array[Float], positions : Array[Int],
+                 hd : Int, nh : Int, nkv : Int, kvdim : Int) -> Array[Float] {
+  let qdim = nh * hd
+  let scale = Float::from_int(1) / @math.powf(Float::from_int(hd), (0.5 : Float))
+  let attn = Array::make(qdim, (0.0 : Float))
+  let heads_per_kv = nh / nkv
+  for h in 0..<nh {
+    let kh = h / heads_per_kv
+    let scores = Array::make(positions.length(), (0.0 : Float))
+    for idx in 0..<positions.length() {
+      let t = positions[idx]
+      let mut acc : Float = 0.0
+      for d in 0..<hd {
+        acc = acc + q[h * hd + d] * kc[t * kvdim + kh * hd + d]
+      }
+      scores[idx] = acc * scale
+    }
+    let probs = q4_softmax(scores)
+    for d in 0..<hd {
+      let mut acc : Float = 0.0
+      for idx in 0..<positions.length() {
+        acc = acc + probs[idx] * vc[positions[idx] * kvdim + kh * hd + d]
+      }
+      attn[h * hd + d] = acc * sigmoid(gate[h * hd + d])
+    }
+  }
+  attn
 }
 
 fn q4_attention_step(f : Q4Forward, st : Q4State, layer : Int,
@@ -2218,7 +2396,6 @@ fn q4_attention_step(f : Q4Forward, st : Q4State, layer : Int,
   let kvdim = nkv * hd
   let pos = st.pos
   if pos >= st.ctx_cap { return None }
-  if pos >= f.kpool { return None }
   let qfull = match q4_gemv(f.gpu, snap, pre + "attn_q.weight", 0, 2 * qdim, x) {
     Some(v) => v
     None => return None
@@ -2270,28 +2447,24 @@ fn q4_attention_step(f : Q4Forward, st : Q4State, layer : Int,
       vc[pos * kvdim + h * hd + d] = v[h * hd + d]
     }
   }
-  let scale = Float::from_int(1) / @math.powf(Float::from_int(hd), (0.5 : Float))
-  let attn = Array::make(qdim, (0.0 : Float))
-  let heads_per_kv = nh / nkv
-  for h in 0..<nh {
-    let kh = h / heads_per_kv
-    let scores = Array::make(pos + 1, (0.0 : Float))
-    for t in 0..=pos {
-      let mut acc : Float = 0.0
-      for d in 0..<hd {
-        acc = acc + q[h * hd + d] * kc[t * kvdim + kh * hd + d]
-      }
-      scores[t] = acc * scale
-    }
-    let probs = q4_softmax(scores)
-    for d in 0..<hd {
-      let mut acc : Float = 0.0
-      for t in 0..=pos {
-        acc = acc + probs[t] * vc[t * kvdim + kh * hd + d]
-      }
-      attn[h * hd + d] = acc * sigmoid(gate[h * hd + d])
-    }
+  let has_idx = f.indexer_dim > 0 &&
+    lazy_tensor_meta(snap, pre + "indexer.k_proj.weight") is Some(_) &&
+    lazy_tensor_meta(snap, pre + "indexer.q_proj.weight") is Some(_)
+  if has_idx {
+    if !q4_indexer_cache_step(f, st, layer, pre, x, pos) { return None }
   }
+  let positions : Array[Int] = if has_idx &&
+    (pos + 1) / f.kpool > Q4_INDEXER_TOP_K / f.kpool {
+    match q4_qsa_select_positions(f, st, layer, pre, x, pos) {
+      Some(v) => v
+      None => return None
+    }
+  } else {
+    let dense = Array::make(pos + 1, 0)
+    for i in 0..<(pos + 1) { dense[i] = i }
+    dense
+  }
+  let attn = q4_attn_apply(q, gate, kc, vc, positions, hd, nh, nkv, kvdim)
   q4_gemv(f.gpu, snap, pre + "attn_output.weight", 0, dim, attn)
 }
 
@@ -2509,10 +2682,6 @@ pub fn q4_forward_token(f : Q4Forward, st : Q4State, tok : Int)
   let dim = snap.dim
   let hc = snap.hc_count
   if st.pos >= st.ctx_cap { return Err("Q4: context cap exceeded") }
-  // Initial dense QSA-tail slice supports pos < kpool only.
-  if st.pos >= f.kpool {
-    return Err("Q4: QSA indexer long-context forward not implemented (pos>=4)")
-  }
   if tok < 0 || tok >= snap.vocab { return Err("Q4: token out of range") }
   let te = match lazy_tensor_meta(snap, "token_embd.weight") {
     Some(t) => t

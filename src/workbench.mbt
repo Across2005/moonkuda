@@ -649,21 +649,39 @@ pub fn wb_connect_generate(path : String, preps : Array[Prep], models : Array[Mo
     }
     Some(p) => {
       if p.gidx.length() > 0 {
-        let report = wb_gidx_report(p.gidx)
-        if report.capability == "unloadable" {
-          wb_result("generate", "FAIL", @ffi.moonku_time_ms() - t0, "cannot load GIDX " + p.gidx)
-        } else if report.verdict == "ready" {
-          let toks = hyv3_top_tokens(p.gidx, 1, 4)
-          if toks.length() == 0 {
-            wb_result("generate", "FAIL", @ffi.moonku_time_ms() - t0,
-              "feature-compatible GIDX forward produced no token")
-          } else {
-            wb_result("generate", "PASS", @ffi.moonku_time_ms() - t0,
-              "tree=" + report.tree_path + " tokens=" + wb_int_array_str(toks))
-          }
-        } else {
-          wb_result("generate", "UNIMPLEMENTED", @ffi.moonku_time_ms() - t0,
-            wb_missing_detail(report.missing_nodes))
+        match weight_store_new(p.gidx) {
+          None =>
+            wb_result("generate", "FAIL", @ffi.moonku_time_ms() - t0, "cannot load GIDX " + p.gidx)
+          Some(store) =>
+            match build_model_spec(store.snapshot()) {
+              Err(_) =>
+                wb_result("generate", "FAIL", @ffi.moonku_time_ms() - t0, "spec build failed for " + p.gidx)
+              Ok(spec) => {
+                let report = wb_gidx_report(p.gidx)
+                let runner = model_runner_new(store, spec, exec_policy_from_env(), 8)
+                if !runner.service_ready() {
+                  runner.free()
+                  wb_result("generate", "UNIMPLEMENTED", @ffi.moonku_time_ms() - t0,
+                    wb_missing_detail(report.missing_nodes))
+                } else {
+                  let res = runner.generate_greedy([1], 1)
+                  runner.free()
+                  match res {
+                    Ok(toks) =>
+                      if toks.length() > 0 {
+                        wb_result("generate", "PASS", @ffi.moonku_time_ms() - t0,
+                          "tree=" + report.tree_path + " tokens=" + wb_int_array_str(toks))
+                      } else {
+                        wb_result("generate", "FAIL", @ffi.moonku_time_ms() - t0,
+                          "runner produced no token")
+                      }
+                    Err(e) =>
+                      wb_result("generate", "FAIL", @ffi.moonku_time_ms() - t0,
+                        "runner error: " + e)
+                  }
+                }
+              }
+            }
         }
       } else if p.snapshot.length() > 0 {
         wb_generate_snapshot(path, models, t0)
@@ -839,12 +857,8 @@ test "L42 workbench: spec report lists missing nodes and ready feature match" {
               " verdict=" + report.verdict +
               " missing=" + @debug.to_string(report.missing_nodes))
       assert_eq(report.tree_path, "decoder/uniform/moe/gemma4")
-      assert_eq(report.verdict, "forward-pending")
-      let mut has_router = false
-      for n in report.missing_nodes {
-        if n == "forward:ffn/router=softmax" { has_router = true }
-      }
-      assert_eq(has_router, true)
+      assert_eq(report.verdict, "ready")
+      assert_eq(report.missing_nodes.length(), 0)
     }
     None => ()
   }

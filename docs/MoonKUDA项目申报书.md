@@ -26,11 +26,11 @@
 
 **设备能力实测基准。** 设备内拷贝带宽 147.4 GB/s（128 MiB）/ 137.9 GB/s（512 MiB），pinned 主机到设备 26.4 GB/s（CUDA event 计时）；native debug 下 qwen35 0.8B 设备层循环测试 `P1-9b PERF` 实测约 60 tok/s。
 
-**已落地的 GPU 路径。** qwen35/qwen08b 设备层循环与生成、hy_v3 30B 主机/GPU（`hy_forward_build` + `hy_generate_dev`）、qwen4exp GPU 加速前向（融合 GEMV + 异步切片预取 + SSM delta 设备状态，当前短窗口 `pos<4`）、Gemma4/MedGemma 批处理 prefill + FlashAttention + paged KV、MiniCPM5/DSpark GPU 投机解码、Nanbeige Q8_0 GPU looped（层常驻 + NVMe 预取）、Muse-Glimmer 1.5 30B 52 层 GPU 路径（chunk=32 批处理 prefill）。实测与演进见 `README.md`、`docs/runtime-model-sizes.md` 与 `docs/evidence/l37-*.log`–`l45-*.log`。
+**已落地的 GPU 路径。** qwen35/qwen08b 设备层循环与生成、hy_v3 30B 主机/GPU（`hy_forward_build` + `hy_generate_dev`）、qwen4exp GPU 加速前向（融合 GEMV + 异步切片预取 + SSM delta 设备状态，已实现 QSA k-pool indexer 长上下文）、Gemma4/MedGemma 批处理 prefill + FlashAttention + paged KV、MiniCPM5/DSpark GPU 投机解码、Nanbeige Q8_0 GPU looped（层常驻 + NVMe 预取）、Muse-Glimmer 1.5 30B 52 层 GPU 路径（chunk=32 批处理 prefill）。实测与演进见 `README.md`、`docs/runtime-model-sizes.md` 与 `docs/evidence/l37-*.log`–`l45-*.log`。
 
 ## 引擎实现
 
-### 引擎核心（MoonBit，118 个非测试源文件，41,319 行；`tools/check_l42_rules.py` 口径）
+### 引擎核心（MoonBit，119 个非测试源文件，42,346 行；`tools/check_l42_rules.py` 口径）
 
 | 组件 | 实现内容 |
 |---|---|
@@ -51,11 +51,11 @@
 
 ## 当前状态与后续工作
 
-- 已完成：架构描述驱动的引擎骨架、边界安全 GGUF/MKT1/GIDX 解析、分层驻留器与 WeightPlane、设备端状态、基础/量化融合/批处理/FlashAttention/paged KV PTX kernel 及对拍、带宽基准；qwen35/qwen08b 设备层循环与生成、hy_v3 30B 主机/GPU 前向、qwen4exp GPU 加速前向（短窗口 `pos<4`）、Gemma4/MedGemma 批处理 prefill + FlashAttention + paged KV、MiniCPM5/DSpark GPU 投机解码、Nanbeige Q8_0 GPU looped、Muse-Glimmer 1.5 30B GPU 路径（含 chunk=32 批处理 prefill）。
-- 后续：qwen4exp QSA 长上下文 indexer（`pos>=4`）与服务接线、qwen4exp/hy-mt3 批量 prefill/FlashAttention、其余模型设备侧 PagedAttention、CUDA Graph、更多模型权重导出/量化与 HTTP/workbench 接入。
-- 当前边界：专用 GPU CLI 路径（`m5gpu`/`m5dsparkgpu`/`g4gpu`/`muse`/`nbgpu`/`q4full` 等）以 CLI/引擎测试验收；HTTP `serve` 通过 ModelRunner 提供 service-ready 的 HostDecoder/SigmoidMoe 宿主路径，`Qwen4Gpu`（qwen4exp）`service_ready=false`。
+- 已完成：架构描述驱动的引擎骨架、边界安全 GGUF/MKT1/GIDX 解析、分层驻留器与 WeightPlane、设备端状态、基础/量化融合/批处理/FlashAttention/paged KV PTX kernel 及对拍、带宽基准；qwen35/qwen08b 设备层循环与生成、hy_v3 30B 主机/GPU 前向、qwen4exp GPU 加速前向（QSA k-pool indexer 长上下文（dense 预算 + top-k 池选择 + tail））、Gemma4/MedGemma 批处理 prefill + FlashAttention + paged KV、MiniCPM5/DSpark GPU 投机解码、Nanbeige Q8_0 GPU looped、Muse-Glimmer 1.5 30B GPU 路径（含 chunk=32 批处理 prefill）；专用 GPU 路径已接入 ModelRunner 的 HTTP 服务与 workbench（`Qwen4Gpu`/`Gemma4Gpu`/`MuseGpu`/`NanbeigeGpu` 与 `GpuPtx` 下 MiniCPM5 GPU）。
+- 后续：qwen4exp/hy-mt3 批量 prefill/FlashAttention、其余模型设备侧 PagedAttention、CUDA Graph、更多模型权重导出/量化，以及 DSpark 双模型投机对的服务化接入（当前以 CLI `m5dspark`/`m5dsparkgpu` 验收）。
+- 当前边界：HTTP `serve` 通过 ModelRunner 提供 service-ready 的 HostDecoder/SigmoidMoe/Qwen4Gpu/Gemma4Gpu/MuseGpu/NanbeigeGpu 路径（`GpuPtx` 下 MiniCPM5 走 GPU target）；DSpark 双模型投机路径以 CLI 为准。
 
-质量门禁：`moon check --target native --deny-warn`、`moon build --target native`、`moon test --target native --no-parallelize` **176/176**、`tools/check_l42_rules.py` **PASS（118 源文件 / 41,319 行，0 违规）**；全引擎审查证据 `docs/evidence/l45-p5-engine-audit-2026-12-24.log` 与 `docs/evidence/l45-p5-engine-audit-followup-2026-12-24.log`。
+质量门禁：`moon check --target native --deny-warn`、`moon build --target native`、`moon test --target native --no-parallelize` **180/180**、`tools/check_l42_rules.py` **PASS（119 源文件 / 42,346 行，0 违规）**；全引擎审查证据 `docs/evidence/l45-p5-engine-audit-2026-12-24.log` 与 `docs/evidence/l45-p5-engine-audit-followup-2026-12-24.log`。
 
 ## 使用方式与补充材料
 

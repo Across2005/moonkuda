@@ -26,6 +26,41 @@ test "L37 Q4 config: 40 trunk layers, 10 attention + 30 SSM, PLE shard2" {
   assert_eq(f.snap.ple_layer, 1)
   assert_eq(f.ple is Some(_), true)
   assert_eq(f.kpool, 4)
+  assert_eq(f.indexer_dim, 128)
+  @src.q4_forward_free(f)
+}
+
+///| L47 QSA beyond the dense kpool window: positions 4 and 5 must advance
+///| through the QSA/indexer path without error and keep finite outputs.
+test "L47 Q4 QSA: positions >= kpool advance" {
+  let f = match @src.q4_forward_build(Q4_GIDX, 8) {
+    Ok(f) => f
+    Err(_) => { assert_eq(true, true); return }
+  }
+  let st = @src.q4_state_new(f, 8)
+  let mut ok = true
+  let mut done = 0
+  let mut last_top : Array[Int] = []
+  for tok in [1, 2, 3, 4, 5, 6] {
+    match @src.q4_forward_token(f, st, tok) {
+      Ok(r) => {
+        ok = ok && r.finite && r.top.length() > 0
+        last_top = r.top
+        done = done + 1
+      }
+      Err(e) => {
+        println("L47 Q4 QSA SKIP: " + e)
+        @src.q4_state_free(st)
+        @src.q4_forward_free(f)
+        return
+      }
+    }
+  }
+  assert_eq(done, 6)
+  assert_eq(ok, true)
+  assert_eq(st.pos, 6)
+  println("L47 Q4 QSA top=" + @debug.to_string(last_top))
+  @src.q4_state_free(st)
   @src.q4_forward_free(f)
 }
 

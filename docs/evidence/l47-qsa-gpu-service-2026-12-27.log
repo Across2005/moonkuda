@@ -1,0 +1,55 @@
+MoonKUDA L47 — Qwen4exp QSA long-context indexer + GPU paths in service/workbench
+Date: 2026-12-27
+Scope: project body only; docs/paper untouched.
+
+Implemented:
+- src/qwen4_forward.mbt:
+  - Q4State now carries per-attention-layer raw indexer key cache (idx_k) and
+    pooled key cache (idx_pool); Q4Forward resolves indexer_dim (128) from
+    blk.N.indexer.k_norm.weight.
+  - Removed the pos < kpool(4) guard in q4_attention_step/q4_forward_token and
+    the ModelRunner q4 length guard.
+  - q4_indexer_cache_step: indexer.k_proj raw key per position; on every
+    completed kpool block computes mean(raw keys) -> RMSNorm(k_norm) ->
+    sectioned RoPE at the block's first position.
+  - q4_qsa_select_positions: indexer.q_proj + per-head q_norm + sectioned RoPE
+    at the current position; lightning-indexer score = sum_h ReLU(q_h·k_pool)
+    / sqrt(indexer_dim); top indexer_top_k/kpool = 512 pools (2048 cells) plus
+    incomplete tail cells. For complete_pools <= 512 all visible pools are
+    selected, so the dense causal GQA path is mathematically equivalent to QSA.
+  - q4_attn_apply shared attention helper for dense and selected positions.
+- src/model_runner.mbt:
+  - RunnerBackendKind adds Gemma4Gpu, MuseGpu, NanbeigeGpu (plus existing
+    HostDecoder/SigmoidMoe/Qwen4Gpu/Unsupported).
+  - Qwen4Gpu/MiniCPM5-GPU/Gemma4/Muse/Nanbeige generation wired through
+    service_ready backend set; cached device contexts freed in ModelRunner::free.
+  - MiniCPM5 GPU path selected under GpuPtx with host fallback; Nanbeige GPU
+    selected for GIDX + GpuPtx, host policy keeps HostDecoder.
+  - Qwen4Gpu service_ready=true and long-context guard removed.
+- src/spec_capability.mbt: dedicated GPU feature combinations report no
+  missing forward nodes (gemma4, muse, nanbeige, qwen4).
+- src/workbench.mbt: GIDX connectivity generate uses ModelRunner instead of
+  hyv3_top_tokens; gemma4/nanbeige/qwen4 capability no longer forward-pending.
+
+Verification (this host, 2026-12-27):
+- moon check --target native --deny-warn: PASS (0 errors; one pre-existing
+  main-package blackbox-test notice)
+- moon build --target native: PASS
+- moon test --target native --no-parallelize: Total tests: 180, passed: 180,
+  failed: 0 (2 F:-drive-only block tests SKIP as before)
+- L47 Q4 QSA test (positions 0..5 on local qwen4exp 35B GIDX):
+  L47 Q4 QSA top=[6, 2, 10, 1, 76, 67, 82, 16, 69, 81]
+- L43 ModelRunner tests: gemma4 -> gemma4_gpu service_ready=true;
+  nanbeige tiny Q8_0 -> nanbeige_gpu tokens=[17,31]; qwen4exp ->
+  qwen4_gpu service_ready=true tokens=[1]
+- L42 workbench: gemma4 verdict=ready missing=[]; hy_v3 ready
+- tools/check_l42_rules.py: PASS (119 source files / 42,346 lines,
+  field-guard files=12, violations=0)
+- CPU-only CI subset: 43/43 PASS; CPU sim smoke: OVERALL: PASS /
+  BLOCK OVERALL: PASS
+
+Not in this stage (still explicitly listed as follow-up):
+- qwen4exp / hy-mt3 batch prefill + FlashAttention (requires new batch GEMV /
+  FlashAttention kernels and batched MoE routing/orchestration)
+- device-side PagedAttention for remaining models, CUDA Graph, DSpark
+  dual-model service wiring.

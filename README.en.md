@@ -10,7 +10,7 @@ Weights have two paths. MKW1 snapshots cover small-model loading and per-stage n
 
 Repository: GitHub <https://github.com/Across2005/moonkuda> · GitLink <https://gitlink.org.cn/Across2005/moonkuda>
 
-Current release: mooncakes `Across2005/moonkuda@0.1.3` · CI (windows-latest) green · MIT license
+Current release: mooncakes `Across2005/moonkuda@0.1.4` · CI (windows-latest) green · MIT license
 
 ## Paper and case study
 
@@ -27,6 +27,7 @@ This English file is the English overview of the repository. The [Chinese README
 
 ## Latest updates (as of 2026-12-27)
 
+- **L47: Qwen4exp QSA long context + GPU paths in service/workbench**: implemented the QSA k-pool indexer (raw/pooled indexer key cache, mean -> RMSNorm -> sectioned RoPE, lightning-indexer head scores, top-2048-cell pool selection plus tail; mathematically dense while all pools fit the 2048-cell budget), removed the `pos<4` limit in `q4full`/`ModelRunner`, and wired the dedicated GPU runners into `ModelRunner` service/workbench (`Qwen4Gpu`, `Gemma4Gpu`, `MuseGpu`, `NanbeigeGpu`, MiniCPM5 GPU under `GpuPtx`; DSpark dual-model speculative decoding stays CLI-only). Full test suite **180/180 PASS**; L42 rules **119 files / 42,346 lines, 0 violations**.
 - **Repository release**: module `Across2005/moonkuda@0.1.3` published on mooncakes; the paper package is tracked under `docs/paper/`, the preprint DOI is linked across both READMEs, `CITATION.cff` and `docs/index.html` were refreshed; local verification reran the 43-test CPU-only subset (43/43 PASS) and the CPU sim end-to-end example (`OVERALL: PASS` / `BLOCK OVERALL: PASS`).
 - **MiniCPM5-15B-A2.5B on-device Q3_gud-LCO + built-in expert predictor landed** (evidence `docs/evidence/l46-minicpm5-q3gud-lco-2026-12-27.log`):
   - Pulled `OpenBMB/MiniCPM5-15B-A2.5B-Q3_gud-LCO-GGUF` from ModelScope (6.82 GB Q3_gud GGUF + predictor safetensors); added Q3_K single/dual/scaled-add PTX kernels, CPU oracle, and LCO expert-major packed layout (`stride = 1,351,680 = 3 × 450,560 B`); `q3k_test` parity maxrel = 0.
@@ -47,7 +48,7 @@ This English file is the English overview of the repository. The [Chinese README
   - Coverage: 118 non-test source files plus 37 PTX files (automated register declaration/use audit, binary header parser review, HTTP/UTF-8 service, tokenizers, KV/snapshot, WeightPlane, and each model's GPU build/forward paths).
   - Confirmed defects fixed: missing `%w` in dequant_q4k and missing `%sb`/duplicate declarations in dequant_q6k (latent while the F32-intermediate path was disabled); HTTP request UTF-8 decoding, surrogate-pair UTF-8 encoding/length, JSON control-character escaping; bounds/overflow/hang guards in MKW1/MKT1/GIDX/.idx and GGUF discovery (corrupt sidecars now error instead of panicking); partial-failure VRAM leaks in `upload_all`, eight scratch allocators and `alloc_device_states`; `hy_layer` Tier0 sync-failure free and expert shape validation; `plane_fetch_expert` budget/geometry guards; GGUF `general.alignment` and sorted layer lists; MiniCPM5/Hy GPU token/position bounds.
   - Residual items all fixed (evidence `docs/evidence/l45-p5-engine-audit-followup-2026-12-24.log`): the gemma4/minicpm5/dspark/nanbeige builders now use wrapper + tracker cleanup that releases all device buffers, scratch structs, readers, pinned staging and streams on failure; `nb_dev_generate` resets the context first; WeightPlane ring eviction frees and skips mixed legacy entries; HTTP reads until Content-Length is satisfied (4 MiB cap, 413/400); `read_gguf_meta` treats `head_bytes` as an initial window and grows it up to the file size (512 MiB cap).
-- **Current quality gates**: `moon check --target native --deny-warn`, `moon build --target native`, `moon test --target native --no-parallelize` (178 tests; GPU tests need Windows + NVIDIA driver), `tools/check_l42_rules.py` **PASS (119 source files / 41,846 lines, 0 violations)**; CI runs the 43-test CPU-only subset plus the CPU sim end-to-end example.
+- **Current quality gates**: `moon check --target native --deny-warn`, `moon build --target native`, `moon test --target native --no-parallelize` (180 tests; GPU tests need Windows + NVIDIA driver), `tools/check_l42_rules.py` **PASS (119 source files / 42,346 lines, 0 violations)**; CI runs the 43-test CPU-only subset plus the CPU sim end-to-end example.
 - Earlier L45 baseline: 118 source files / 41,319 lines, 0 violations.
 - New quality work does not add external oracle tests; correctness is enforced by the engine's own regression, self-consistency checks and baseline token sequences.
 
@@ -63,7 +64,7 @@ Weights are not distributed in this repository; indexes and paths are under `doc
 | --- | --- | --- | --- |
 | **MiniCPM5-15B-A2.5B** (`minicpm5_moe`) | 28 layers: layer 0 dense + 27 MoE (160 experts / top-16, expert_ffn=512, 1 shared expert), GQA 32/2×128, attention gate, FullNeoX RoPE, vocab 130560 | Q4_K_M (9.12 GB GGUF, GIDX streaming) | Host `m5full`/`m5gen`/`m5prompt`/`m5dspark`; GPU `m5gpu`/`m5dsparkgpu` (Tier0 resident + WeightPlane expert streaming); `selfcheck` C1–C5 PASS. GPU A/B (native debug, 8 GB): 32-token DSpark **3.36–3.38 s** vs target-only 4.27–4.39 s (~21–24% faster); 8-token 1.48 vs 1.81 s; 12-token prompt + 4 tokens 1.44 vs 2.05 s; outputs match token-for-token |
 | **DSpark draft** (`dflash`) | 5-layer Qwen3 backbone (dim=2048, ff=8192, nh=32/nkv=2×128) + `fc[10240,2048]` + `markov_w1/w2[256,130560]` + confidence head, `block_size=7`, shares target LM head | BF16 draft GGUF 862,445,472 B (GIDX) | Greedy speculative decoding with MiniCPM5 (`m5dspark`/`m5dsparkgpu`, `batch=0/1`, `p_min` prefix truncation); 32-token `p_min=0.7`: 11 proposals / 20 accepted / 38 target forwards |
-| **Qwen4-35B-A3B** (`qwen4exp`) | 40 trunk MoE layers (QSA/SSM structure; currently short window `pos<4`) | IQ1_S two shards, 20.5 GB (GIDX expert streaming) | GPU-accelerated `q4full`, single-token forward PASS (~0.30–0.47 s/token warm); `selfcheck` C1–C5 PASS |
+| **Qwen4-35B-A3B** (`qwen4exp`) | 40 trunk MoE layers (QSA/SSM structure; QSA k-pool indexer long context: dense budget + top-k pool selection + tail) | IQ1_S two shards, 20.5 GB (GIDX expert streaming) | GPU-accelerated `q4full`, multi-token long-context (QSA indexer) PASS (~0.30–0.47 s/token warm); `selfcheck` C1–C5 PASS; service/workbench via `Qwen4Gpu` |
 | **Hy-MT3-30B-A3B** (`hy_v3`) | 48 MoE layers (top-8, Q4_K_M) | 19.5 GB GGUF (GIDX) | Host `hyfull` / GPU resident + streaming forward and `selfcheck` C1–C5 PASS; 8 GB GPU decode ~2.91 tok/s (344 ms/token, limited by `E:` NVMe streaming) |
 | **gemma4 MoE (Gemma 4 26B-A4B QAT Q4_0)** | 30 MoE layers (128 experts / top-8, expert_ffn=704, shared FFN 2112); 25 SWA layers (hd=256, n_kv=8, window 1024) + 5 full layers (hd=512, n_kv=2) | Q4_0/Q6_K/F32 | GGUF (GIDX or `.gguf`). Host `gfull` PASS; GPU `g4gpu`/`gemma4gpu` (Tier0 resident + WeightPlane streaming + background reader): 4-token greedy output matches llama.cpp CPU oracle token-for-token, debug ~270–310 ms/forward; L45 batch prefill/FlashAttention/paged KV verified (4-token `[9079,236761,107,100]`, 64-token `[7001]`). Limits: requires `embedding_length_per_layer_input=0`, `attention.shared_kv_layers=0` |
 | **MedGemma 2 26B-A4B** | Same Gemma 4 architecture, independent weights/quant mix; 30 MoE layers, 25 SWA + 5 full | Q8_0/Q4_K/Q5_0/F32 (16.39 GB Q4_K_M) | `G4GPU MODEL: medgemma-2-26b-a4b-q4_k_m`; same GPU path, static 2.58 GB, Tier1 ~3.73 GB, active experts 862 MB/token; prefix matches llama.cpp oracle; 32-token coherent; L45 paged KV default (`G4_KV_PAGED=1`) with flat fallback; same PLE/shared-KV limits |
@@ -82,7 +83,7 @@ Weights are not distributed in this repository; indexes and paths are under `doc
 | Dequantization | F32, Q4_0, Q8_0, Q4_K, Q6_K, BF16, IQ1_S; expert slices on demand |
 | Device ops | Base PTX ops + quantized fused GEMV kernels (Q4_K/Q8_0/Q5_K/Q6_K/BF16/IQ1_S/IQ2_XXS/IQ2_XS/IQ1_M with device lookup) + qwen4exp SSM delta GPU kernels + Muse interleaved RoPE / attention gate kernels; batch GEMV / 32-token GEMM, FlashAttention and paged KV for Gemma4/MedGemma |
 | Model coverage | MiniCPM5 + DSpark, Qwen4-35B-A3B, Hy-MT3-30B-A3B, Gemma4 / MedGemma, Muse-Glimmer 1.5 30B (52-layer dense, GPU `muse`/`musegpu`), Nanbeige4.3-3B, Qwen3.8-0.8B / Qwen3.5-2B, generic ops / quantized fused kernels |
-| Validation | `selfcheck` C1–C5 (qwen4exp / hy_v3 / gemma4moe PASS, node-based C1–C4); 178 tests (GPU tests require Windows + NVIDIA driver); `tools/check_l42_rules.py` PASS; evidence logs in `docs/evidence/` |
+| Validation | `selfcheck` C1–C5 (qwen4exp / hy_v3 / gemma4moe PASS, node-based C1–C4); 180 tests (GPU tests require Windows + NVIDIA driver); `tools/check_l42_rules.py` PASS; evidence logs in `docs/evidence/` |
 | License | MIT; KUDA is referenced for design ideas only, no KUDA source included |
 
 ## Design principles
@@ -162,7 +163,7 @@ moon build --target native
 # CPU-only test subset (no GPU; same as CI)
 moon test --target native --no-parallelize src/spec_validation_tests.mbt src/minicpm5_test.mbt src/dequant_real_blocks_test.mbt src/api.mbt src/error.mbt src/table.mbt src/runtime.mbt src/sequence.mbt src/tokenizer_sp.mbt src/spec_json.mbt
 
-# Full test suite (178 tests; GPU tests require Windows + NVIDIA driver)
+# Full test suite (180 tests; GPU tests require Windows + NVIDIA driver)
 moon test --target native --no-parallelize
 
 # CPU sim end-to-end example (no GPU / weights required)
@@ -226,8 +227,8 @@ Current gates on the repository:
 | --- | --- |
 | `moon check --target native --deny-warn` | exit 0 (0 errors; one pre-existing moon package notice) |
 | `moon build --target native` | PASS |
-| `moon test --target native --no-parallelize` | 178 tests (GPU tests need Windows + NVIDIA driver; CI runs the 43-test CPU-only subset; local rerun 43/43 PASS plus CPU sim end-to-end PASS) |
-| `tools/check_l42_rules.py` | **PASS (119 source files / 41,846 lines, 0 violations)** |
+| `moon test --target native --no-parallelize` | 180 tests (GPU tests need Windows + NVIDIA driver; CI runs the 43-test CPU-only subset; local rerun 43/43 PASS plus CPU sim end-to-end PASS) |
+| `tools/check_l42_rules.py` | **PASS (119 source files / 42,346 lines, 0 violations)** |
 | Self-consistency contract | C1–C5 PASS for qwen4exp / hy_v3 / gemma4moe; undefined items SKIPPED |
 
 ### L45 prefill optimization curve (MedGemma Q4_K_M, native debug)
@@ -271,7 +272,7 @@ SKIPPED means the contract item is not defined for that architecture; it is not 
 | `g4gpu <target.gidx\|model.gguf> <id1,id2,...> [max_new_tokens]` (alias `gemma4gpu`) | gemma4/MedGemma GPU greedy generation (Tier0 resident + WeightPlane expert streaming); env `G4_KV_PAGED`, `G4_KV_CAP`; prints `G4GPU KV:` paged/flat stats |
 | `hyv3 <gidx>` | hy_v3 routing / expert FFN probe |
 | `hyfull <gidx> <token>` | hy_v3 48-layer full forward |
-| `q4full <gidx> <token>` | qwen4exp 40-trunk-layer GPU-accelerated forward (short window `pos<4`) |
+| `q4full <gidx> <token>` | qwen4exp 40-trunk-layer GPU-accelerated forward (QSA k-pool indexer long context) |
 | `layerdump <gidx> <token>` | hy_v3 per-layer hidden/RMS diagnostic dump |
 | `selfcheck <gidx>` | Run self-consistency C1–C5 |
 | `discover --roots <a;b> --gidx-dir <dir> --out <file>` | Scan GGUF roots, associate GIDX, write catalog |
@@ -293,9 +294,9 @@ SKIPPED means the contract item is not defined for that architecture; it is not 
 - MKW1 snapshot `bench`/`full` CLI paths still use host FP32 orchestration; hy_v3 provides both host and GPU paths (`hy_forward_build`/`hy_generate_dev`, selected by ModelRunner under `GpuPtx`); qwen4exp has GPU-accelerated forward (fused GEMV + async slice prefetch + device SSM delta state), while HC/MoE/SSM orchestration remains on host; qwen4exp / hy-mt3 currently lack batch prefill, FlashAttention and quantized GEMM. Gemma4 / MedGemma have batch prefill, batch GEMV / 32-token register-tiled GEMM, FlashAttention prefill and device paged KV, but no tensor-core/WMMA.
 - KV block tables and copy-on-write are management layers; Gemma4 / MedGemma implement device-side paged KV (u64 page table, SWA ring reuse, paged flash/decode, flat fallback via `G4_KV_PAGED=0`), while other models' device PagedAttention, preemption/swap-out and CUDA Graph are not implemented.
 - Gemma4 / MedGemma support batch prefill in chunks ≤ 512; other models' full forward is still single-token serial with per-token prompt recomputation, O(n²).
-- The HTTP service binds one ready model at a time and selects a backend through `ModelRunner`: MKW1 HostDecoder reports `engine_scope=full-stack`, GIDX HostDecoder reports `gidx-host-decoder`, and SigmoidMoe (hy_v3 host / MiniCPM5 host path) reports `gidx-multi-token`; `Qwen4Gpu` (qwen4exp) and unsupported architectures have `service_ready=false` and remain CLI/test-verified; `/v1/chat/completions` still carries the historical fixed field `engine_scope=single-full-attention-layer`, which does not reflect the active backend.
-- Qwen4exp is limited to short window `pos<4` (QSA long-context indexer not implemented); Gemma4 family requires `embedding_length_per_layer_input=0` and `attention.shared_kv_layers=0`.
-- Nanbeige4.3-3B has `nbfull` (MKW1 F32 / Q8_0 GIDX host) and `nbgpu` (Q8_0 GPU looped forward with layer residency + NVMe prefetch); the `nbgpu` path is CLI-verified and not wired into the HTTP service/workbench catalog yet, and Q4_K export remains future work.
+- The HTTP service binds one ready model at a time and selects a backend through `ModelRunner`: MKW1 HostDecoder reports `engine_scope=full-stack`, GIDX HostDecoder reports `gidx-host-decoder`, SigmoidMoe (hy_v3 host/GPU, MiniCPM5 host and MiniCPM5 GPU under `GpuPtx`) reports `gidx-multi-token`, and the dedicated GPU backends `Qwen4Gpu`/`Gemma4Gpu`/`MuseGpu`/`NanbeigeGpu` report `gidx-qwen4-gpu`/`gidx-gemma4-gpu`/`gidx-muse-gpu`/`gidx-nanbeige-gpu`; only unsupported architectures have `service_ready=false`, and DSpark dual-model speculative decoding remains CLI-only (`m5dspark`/`m5dsparkgpu`); `/v1/chat/completions` still carries the historical fixed field `engine_scope=single-full-attention-layer`, which does not reflect the active backend.
+- Qwen4exp implements the QSA long-context k-pool indexer (pooled keys, lightning-indexer top-k pool selection and tail; dense-equivalent within the 2048-cell budget) and is wired into service/workbench via `Qwen4Gpu`; Gemma4 family requires `embedding_length_per_layer_input=0` and `attention.shared_kv_layers=0`.
+- Nanbeige4.3-3B has `nbfull` (MKW1 F32 / Q8_0 GIDX host) and `nbgpu` (Q8_0 GPU looped forward with layer residency + NVMe prefetch); under `GpuPtx`, `ModelRunner` selects `NanbeigeGpu` and exposes it to the HTTP service/workbench (CPU host policy still uses HostDecoder); Q4_K export remains future work.
 
 ## Runtime model sizes
 
@@ -328,6 +329,7 @@ Full breakdowns, per-layer sizes and formulas are in `docs/runtime-model-sizes.m
 | Full engine audit/hardening evidence | `docs/evidence/l45-p5-engine-audit-2026-12-24.log` |
 | Engine audit residual fixes evidence | `docs/evidence/l45-p5-engine-audit-followup-2026-12-24.log` |
 | MiniCPM5 Q3_gud-LCO + built-in expert predictor evidence (L46) | `docs/evidence/l46-minicpm5-q3gud-lco-2026-12-27.log` |
+| Qwen4exp QSA long-context indexer + GPU service/workbench wiring evidence (L47) | `docs/evidence/l47-qsa-gpu-service-2026-12-27.log` |
 | Model size ledger | `docs/runtime-model-sizes.md` |
 | Paper and case study (preprint, PDF, sources) | DOI [10.21203/rs.3.rs-12206897/v1](https://doi.org/10.21203/rs.3.rs-12206897/v1), `docs/paper/README.md`, `docs/paper/submission/main.pdf` |
 | Paper preparation material | `docs/paper/MoonKUDA-paper-preparation.md` |
@@ -339,8 +341,8 @@ Full breakdowns, per-layer sizes and formulas are in `docs/runtime-model-sizes.m
 
 - **CI**: `.github/workflows/ci.yml` on `windows-latest` installs MoonBit and runs `moon check --target native --deny-warn`, `moon build --target native`, `python tools/check_l42_rules.py`, the 43-test CPU-only subset (spec/minicpm5/dequant/api/error/table/runtime/sequence/sp/spec_json), and the CPU sim end-to-end example (asserting `OVERALL: PASS` / `BLOCK OVERALL: PASS`).
 - **Minimal runnable example**: `examples/cpu_sim_smoke.ps1` and `examples/cpu_sim_smoke.sh` build and run the CPU scalar-twin harness with `MOONKUDA_FORCE_SIM=1`; no GPU or model weights required.
-- **Mooncakes**: module `Across2005/moonkuda`, latest published version **0.1.3** (`moon.mod` carries `description`, `readme`, `repository`, `license = "MIT"`); validate with `moon publish --dry-run`.
-- **Test coverage**: 43 CPU-only tests plus the 178-test full suite (GPU tests require Windows + NVIDIA; verified on an RTX 5060 Laptop 8 GB).
+- **Mooncakes**: module `Across2005/moonkuda`, latest published version **0.1.4** (`moon.mod` carries `description`, `readme`, `repository`, `license = "MIT"`); validate with `moon publish --dry-run`.
+- **Test coverage**: 43 CPU-only tests plus the 180-test full suite (GPU tests require Windows + NVIDIA; verified on an RTX 5060 Laptop 8 GB).
 
 ## Third-party licenses and acknowledgements
 

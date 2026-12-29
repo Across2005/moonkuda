@@ -12,6 +12,12 @@ pub(all) struct SpecCapability {
 ///| Feature nodes the current GIDX serving/generation path still lacks.
 ///| An empty list means the spec matches the supported feature combination.
 pub fn spec_forward_missing(spec : @engine.ModelSpec) -> Array[String] {
+  // Feature combinations backed by a dedicated GPU runner are served even
+  // though the generic host decoder does not cover them.
+  if runner_spec_is_gemma4_gpu(spec) || runner_spec_is_muse_gpu(spec) ||
+     runner_spec_is_nanbeige_gpu(spec) || runner_spec_is_qwen4_gpu(spec) {
+    return []
+  }
   let missing : Array[String] = []
   match spec.schedule {
     @engine.ScheduleSpec::Uniform => ()
@@ -96,7 +102,7 @@ pub fn spec_capability_for_path(path : String) -> SpecCapability {
   }
 }
 
-test "L42 SpecCapability: tiny nanbeige reports missing forward nodes" {
+test "L42 SpecCapability: tiny nanbeige is ready via the looped runner" {
   guard weight_store_new("tests/fixtures/nanbeige_tiny.bin") is Some(store) else {
     assert_eq("open weight store", "failed")
     return
@@ -104,13 +110,6 @@ test "L42 SpecCapability: tiny nanbeige reports missing forward nodes" {
   let cap = spec_capability_from_snapshot(store.snapshot())
   assert_eq(cap.ok, true)
   assert_eq(cap.tree_path, "decoder/uniform/dense/looped/nanbeige")
-  assert_true(cap.capability.contains("forward=pending"))
-  let mut has_loop = false
-  let mut has_dense = false
-  for n in cap.missing_nodes {
-    if n == "forward:schedule/looped" { has_loop = true }
-    if n == "forward:ffn/dense" { has_dense = true }
-  }
-  assert_eq(has_loop, true)
-  assert_eq(has_dense, true)
+  assert_true(cap.capability.contains("forward=ready"))
+  assert_eq(cap.missing_nodes.length(), 0)
 }

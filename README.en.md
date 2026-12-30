@@ -9,7 +9,7 @@ MoonKUDA is a MoonBit-native local LLM inference engine core. Configuration, han
 Weights have two paths: MKW1 snapshots cover small-model loading and per-stage numerical checks; GIDX indexes point directly into the original GGUF file and store only tensor offsets, dimensions and ggml types, dequantizing expert slices on demand instead of materializing tens-of-GB FP32 intermediates. Correctness is defined by MoonKUDA's self-consistency contract C1–C5, operator-level parity checks and real-weight evidence logs rather than layer-by-layer numerical equality with llama.cpp.
 
 - GitHub: <https://github.com/Across2005/moonkuda> · GitLink: <https://gitlink.org.cn/Across2005/moonkuda>
-- Current release: mooncakes `Across2005/moonkuda@0.1.7` · CI (windows-latest) green · MIT license
+- Current release: mooncakes `Across2005/moonkuda@0.1.8` · CI (windows-latest) green · MIT license
 
 ## Paper and case study
 
@@ -21,14 +21,15 @@ The paper serves as the project's complete case study and demonstration material
 - Preprint: <https://doi.org/10.21203/rs.3.rs-12206897/v1>
 - Source and PDF: `docs/paper/submission/` (`main.pdf`, `main.tex`; anonymous version `main_anonymous.pdf` / `main_anonymous.tex`), see [`docs/paper/README.md`](docs/paper/README.md).
 - Citation metadata: [`CITATION.cff`](CITATION.cff) (software and preprint).
-- **Version note**: the repository baseline used when the paper was written and submitted is commit `247eb4ee02e7b58a4ae17551e5a77f4304398ea3` (2026-12-22, L45 P3c, `moon.mod` version 0.1.0), **earlier than the current final version 0.1.7**. The measurements and model states in the paper correspond to that writing-time version; the repository subsequently completed L46/L47 (MiniCPM5 Q3_gud-LCO, Qwen4exp QSA long context, all-model GPU service wiring), so the two differ: the preprint/submission is authoritative for the paper, and the repository is authoritative for the final code.
+- **Version note**: the repository baseline used when the paper was written and submitted is commit `247eb4ee02e7b58a4ae17551e5a77f4304398ea3` (2026-12-22, L45 P3c, `moon.mod` version 0.1.0), **earlier than the current final version 0.1.8**. The measurements and model states in the paper correspond to that writing-time version; the repository subsequently completed L46/L47 (MiniCPM5 Q3_gud-LCO, Qwen4exp QSA long context, all-model GPU service wiring), so the two differ: the preprint/submission is authoritative for the paper, and the repository is authoritative for the final code.
 
 ## Latest updates (as of 2026-12-29)
 
+- **MoonBit engine development skill published**: `skills/moonbit-engine-dev/` (`SKILL.md` + `references/` + `scripts/host_probe.py`) adds hardware-ceiling exploration, code-optimization ceiling analysis, host-tier classification, Roofline/capacity/bandwidth/launch/disk formulas, a five-part response template for user ideas, and hard anti-laziness/anti-“no benefit” rules (any ceiling/no-benefit claim must cite host measurements, code-path counts, quantitative upper bounds or a minimal experiment).
 - **L47: Qwen4exp QSA long context + all-model GPU inference online** (evidence `docs/evidence/l47-qsa-gpu-service-2026-12-27.log`):
   - `src/qwen4_forward.mbt` implements the QSA k-pool indexer: raw/pooled indexer key cache, mean → RMSNorm → sectioned RoPE, lightning-indexer head scores (`sum_h ReLU(q_h·k_pool)/sqrt(indexer_dim)`), top-2048-cell pool selection plus incomplete tail; within the 2048-cell budget (`pos <= 2050`) it is mathematically equivalent to dense causal GQA. `q4full` / `ModelRunner` removed the `pos<4` limit.
   - Dedicated GPU backends are fully wired into HTTP service and workbench through `ModelRunner`: `Qwen4Gpu` (qwen4exp), `Gemma4Gpu` (Gemma4/MedGemma), `MuseGpu`, `NanbeigeGpu`, plus hy_v3 GPU and `GpuPtx` MiniCPM5 GPU under `SigmoidMoe` (with host fallback); the DSpark dual-model speculative pair stays CLI-only.
-  - Full suite **180/180 PASS**, `tools/check_l42_rules.py` **119 source files / 42,346 lines / 0 violations**; CI green; current release `Across2005/moonkuda@0.1.7`.
+  - Full suite **180/180 PASS**, `tools/check_l42_rules.py` **119 source files / 42,346 lines / 0 violations**; CI green; current release `Across2005/moonkuda@0.1.8`.
 - **L46: MiniCPM5-15B-A2.5B on-device Q3_gud-LCO + built-in expert predictor** (evidence `docs/evidence/l46-minicpm5-q3gud-lco-2026-12-27.log`):
   - Pulled `OpenBMB/MiniCPM5-15B-A2.5B-Q3_gud-LCO-GGUF` from ModelScope (6.82 GB Q3_gud GGUF + predictor safetensors); added Q3_K single/dual/scaled-add PTX kernels, CPU oracle, and LCO expert-major packed layout (`stride = 1,351,680 = 3 × 450,560 B`); `q3k_test` parity maxrel = 0.
   - Wired the embedded predictor (`ffn_gate_inp_pred` / `_pred_prev`): `sigmoid(W_pred·ffn_norm[b-1](t) + W_prev·ffn_norm[b](t-1)) + exp_probs_b[b]` predicts the next layer's top-16 for cross-layer prefetch; measured top-16 overlap **85.61%**, outputs unchanged token-for-token.
@@ -38,7 +39,7 @@ The paper serves as the project's complete case study and demonstration material
   - Gemma4 / MedGemma: layer-major batch prefill (chunk ≤ 512), token-major batch GEMV / 32-token register-tiled GEMM, FlashAttention prefill (online softmax + causal/SWA/GQA), device-side paged KV (16-token pages, u64 page tables, 128-page SWA ring reuse); MedGemma 64-token `gen_ms` 8.06→3.06 s, 512-token 16.17→7.44 s (native debug); paged and flat outputs match token-for-token; `kv_cap=4096` capacity 960 MiB vs 1.72 GiB flat.
   - Muse-Glimmer 1.5 30B: 52-layer dense decoder GPU path (16/52 resident + 36 streamed, alloc ≈6.36 GB); `The capital of France is` → ` Paris. The capital` matches the independent GGUF first-token argmax; chunk=32 batch prompt prefill reduces 13-token `gen_ms` 136.3→10.6 s (12.8×).
   - Full-engine audit and hardening: 118 non-test source files and 37 PTX files; fixed dequant register declarations, HTTP UTF-8/request length, MKW1/MKT1/GIDX/GGUF bounds guards, builder failure VRAM leaks and WeightPlane ring lifecycle defects.
-- **Acceptance readiness and release**: `.github/workflows/ci.yml` (windows-latest: `moon check --deny-warn`, `moon build`, `check_l42_rules.py`, 43-test CPU-only subset, CPU sim end-to-end example); `examples/cpu_sim_smoke.ps1/.sh`; `CITATION.cff`, bilingual READMEs and `docs/index.html`; mooncakes published to `0.1.7`; GitHub / GitLink mirrors synced.
+- **Acceptance readiness and release**: `.github/workflows/ci.yml` (windows-latest: `moon check --deny-warn`, `moon build`, `check_l42_rules.py`, 43-test CPU-only subset, CPU sim end-to-end example); `examples/cpu_sim_smoke.ps1/.sh`; `CITATION.cff`, bilingual READMEs and `docs/index.html`; mooncakes published to `0.1.8`; GitHub / GitLink mirrors synced.
 - **Current quality gates**: `moon check --target native --deny-warn` PASS; `moon build --target native` PASS; `moon test --target native --no-parallelize` **180/180 PASS** (2 F:-drive-only block tests SKIP as before); `tools/check_l42_rules.py` **PASS (119 source files / 42,346 lines, 0 violations)**; CI runs the 43-test CPU-only subset plus the CPU sim end-to-end example (`OVERALL: PASS` / `BLOCK OVERALL: PASS`).
 - Detailed history for earlier L42/L43/L44 stages remains under `docs/evidence/` and `docs/blueprints/`.
 
@@ -154,6 +155,7 @@ docs/       blueprints, research, delivery reports, paper and evidence logs
 tests/      MKW1/Q8_0 test fixtures (tiny Nanbeige etc.)
 examples/   minimal runnable CPU sim smoke scripts
 .github/    GitHub Actions CI workflow (windows-latest)
+skills/     MoonBit engine development skill: SKILL.md + references/ (incl. hardware-ceilings.md) + scripts/ (host_probe.py, build_probe.py, verify_moonbit_engine.sh)
 ```
 
 ## Quick start
@@ -347,6 +349,7 @@ Tracked `docs/evidence/moonkuda/weights/*.gidx` files are 28–63 KB indexes, no
 | Paper preparation material | `docs/paper/MoonKUDA-paper-preparation.md` |
 | Citation metadata (software and preprint) | `CITATION.cff` |
 | Chinese repository overview | `README.md` |
+| MoonBit engine development skill (hardware/optimization ceilings, host probe, anti-laziness rules) | `skills/moonbit-engine-dev/SKILL.md`, `references/hardware-ceilings.md`, `scripts/host_probe.py` |
 | Multilingual docs page (translate.js) | `docs/index.html`, `tools/build_i18n_docs.py` |
 | Evidence logs | `docs/evidence/` |
 | ModelScope / DSpark / Nanbeige research | `docs/evidence/modelscope-candidates-2026-12-18.md`, `docs/evidence/minicpm5-dspark-research-2026-12-19.md`, `docs/evidence/nanbeige-research-2026-12-18.md` |
@@ -355,7 +358,7 @@ Tracked `docs/evidence/moonkuda/weights/*.gidx` files are 28–63 KB indexes, no
 
 - **CI**: `.github/workflows/ci.yml` on `windows-latest` installs MoonBit and runs `moon check --target native --deny-warn`, `moon build --target native`, `python tools/check_l42_rules.py`, the 43-test CPU-only subset, and the CPU sim end-to-end example (asserting `OVERALL: PASS` / `BLOCK OVERALL: PASS`).
 - **Minimal runnable example**: `examples/cpu_sim_smoke.ps1` and `examples/cpu_sim_smoke.sh` build and run the CPU scalar-twin harness with `MOONKUDA_FORCE_SIM=1`; no GPU or model weights required.
-- **Mooncakes**: module `Across2005/moonkuda`, latest published version **0.1.7** (`moon.mod` carries `description`, `readme`, `repository`, `license = "MIT"`); validate with `moon publish --dry-run`.
+- **Mooncakes**: module `Across2005/moonkuda`, latest published version **0.1.8** (`moon.mod` carries `description`, `readme`, `repository`, `license = "MIT"`); validate with `moon publish --dry-run`.
 - **Test coverage**: 43 CPU-only tests plus the 180-test full suite (GPU tests require Windows + NVIDIA; verified on an RTX 5060 Laptop 8 GB).
 
 ## Third-party licenses and acknowledgements
